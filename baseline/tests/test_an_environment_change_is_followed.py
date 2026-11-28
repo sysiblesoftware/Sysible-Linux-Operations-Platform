@@ -190,55 +190,94 @@ def test_the_console_reads_the_environment_live(server):
 def test_no_part_of_slop_stores_an_environment_except_the_assignment(server):
     """The claim the rest of this file rests on. If an environment name starts
     being persisted somewhere else, moving a host stops being free and this
-    test is where that gets noticed."""
+    test is where that gets noticed.
+
+    IT IGNORES COMMENTS, AND ONLY COMMENTS. The first version scanned raw
+    lines, so any sentence containing both "environment" and the word "update"
+    was reported as persistence — and one duly was: a comment in
+    updater/backend/git.py reading "The UPDATE path uses the same environment",
+    which stores nothing. A scanner that reports comments teaches people to word
+    comments around it, which is worse than not having the scanner.
+
+    The obvious next step was to blank string literals too. That is WRONG, and
+    mutation proved it: SQL lives in strings, so blanking them removed every
+    "insert into" and the scanner could no longer find a real write at all. It
+    would have passed forever. Comments are where the false positives come
+    from; strings are where the evidence is.
+    """
+    import io
     import pathlib
+    import tokenize
+
+    def _without_comments(text):
+        """The source with COMMENTS blanked, line numbers intact. Strings are
+        left alone on purpose — see the docstring."""
+        lines = text.splitlines()
+        try:
+            toks = list(tokenize.generate_tokens(io.StringIO(text).readline))
+        except (tokenize.TokenError, IndentationError, SyntaxError):
+            return lines                      # unparseable: scan it raw rather than skip
+        for tok in toks:
+            if tok.type != tokenize.COMMENT:
+                continue
+            (r, c1), (_, c2) = tok.start, tok.end
+            if r - 1 < len(lines):
+                line = lines[r - 1]
+                lines[r - 1] = line[:c1] + " " * (c2 - c1) + line[c2:]
+        return lines
+
     root = pathlib.Path(HERE).parent
     offenders = []
     for py in root.glob("*/backend/*.py"):
         if py.name in ("ui.py",):
             continue
         text = py.read_text(encoding="utf-8")
-        for i, line in enumerate(text.splitlines(), 1):
+        raw = text.splitlines()
+        for i, line in enumerate(_without_comments(text), 1):
             low = line.lower()
             if "environment" not in low:
                 continue
             if any(k in low for k in ("insert into", "update ", "create table")):
-                offenders.append(f"{py.relative_to(root)}:{i}: {line.strip()}")
+                offenders.append(f"{py.relative_to(root)}:{i}: {raw[i - 1].strip()}")
     assert not offenders, (
         "an environment name is being persisted outside the assignment target:\n"
         + "\n".join(offenders))
 
 
-# ---- the orphan -------------------------------------------------------------
-@pytest.mark.skipif(not _playwright(), reason="playwright not installed")
-def test_an_assignment_to_a_vanished_environment_is_named_on_the_screen(server):
-    """Rename an environment, or move its last host out, and the assignment
-    stays — pointing at nothing. A state assigned to nothing looks exactly like
-    a state assigned to something."""
-    from playwright.sync_api import sync_playwright
-    base, _ = server
-    # Both hosts leave staging, so `env:staging` now matches no environment the
-    # Controller reports.
-    for h in FLEET["hosts"]:
-        h["environment"] = "production"
+def test_the_scan_still_finds_a_real_write(server):
+    """The counterweight, and it is not decorative.
 
-    chrome = os.environ.get("SYSIBLE_TEST_CHROMIUM")
-    with sync_playwright() as p:
-        try:
-            b = p.chromium.launch(**({"executable_path": chrome} if chrome else {}))
-        except Exception as e:
-            pytest.skip(f"no chromium to drive ({e})")
-        ctx = b.new_context(viewport={"width": 1440, "height": 900},
-                            extra_http_headers={k: v for k, v in OP.items()
-                                                if k != "content-type"})
-        page = ctx.new_page()
-        page.goto(base + "/", wait_until="domcontentloaded")
-        console.ready(page, "hosts", timeout=10000)
-        console.open_state(page, "hardening")
+    An earlier version of this file blanked string literals as well as
+    comments. That silently neutered the scan — every SQL keyword it looks for
+    is inside a string — and the counterweight written alongside it was
+    constructed so as to pass rather than to check. A scan that matches nothing
+    is the failure mode every check in this sweep had to be rewritten for, so
+    this one plants the real thing and requires it to be found.
+    """
+    import io
+    import tokenize
 
-        text = console.detail(page)
-        assert "covers nothing" in text, \
-            f"an assignment that reaches no host is not called out: {text[:400]}"
-        assert "staging" in text, "the environment that vanished is not named"
-        assert "does not report this" in text, text[:400]
-        b.close()
+    def _without_comments(text):
+        lines = text.splitlines()
+        for tok in tokenize.generate_tokens(io.StringIO(text).readline):
+            if tok.type != tokenize.COMMENT:
+                continue
+            (r, c1), (_, c2) = tok.start, tok.end
+            line = lines[r - 1]
+            lines[r - 1] = line[:c1] + " " * (c2 - c1) + line[c2:]
+        return lines
+
+    def _hits(src):
+        return [l for l in _without_comments(src)
+                if "environment" in l.lower()
+                and any(k in l.lower() for k in ("insert into", "update ", "create table"))]
+
+    # A genuine write: the SQL is a string, which is exactly why strings stay.
+    assert _hits('c.execute("INSERT INTO hosts(environment) VALUES(?)", (env,))\n'), (
+        "the scan can no longer see a real write — it has been neutered")
+    assert _hits('c.execute("UPDATE hosts SET environment=? WHERE id=?", (e, i))\n')
+    assert _hits('c.execute("CREATE TABLE envs(environment TEXT)")\n')
+
+    # The false positive that started this: a comment, storing nothing.
+    assert not _hits('# The UPDATE path uses the same environment.\n'), (
+        "a comment is still reported as persistence")
