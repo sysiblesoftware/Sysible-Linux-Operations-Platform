@@ -102,3 +102,93 @@ Every suite, every time. A fix that breaks something else is not a fix.
    the behaviour.
 4. **No guessing.** Where the answer depends on a library's or tool's real
    behaviour, run the tool.
+
+## Findings
+
+Each one proved by reproduction before it was called a finding, fixed with a
+test that fails when the fix is reverted, and mutation-tested.
+
+### Real defects, fixed
+
+1. **Connect printed its first admin password into the container log.** "Shown
+   once" is not once — `docker compose logs` replays it for as long as the
+   service lives. The IdP had reached that conclusion earlier and left the
+   reasoning in a comment; Connect was still doing what that comment calls
+   wrong. Now a 0600 file and the path in the log.
+
+2. **An RBAC demotion silently did nothing.** SQLite treats NULLs as DISTINCT in
+   a UNIQUE index, so `ON CONFLICT DO UPDATE` never fired for an org-wide grant
+   (`org_id IS NULL`) — the common case. A second row was inserted beside the
+   first and `effective_role` kept picking the more privileged one. An
+   administrator demoting a superuser got no error and a person who was still a
+   superuser: an authorization bug that fails in the permissive direction and
+   reports success.
+
+3. **`sysiblectl backup` wrote the platform's keys world-readable.** The archive
+   landed at 0644 holding SLEP's vault master key, the gateway's internal CA
+   key, the operator's TLS key, the install API key and the per-host SSH keys.
+   tar preserves the 0600 modes INSIDE the archive, which is the trap rather
+   than the mitigation: extraction looks safe while the archive hands the vault
+   key to any local user. The Controller's own backup_lib.py opens its archive
+   0600 and says why in its header.
+
+4. **Connect's login throttle could be dodged with one header.** It keyed on a
+   single composite `"<ip>:<user>"` and took the ip from an unconditional read
+   of X-Forwarded-For. Measured: 40 wrong passwords with a rotating header gave
+   40 attempts and 0 lockouts, after which the correct password worked — an
+   unlimited guess rate against the account that opens a root terminal on every
+   host. Four other components had each independently written down why to
+   throttle on something the caller cannot choose.
+
+5. **The bootstrap password file outlived its purpose, differently in each
+   component.** The IdP deleted it on sign-in and not on a password change;
+   Connect deleted it on a change and not on sign-in — while printing "it is
+   deleted the first time this account signs in", which was untrue. Both now do
+   both.
+
+6. **`sysiblectl update` stopped to ask for a GitHub password.** The ISO ships
+   actions/checkout's dead CI token in `.git/config`, and git never falls back
+   to anonymous while an Authorization header is configured — so every host
+   built from an ISO authenticated against a PUBLIC repository with an expired
+   credential and was asked for a username. A previous round's comment claimed
+   the header was "stripped at build time"; nothing stripped it.
+
+### Checked and sound — pinned, because nothing asserted it
+
+* **The IdP's CSRF defence.** 23 of 23 mutating routes reach both an
+  Origin/Referer check and a double-submit token, through three different
+  helpers. Now asserted by replaying every registered route from a hostile
+  origin and checking that no state moved.
+* **SLEP's vault encrypts at rest.** A canary written through the API appears in
+  no file in the data dir — not the database, not the write-ahead log.
+* **The base-image SSRF guard** refuses the notations that hide an address
+  (decimal, octal, IPv4-mapped-IPv6, userinfo), because it resolves through
+  getaddrinfo rather than matching the string.
+* **The terminal websocket** checks Origin before accept, takes identity only
+  from the gateway under SSO, enforces a role floor, and gates a host shell on
+  the session's ACTUAL kind rather than the requested one.
+* **The other four password logins** each have an undodgeable key. An inventory
+  test now requires any new one to name its own.
+
+### What the sweep taught about its own method
+
+Three of the six defects have the same shape: one component reaching a correct
+conclusion and writing it down, and a sibling not having it. Every per-component
+suite passed in each case, because each component was internally consistent.
+That is the argument for cross-component tests, and four of them now exist.
+
+Two near-misses were in the QA work itself, both instances of rule 3:
+
+* a route census that read handler bodies reported 15 unguarded admin routes;
+  all 15 were guarded one call away through a helper. Resolving the call graph
+  gave zero.
+* a test written to catch secrets in logs asserted that
+  `_write_initial_password` was *present in the source*. Replacing its call with
+  `where = None` left the definition in place, so the test passed while the
+  password went to the log.
+
+And one in the tooling: a mutation harness that restores a same-length edit
+within the same second leaves a poisoned `__pycache__`, because the `.pyc`
+header records the source mtime in whole seconds. The restored file then runs
+mutated bytecode, which looked exactly like a real 0644 bug in code that said
+0600.
