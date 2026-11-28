@@ -168,6 +168,25 @@ function ManageHypervisor({ hv, onClose }) {
   const { wrap, node } = useErr()
   const writable = canWrite()
 
+  // Read-only, and it takes the hypervisor's URI rather than an SSH target, so
+  // it does not go through run() below.
+  //
+  // /infra/list-vms existed and nothing called it. Its docstring said it was for
+  // "the Create form" and the Create form did not use it; no view, no test and no
+  // doc mentioned it anywhere in the tree. An endpoint nothing calls is not a
+  // feature, it is surface — in this case an authenticated POST that hands a URI
+  // to virsh. It was worth having, though: "what is already running on this host"
+  // is the first question anyone asks of a hypervisor, and this view is where
+  // that question is now asked. So it is wired up rather than deleted.
+  const listVms = () => wrap(async () => {
+    setBusy('vms'); setRes(null)
+    try {
+      setRes(await api('infra/list-vms', { method: 'POST', json: { uri: hv.uri } }))
+    } catch (e) {
+      setRes({ ok: false, steps: [], output: String(e.message || e) })
+    } finally { setBusy('') }
+  })
+
   const run = (path) => wrap(async () => {
     setBusy(path); setRes(null)
     try {
@@ -193,6 +212,11 @@ function ManageHypervisor({ hv, onClose }) {
         <input type="password" value={pw} onChange={(e) => setPw(e.target.value)} autoComplete="off" />
       </Field>
       <div className="row" style={{ gap: 8, flexWrap: 'wrap', marginTop: 8 }}>
+        <button className="ghost sm" disabled={!!busy} onClick={listVms}
+          title="List the domains defined on this hypervisor (virsh list --all, read-only).
+Needs no password: it goes over the connection URI, not SSH sudo.">
+          {busy === 'vms' ? 'Working…' : '\u{1F5A5} VMs on this host'}
+        </button>
         {ACTIONS.filter((a) => writable || !a[2]).map(([path, label, , title]) => (
           <button key={path} className="ghost sm" title={title} disabled={!!busy}
             onClick={() => run(path)}>{busy === path ? 'Working…' : label}</button>
@@ -208,12 +232,29 @@ function ManageHypervisor({ hv, onClose }) {
         <div style={{ marginTop: 10 }}>
           <div className="row" style={{ alignItems: 'flex-start', gap: 8 }}>
             <div style={{ flex: 1, minWidth: 0, fontSize: 12.5, color: res.ok ? 'var(--green-bright)' : 'var(--danger)' }}>
-              {res.ok ? '✓ ' : '✗ '}{res.output}
+              {res.ok ? '✓ ' : '✗ '}{res.output
+                || (res.vms ? `${res.vms.length} domain(s) on ${hv.name}` : '')}
             </div>
             <CopyButton label="Copy result" title="Copy every step and its detail"
               text={() => [res.output, ''].concat((res.steps || []).map(
                 (st) => `${st.status === 'failed' ? '✗' : '✓'} ${st.label}: ${st.detail}`)).join('\n')} />
           </div>
+          {res.vms && (
+            res.vms.length ? (
+              <div style={{ marginTop: 6 }}>
+                {res.vms.map((v) => (
+                  <div key={v.name} className="row" style={{ gap: 8, fontSize: 12, marginTop: 2 }}>
+                    <span className="mono" style={{ width: 220, flex: '0 0 auto' }}>{v.name}</span>
+                    <span className="muted">{v.state}</span>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <div className="muted" style={{ fontSize: 12.5, marginTop: 6 }}>
+                No domains are defined on this hypervisor yet.
+              </div>
+            )
+          )}
           {(res.steps || []).map((st, i) => (
             <div key={i} className="row" style={{ gap: 8, fontSize: 12, alignItems: 'flex-start', marginTop: 3 }}>
               <span style={{ width: 12, flex: '0 0 auto', color: st.status === 'failed' ? 'var(--danger)' : 'var(--green-bright)' }}>
