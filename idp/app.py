@@ -1927,6 +1927,13 @@ def account_password(
     if _verify_password(new1, user["pw_hash"]):
         return _csrf_html(_account_page(sess, False, "Choose a password you haven't used here.", csrf=tok), tok, 400)
     _upsert_user(user["username"], new1, user["role"], must_change=False)
+    # Belt to the sign-in braces: login_post already clears the bootstrap password
+    # file, and reaching here requires a session, so this is defence in depth
+    # rather than a live gap. It is here because the two components disagreed —
+    # Connect cleared on CHANGE and not on sign-in, this cleared on sign-in and
+    # not on change — and a first password readable on disk after it has stopped
+    # being the password is the same mistake as logging it. Both now do both.
+    _clear_initial_password()
     # A password change must revoke a stolen/older cookie: drop EVERY session for
     # this user (including this browser's), then mint a fresh one and set it on the
     # response so the acting browser stays signed in while all others are killed.
@@ -2089,6 +2096,10 @@ def admin_reset(request: Request, username: str, csrf: str = Form("")):
         return _csrf_html(_admin_page(sess, "No such user.", "err", csrf=tok), tok, 404)
     temp = secrets.token_urlsafe(12)
     _upsert_user(username, temp, u["role"], must_change=True)
+    # Unconditional, not only for the bootstrap account: the file exists to let the
+    # FIRST person in, and an administrator resetting somebody's password means
+    # somebody already is in. Keeping it past that point serves nobody.
+    _clear_initial_password()
     _drop_user_sessions(username)  # force re-login with the new password
     return _csrf_html(
         _admin_page(sess, f"Temporary password for '{username}': {temp}  (they must change it at next login)", "ok", csrf=tok), tok

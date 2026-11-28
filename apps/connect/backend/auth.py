@@ -173,6 +173,15 @@ def current_user() -> str:
 
 
 def new_session(user: str) -> str:
+    # A session means somebody got in, so the bootstrap password file has done its
+    # job. Clearing it HERE as well as in set_password is what makes the first-run
+    # message true: it said "it is deleted the first time this account signs in",
+    # and it was only deleted when the password was CHANGED. Those coincide in the
+    # normal flow, because the account is flagged must_change — but an operator who
+    # signs in and abandons the change left the file on disk, which is the mistake
+    # the file was introduced to avoid, one layer quieter. (The IdP cleared on
+    # sign-in and not on change; now both do both.)
+    _clear_initial_password()
     token = secrets.token_urlsafe(32)
     _SESSIONS[token] = {"user": user, "expires": time.time() + _SESSION_TTL}
     return token
