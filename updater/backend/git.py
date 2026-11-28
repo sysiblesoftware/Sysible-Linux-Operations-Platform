@@ -99,21 +99,84 @@ def forget_remote(root: Path) -> None:
 # inside .git/config, so every ls-remote sent a dead token and GitHub answered 401
 # -- on a PUBLIC repo, because git does not fall back to anonymous once an
 # Authorization header is configured.
-_GIT_ENV = {
-    **os.environ,
-    "GIT_TERMINAL_PROMPT": "0",
-    "GIT_ASKPASS": "",
-    "SSH_ASKPASS": "",
-    "GIT_SSH_COMMAND": os.environ.get(
-        "GIT_SSH_COMMAND", "ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new"),
-}
+def git_env() -> dict:
+    """The environment every git call runs under, built FRESH each time.
+
+    This was a module-level dict built from os.environ at import. That is a
+    snapshot: anything the process sets afterwards — PATH above all, but also
+    proxy settings, SSH configuration and SLOP's own variables — was missing
+    from it. For the status check it happened not to matter, because nothing
+    changed those after import in practice. Handing the same stale dict to the
+    actual `git pull` is a different matter: a stale PATH means a different git,
+    or none.
+
+    Found by this change breaking nine tests that set PATH to a sandbox after
+    importing this module. They were right to break: the snapshot really would
+    have replaced an operator's environment with whatever it looked like when
+    the updater first imported a module.
+    """
+    return {
+        **os.environ,
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_ASKPASS": "",
+        "SSH_ASKPASS": "",
+        "GIT_SSH_COMMAND": os.environ.get(
+            "GIT_SSH_COMMAND",
+            "ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new"),
+    }
+
+
+# The UPDATE path uses the same environment. jobs.py streams the pull through
+# its own Popen so it can log each line, which meant it inherited the plain
+# environment and none of the protection above: the status check could not be
+# stopped by a credential prompt and the actual pull could. Shared rather than
+# copied, so the two cannot drift.
+GIT_ENV = git_env          # callable: build it fresh at the point of use
+
+
+def repair_credentials(root: Path) -> list[str]:
+    """Remove a build-time credential from a checkout. Returns the keys removed.
+
+    A tree cut by actions/checkout keeps the CI job's token in .git/config as
+        [http "https://github.com/"]
+            extraheader = AUTHORIZATION: basic <base64>
+    and that token died with the job. git will not fall back to anonymous while
+    an Authorization header is configured, so every pull on a host installed
+    from such an image authenticates against a PUBLIC repository with a dead
+    credential and is refused — then asks for a username, on a container with no
+    terminal to ask on.
+
+    status() already DIAGNOSES this and prints the command to fix it by hand.
+    That was the right first step and it is not enough: the updater runs inside
+    a container, so acting on that advice means working out which checkout is
+    meant and getting a shell in there. sysiblectl repairs it automatically now;
+    the Administration button has to as well, or the CLI heals a host and the UI
+    tells the operator to go and do it themselves.
+
+    Only an AUTHORIZATION extraheader is touched — that exact shape is CI
+    residue, not something an operator writes. A credential helper, a token in a
+    remote URL and any other header are left exactly as they are.
+    """
+    names = _git(root, "config", "--local", "--name-only",
+                 "--get-regexp", r"^http\..*\.extraheader$")
+    removed: list[str] = []
+    if names.returncode != 0:
+        return removed
+    for key in names.stdout.split():
+        got = _git(root, "config", "--local", "--get-all", key)
+        if got.returncode == 0 and got.stdout.lstrip().upper().startswith("AUTHORIZATION:"):
+            if _git(root, "config", "--local", "--unset-all", key).returncode == 0:
+                removed.append(key)
+    if removed:
+        forget_remote(root)      # the cached failure described the old state
+    return removed
 
 
 def _git(root: Path, *args: str, timeout: float | None = None) -> subprocess.CompletedProcess:
     return subprocess.run(
         ["git", "-C", str(root), "-c", f"safe.directory={root}", *args],
         capture_output=True, text=True, timeout=timeout or LOCAL_TIMEOUT,
-        env=_GIT_ENV)
+        env=git_env())
 
 
 def _short(sha: str) -> str:

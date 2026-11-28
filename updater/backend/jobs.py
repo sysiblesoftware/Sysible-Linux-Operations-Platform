@@ -168,8 +168,20 @@ def _run(argv: list[str], cwd: Path) -> int:
     argv = _compose_mod.normalize(argv)
     _log(f"$ {' '.join(argv)}")
     try:
+        # git gets the non-prompting environment HERE rather than at the call
+        # site. Everything through this helper used to inherit the plain
+        # environment, so the status check — which goes through git.py — could
+        # not be stopped by a credential prompt while the actual `git pull`
+        # could: the one command where it matters most, in a container with no
+        # terminal to prompt on.
+        #
+        # Deciding it here, on argv, rather than asking each caller to pass it:
+        # the whole class of bug this sweep kept finding is a wrapper that
+        # exists and a call site that does not use it. A second git command
+        # added later cannot forget.
         p = subprocess.Popen(argv, cwd=str(cwd), stdout=subprocess.PIPE,
-                             stderr=subprocess.STDOUT, text=True, bufsize=1)
+                             stderr=subprocess.STDOUT, text=True, bufsize=1,
+                             env=git.git_env() if argv[:1] == ["git"] else None)
     except FileNotFoundError as e:
         _log(f"! {e}")
         return 127
@@ -246,6 +258,12 @@ def _update_one(key: str, root: Path, compose: Path) -> tuple[bool, str]:
     if key in WIRES_THE_CONTROLLER:
         _wire_up(key, root)
     _log(mark("pull"))
+    # Before the pull, not after it fails: a dead build-time credential makes the
+    # pull fail and there is nothing to learn from letting that happen first.
+    for key in git.repair_credentials(root):
+        _log(f"removed a build-time credential ({key}) from this checkout — it "
+             f"was baked in when the host's image was built and expired with "
+             f"that build; these repositories are public, so the pull needs none")
     rc = _run(["git", "-C", str(root), "-c", f"safe.directory={root}",
                "pull", "--ff-only"], root)
     # The pull moved HEAD, so whatever was memoised about this checkout's remote
@@ -253,8 +271,11 @@ def _update_one(key: str, root: Path, compose: Path) -> tuple[bool, str]:
     # have fetched.
     git.forget_remote(root)
     if rc != 0:
-        return False, ("git pull failed — the checkout may have local changes "
-                       "or its branch may have diverged.")
+        return False, ("git pull failed — the checkout may have local changes, "
+                       "its branch may have diverged, or a credential may be "
+                       "configured for a remote that needs none (these "
+                       "repositories are public). The job log above has git's "
+                       "own words for it.")
     # The integrated profile goes into the .env BEFORE the build, not after:
     # compose reads it there, and without it this very command rebuilds the
     # platform's six services and silently leaves the Controller, SLEP and
