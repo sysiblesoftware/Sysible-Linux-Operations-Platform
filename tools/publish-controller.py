@@ -43,7 +43,15 @@ SKIP_NAMES = {".env", ".DS_Store"}
 #                     it points at the SLOP repo instead. Changes to it are ported
 #                     by hand, and the test suite checks both copies carry them.
 #   deploy/sysible_ctl is a symlink to sysiblectl in both.
-OWNED_BY_STANDALONE = {"README.md", "requirements.txt",
+#   CLAUDE.md         a WORKING AGREEMENT is per repository, and publishing one
+#                     over another is a way to delete a rule somebody asked for.
+#                     That nearly happened: the ISO-freeze rule was added to the
+#                     standalone repo's agreement on instruction, SLOP's vendored
+#                     apps/controller/CLAUDE.md did not have it yet, and a publish
+#                     would have overwritten the rule with the copy that lacked
+#                     it. The two are kept in step by hand (both carry the rule
+#                     now), but neither is allowed to clobber the other.
+OWNED_BY_STANDALONE = {"README.md", "requirements.txt", "CLAUDE.md",
                        "deploy/sysiblectl", "deploy/sysible_ctl"}
 
 

@@ -144,3 +144,42 @@ def test_a_comment_only_difference_is_tolerated(target):
                    encoding="utf-8")
     p = _run(target, "--check")
     assert p.returncode == 0, p.stdout + p.stderr
+
+
+def test_a_working_agreement_is_never_published_over_another_repos():
+    """A CLAUDE.md belongs to the repository it is in.
+
+    This is not tidiness. The ISO-freeze rule was added to the standalone
+    repo's working agreement on instruction; SLOP's vendored
+    apps/controller/CLAUDE.md did not carry it yet, and because the publisher
+    copies apps/controller/* over the standalone root, the next publish would
+    have REPLACED that agreement with the copy that lacked the rule -- quietly
+    deleting a rule somebody had just asked for.
+
+    Both copies carry the rule now, and they are kept in step by hand. But
+    "they happen to match today" is not a guarantee, so the file is excluded
+    from publishing outright: no working agreement can overwrite another.
+    """
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("pubctl4", TOOL)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    assert "CLAUDE.md" in mod.OWNED_BY_STANDALONE, (
+        "CLAUDE.md is publishable again — a publish would overwrite the "
+        "standalone repo's working agreement with SLOP's vendored copy"
+    )
+
+
+def test_both_working_agreements_carry_the_iso_freeze_rule():
+    """Excluding the file from publishing stops one clobbering the other; it
+    does nothing to keep them in step, so that is checked separately. Whoever
+    reads either agreement must find the rule."""
+    for p in (ROOT / "apps/controller/CLAUDE.md",
+              ROOT / "CLAUDE.md"):
+        if not p.is_file():
+            continue
+        text = p.read_text()
+        assert "FREEZES" in text, (
+            f"{p} no longer carries the ISO-freeze rule, so somebody reading "
+            f"that agreement would not know not to commit during a build"
+        )
