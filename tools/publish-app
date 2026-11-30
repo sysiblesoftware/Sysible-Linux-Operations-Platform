@@ -50,11 +50,30 @@ def _save(doc: dict) -> None:
         fh.write("\n")
 
 
+# GIT MUST NEVER STOP TO ASK. Reported as:
+#
+#     Everything is public why is it asking for a password
+#
+# and it was asking because `git push` had no credentials and git's default is to
+# prompt. On a workstation with no terminal attached to this process that prompt
+# does not fail -- it BLOCKS, holding "Username for 'https://github.com':" on a
+# publish that will never finish, with no error to read and nothing to act on.
+#
+# GIT_TERMINAL_PROMPT=0 turns that wait into an immediate, named failure, which
+# is the whole difference between a hang and a message. The askpass variables are
+# cleared for the same reason: a helper left in the environment by an IDE would
+# pop a GUI dialog nobody is looking at.
+_GIT_ENV = dict(os.environ)
+_GIT_ENV["GIT_TERMINAL_PROMPT"] = "0"
+for _v in ("GIT_ASKPASS", "SSH_ASKPASS"):
+    _GIT_ENV.pop(_v, None)
+
+
 def _run(argv, cwd=None, check=True, quiet=False):
     if not quiet:
         print("   $", " ".join(argv))
     return subprocess.run(argv, cwd=cwd, check=check, text=True,
-                          capture_output=True)
+                          capture_output=True, env=_GIT_ENV)
 
 
 def _remote_head(url: str, branch: str) -> str | None:
@@ -143,6 +162,34 @@ def publish(doc: dict, key: str, dry_run: bool, force: bool, message: str) -> in
         clone = os.path.join(tmp, "repo")
         _run(["git", "clone", "--depth", "1", "--branch", app["branch"],
               app["repo"], clone])
+        # CAN WE ACTUALLY PUSH? Asked HERE, before a single file is copied.
+        #
+        # Reading proves nothing about writing on a public repo: ls-remote and
+        # clone above both succeed with no credentials at all, which is exactly
+        # why "it is public, why is it asking for a password" is a reasonable
+        # thing to ask. The permission that is missing is only ever exercised by
+        # the push, so the push is what has to be tested -- and --dry-run tests it
+        # against the real remote without writing anything.
+        #
+        # Doing it before _copy_tree matters: the old order cloned, copied,
+        # committed and only then discovered it could not push, so the work was
+        # thrown away and the operator was left holding a prompt instead of a
+        # reason.
+        probe = subprocess.run(
+            ["git", "push", "--dry-run", "origin", app["branch"]],
+            cwd=clone, text=True, capture_output=True, env=_GIT_ENV)
+        if probe.returncode != 0:
+            why = (probe.stderr or probe.stdout).strip().splitlines()
+            print("   CANNOT PUSH to %s" % app["repo"])
+            for line in why[-3:]:
+                print("    ", line)
+            print("   Nothing was changed. This host can READ that repo -- the"
+                  " clone above worked -- but not write to it.")
+            print("   Give git a credential for github.com, then run this again:")
+            print("       gh auth login && gh auth setup-git")
+            print("   or push over SSH by pointing apps/VENDORED.json at"
+                  " git@github.com:... instead of https://.")
+            return 1
         _copy_tree(here, clone)
         _run(["git", "add", "-A"], cwd=clone)
         diff = subprocess.run(["git", "diff", "--cached", "--quiet"], cwd=clone)
