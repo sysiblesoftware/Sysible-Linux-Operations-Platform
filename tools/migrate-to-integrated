@@ -62,6 +62,21 @@ run_sh() {
   bash -c "$1"
 }
 
+# Report a step that MUTATED something. ok() is for facts that are true either
+# way ("docker is installed"); this is for things only a real run did.
+#
+# A --dry-run printed `ok  sysible-controller stopped and removed` and
+# `ok  <volume> -> <backup>.tgz`, because those lines sat after a run() that had
+# just declined to do anything and printed unconditionally. Somebody reading
+# that output has every reason to believe their containers are down and their
+# backups written -- on the one invocation whose entire purpose is to touch
+# nothing. The dry run is what an operator uses to decide whether to trust the
+# real one, so it is the last place that can afford to overstate itself.
+did() {
+  if [ "$DRY" -eq 1 ]; then printf '   %s~%s   would: %s\n' "$C_DIM" "$C_OFF" "$*"; return 0; fi
+  ok "$*"
+}
+
 # --------------------------------------------------------------- preflight --
 preflight() {
   hdr "Checking this host"
@@ -205,14 +220,14 @@ for a in "${FOUND[@]}"; do
   v="${OLD_VOL[$a]}"
   run_sh "docker run --rm -v '$v':/from:ro -v '$BACKUP_DIR':/to '$IMG' tar czf '/to/$v.tgz' -C /from ." \
     || die "backing up $v failed -- nothing has been changed yet"
-  ok "$v -> $BACKUP_DIR/$v.tgz"
+  did "$v -> $BACKUP_DIR/$v.tgz"
 done
 # The platform's own volumes too. They are not being moved, but this is the one
 # moment when having them is free and the one moment it would hurt not to.
 for v in $(docker volume ls -q --filter "name=${PROJECT}_" 2>/dev/null || true); do
   case " ${NEWVOLS[*]} " in *" $v "*) continue ;; esac
   run_sh "docker run --rm -v '$v':/from:ro -v '$BACKUP_DIR':/to '$IMG' tar czf '/to/$v.tgz' -C /from ." || true
-  ok "$v -> $BACKUP_DIR/$v.tgz"
+  did "$v -> $BACKUP_DIR/$v.tgz"
 done
 
 # -- 2. stop the old stacks ---------------------------------------------------
@@ -221,7 +236,7 @@ for a in "${FOUND[@]}"; do
   c="${OLD_CONTAINER[$a]}"
   run docker stop "$c" >/dev/null 2>&1 || true
   run docker rm -f "$c" >/dev/null 2>&1 || true
-  ok "$c stopped and removed (its volume is untouched)"
+  did "$c stopped and removed (its volume is untouched)"
 done
 
 # -- 3. new volumes, populated BEFORE anything starts -------------------------
@@ -243,7 +258,7 @@ for a in "${FOUND[@]}"; do
   fi
   run_sh "docker run --rm -v '$old':/from:ro -v '$new':/to '$IMG' sh -c 'cd /from && cp -a . /to/'" \
     || die "copying $old -> $new failed. Nothing was deleted: --rollback puts this host back."
-  ok "${PRETTY[$a]}: $old -> $new"
+  did "${PRETTY[$a]}: $old -> $new"
 done
 say
 say "   ${C_DIM}The TLS certificate came with it. Agents pin the Controller's,"
@@ -270,8 +285,8 @@ if grep -q '^COMPOSE_PROFILES=' "$HERE/.env" 2>/dev/null; then
 else
   run_sh "printf 'COMPOSE_PROFILES=integrated\n' >> '$HERE/.env'"
 fi
-ok "SYSIBLE_INTEGRATED=1 and COMPOSE_PROFILES=integrated in .env -- every later"
-ok "  docker compose command carries the profile, the updater's included"
+did "SYSIBLE_INTEGRATED=1 and COMPOSE_PROFILES=integrated in .env -- every later"
+did "  docker compose command carries the profile, the updater's included"
 # --remove-orphans and the revision, both of which `sysiblectl <p> update` has
 # always passed and this did not.
 #

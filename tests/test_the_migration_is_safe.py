@@ -273,6 +273,31 @@ def test_dry_run_changes_nothing_at_all(host):
     assert not mutating, f"--dry-run issued mutating commands: {mutating}"
 
 
+@pytest.mark.skipif(not _IS_ROOT, reason="needs to get past the root check")
+def test_the_dry_run_does_not_claim_it_did_things(host):
+    """The test above proves the dry run CHANGES nothing. It did not prove the
+    dry run SAYS nothing changed, and those came apart: the report lines sat
+    after a run() that had just declined to act and printed unconditionally, so
+    a dry run announced
+
+        ok  sysible-controller stopped and removed (its volume is untouched)
+        ok  deploy_slep-data -> /var/backups/.../deploy_slep-data.tgz
+
+    An operator reads the dry run to decide whether to trust the real one. This
+    one told them their containers were down and their backups written, on the
+    single invocation whose whole purpose is to touch nothing. Mutating steps
+    report through did(), which says "would:" here and "ok" on a real run."""
+    out = host.run("--dry-run").stdout
+    liars = [l for l in out.splitlines()
+             if re.search(r"^\s*\S*ok\b", l)
+             and ("stopped and removed" in l
+                  or ".tgz" in l
+                  or re.search(r"\bin \.env\b", l)
+                  or re.search(r"-> \S+-data\b", l))]
+    assert not liars, "the dry run reports work it did not do:\n  " + "\n  ".join(liars)
+    assert "would:" in out, "mutating steps are not marked as hypothetical at all"
+
+
 # --------------------------------------------------------------------------
 # The repair must not need a registry.
 #
