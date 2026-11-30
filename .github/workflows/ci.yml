@@ -51,8 +51,18 @@ jobs:
           # rather than being hunted per app. A MISSING one must fail the install
           # here, not surface later as a collection error that reads like a
           # broken test.
+          #
+          # psutil and itsdangerous are here for the PLATFORM job, which has no
+          # reqs file of its own. Its suite is cross-app on purpose -- tests like
+          # test_an_unset_secret_never_authenticates.py import every app's server
+          # to assert that none of the seven authenticates against an unset
+          # secret -- so it reaches into apps/controller, which needs psutil
+          # (agent_bundle) and itsdangerous (Starlette SessionMiddleware). Both
+          # are in apps/controller/requirements.txt, which only the controller job
+          # installs, so the platform job collected them as import errors and
+          # that security test had been failing on every push.
           pip install pytest pyyaml fastapi httpx starlette requests paramiko \
-                      cryptography python-multipart
+                      cryptography python-multipart psutil itsdangerous
           for r in ${{ matrix.reqs }}; do
             if [ -f "$r" ]; then
               echo "::group::pip install -r $r"
