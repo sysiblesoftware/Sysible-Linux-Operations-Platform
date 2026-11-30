@@ -793,4 +793,18 @@ if [ -n "$FAILED" ]; then
   say
   say "Finished WITH PROBLEMS — these did not come up:$FAILED"
   say "Inspect with 'sysiblectl status'; the errors above are usually network, DNS, or a Docker build."
+  # EXIT NON-ZERO. Printing the problem and returning 0 is how a caller comes to
+  # report the opposite of what happened.
+  #
+  # On the first real boot of a Server ISO, every app image build failed on DNS,
+  # this block printed "Finished WITH PROBLEMS -- these did not come up:
+  # slop-gateway" -- and then exited 0. install-sysible tests only that exit
+  # code, so the very next lines of the same log read "Sysible SLOP gateway is
+  # up." Nothing was up. Had the unit's timeout not fired later for an unrelated
+  # reason, the whole first boot would have been recorded as a success with no
+  # platform on the machine.
+  #
+  # A human reads the text. Every caller reads the exit code, so the exit code
+  # is the part that has to be true.
+  exit 1
 fi
