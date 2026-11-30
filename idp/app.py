@@ -937,7 +937,20 @@ border-radius:16px;padding:28px 26px;box-shadow:var(--shadow)}
 .wide.xl input[type=password],.wide.xl select{max-width:560px}
 .wide.xl p.sub,.wide.xl details.help p{max-width:78ch}
 .brand{display:flex;align-items:center;gap:12px;margin-bottom:10px}
-.brand .brand-text{font-size:18px;letter-spacing:.2px}
+/* THE MARK MUST NOT BE WHAT GIVES WAY. Reported as "in SLOP Admin panel the
+   glyph is malformed when making the browser window skinny".
+   .brand is a flex row and a flex item's default flex-shrink is 1, so when the
+   card gets narrower than "Sysible Linux Operations Platform" needs, the only
+   thing that can yield is the 34x34 svg -- and shrinking happens on the MAIN
+   axis only, so its width came down while align-items:center held its height at
+   34. Measured on this stylesheet: 34.0x34.0 down to 1200px, 27.0x34.0 at 380px,
+   20.9x34.0 at 320px. The chip renders as a tall narrow rectangle with the
+   arches squeezed inside it, which is the malformation.
+   flex:none pins it, and the text wraps instead -- which is what a flex row with
+   a fixed-size badge and wrappable text should do. Scoped to .brand because
+   `.mark` is also a job-table cell class (.job-done .d .mark). */
+.brand .mark{flex:none}
+.brand .brand-text{font-size:18px;letter-spacing:.2px;min-width:0}
 .brand b{color:var(--accent);font-weight:700}
 h1{font-size:19px;margin:.2em 0 .1em}
 p.sub{color:var(--muted);margin:.1em 0 1.2em;font-size:13.5px;line-height:1.55}
