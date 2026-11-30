@@ -38,11 +38,30 @@ SKIP_NAMES = {".env", ".DS_Store"}
 #                     file beside it to point at.
 #   requirements.txt  same pins, different comment — each explains the pin in the
 #                     terms of its own repo's CI history. The PINS are compared.
-#   deploy/sysiblectl the standalone copy has no `first-run` verb, because that
-#                     verb runs SLOP's install.sh and this repo has no install.sh;
-#                     it points at the SLOP repo instead. Changes to it are ported
-#                     by hand, and the test suite checks both copies carry them.
-#   deploy/sysible_ctl is a symlink to sysiblectl in both.
+#   deploy/sysible_ctl is a symlink to sysiblectl in both, so there is nothing to
+#                     copy and copying it would replace a link with a file.
+#
+# deploy/sysiblectl USED TO BE ON THIS LIST and is not any more. The reason given
+# was that the standalone copy has no `first-run` verb, because that verb runs
+# SLOP's install.sh and this repo has none, and that "changes to it are ported by
+# hand, and the test suite checks both copies carry them". Measured, all three
+# parts of that had stopped being true:
+#
+#   * NEITHER copy has a first-run verb branch any more.
+#   * The porting had not happened. The standalone copy was 2154 lines against
+#     2593 here, missing eleven functions this one has -- including the
+#     BuildKit/DNS diagnosis, the stripper for a build-time credential left in a
+#     checkout, the first-run update offer and the build-landed check -- and
+#     carrying NONE of its own. The five code lines unique to it were older forms
+#     of lines that have since changed here; its volume backup, for instance, was
+#     the version without `umask 077` and the 0600 chmod.
+#   * The test that was supposed to catch that reads
+#     /home/user/Sysible-Controller/deploy/sysiblectl and SKIPS when it is absent,
+#     which in CI it always is. It has never run there.
+#
+# So the CLI publishes with the rest of apps/controller now, and the drift alarm
+# covers it like everything else. A Controller-only host was running an older CLI
+# than a SLOP host, and nothing anywhere said so.
 #   CLAUDE.md         a WORKING AGREEMENT is per repository, and publishing one
 #                     over another is a way to delete a rule somebody asked for.
 #                     That nearly happened: the ISO-freeze rule was added to the
@@ -52,7 +71,7 @@ SKIP_NAMES = {".env", ".DS_Store"}
 #                     it. The two are kept in step by hand (both carry the rule
 #                     now), but neither is allowed to clobber the other.
 OWNED_BY_STANDALONE = {"README.md", "requirements.txt", "CLAUDE.md",
-                       "deploy/sysiblectl", "deploy/sysible_ctl"}
+                       "deploy/sysible_ctl"}
 
 
 def publishable(root: Path):

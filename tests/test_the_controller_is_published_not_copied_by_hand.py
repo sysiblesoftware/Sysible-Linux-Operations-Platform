@@ -183,3 +183,46 @@ def test_both_working_agreements_carry_the_iso_freeze_rule():
             f"{p} no longer carries the ISO-freeze rule, so somebody reading "
             f"that agreement would not know not to commit during a build"
         )
+
+
+def test_the_cli_is_published_and_not_hand_ported():
+    """deploy/sysiblectl was excluded as "ported by hand", and it was not.
+
+    The exclusion's stated reason was that the standalone copy has no `first-run`
+    verb (it runs SLOP's install.sh, which that repo has none of). Measured, every
+    part of that had lapsed: neither copy has a first-run branch any more, the
+    standalone was 2154 lines against 2593 here with eleven functions missing and
+    none of its own, and the test meant to catch the gap reads a path outside the
+    repo and SKIPS whenever it is absent -- which in CI is always.
+
+    The CLI is what an operator types. Letting it be the one file kept in step by
+    hand, behind a guard that never ran, is how a Controller-only host ended up
+    running an older CLI than a SLOP host with nothing saying so.
+    """
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("pubctl5", TOOL)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    assert "deploy/sysiblectl" not in mod.OWNED_BY_STANDALONE, (
+        "the CLI is excluded from publishing again — it will drift, and the only "
+        "guard against that is a test that skips outside this machine")
+    # The symlink stays excluded: copying it would replace a link with a file.
+    assert "deploy/sysible_ctl" in mod.OWNED_BY_STANDALONE, (
+        "deploy/sysible_ctl is a symlink to sysiblectl; publishing it would "
+        "replace that link with a copy of the file")
+
+
+def test_publishing_the_cli_carries_the_build_landed_check(target):
+    """The specific fix that exposed this: a guard added to SLOP's CLI has to
+    reach the published one, or it protects only half the installs."""
+    cli = target / "deploy" / "sysiblectl"
+    if not cli.exists():
+        import pytest
+        pytest.skip("the throwaway target has no CLI to compare")
+    before = cli.read_text(encoding="utf-8")
+    assert "_verify_build_landed" in (SRC / "deploy" / "sysiblectl").read_text(
+        encoding="utf-8"), "SLOP's own CLI has lost the build-landed check"
+    _run(target)
+    assert "_verify_build_landed" in cli.read_text(encoding="utf-8"), \
+        "the publish left the CLI behind"
+    assert before != cli.read_text(encoding="utf-8") or "_verify_build_landed" in before
