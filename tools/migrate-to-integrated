@@ -320,8 +320,39 @@ MIG_REV="$(git -C "$HERE" rev-parse --short=12 HEAD 2>/dev/null || true)"
 # copier_image() above already follows.
 MIG_BUILD="--build"
 MISSING=""
+# NOT BUILT BY THE PLATFORM IS NOT THE SAME AS NOT BUILT, and the name alone
+# cannot tell them apart: the standalone deploy this migrates AWAY from tags its
+# image `sysible-slep:latest` too (apps/slep/deploy/docker-compose.yml), the same
+# name the platform uses. So `docker image inspect` finds the OLD deployment's
+# image and concludes the platform's is already built.
+#
+# The migration then starts it. The split is repaired and the data moves, both
+# correctly -- and the code that runs is still the old checkout's. Every check
+# passes, the portal shows one updatable row, and a feature sitting in apps/ is
+# nowhere on screen. That is the fault this tool exists to end, so it must not
+# reintroduce it one layer down and report success.
+#
+# Told apart by the build stamp: only the platform's compose passes SYSIBLE_REV,
+# so an image with no stamp, or one from another commit, did not come from this
+# checkout. Still no rebuild -- that needs a registry, and a half-migrated host
+# is the worst place to find out it cannot reach one -- but the operator is told,
+# with the command to run once it can.
+STALE=""
 for _img in sysible-controller:latest sysible-slep:latest sysible-connect:latest; do
-  docker image inspect "$_img" >/dev/null 2>&1 || MISSING="$MISSING $_img"
+  if ! docker image inspect "$_img" >/dev/null 2>&1; then
+    MISSING="$MISSING $_img"
+    continue
+  fi
+  _r="$(docker image inspect "$_img" \
+          --format '{{range .Config.Env}}{{println .}}{{end}}' 2>/dev/null \
+        | sed -n 's/^SYSIBLE_REV=//p' | head -1)"
+  if [ -z "$_r" ]; then
+    STALE="$STALE
+       $_img - no build stamp, so not built by the platform"
+  elif [ -n "$MIG_REV" ] && [ "$_r" != "$MIG_REV" ]; then
+    STALE="$STALE
+       $_img - built from $_r, this checkout is $MIG_REV"
+  fi
 done
 if [ -z "$MISSING" ]; then
   MIG_BUILD=""
@@ -330,6 +361,16 @@ if [ -z "$MISSING" ]; then
 else
   warn "not built yet:$MISSING"
   warn "  these have to be built, which needs a registry for the base layers"
+fi
+if [ -n "$STALE" ]; then
+  warn "these images did NOT come from this checkout:$STALE"
+  warn "  Your data still moves and the split deployment is still repaired."
+  warn "  What RUNS is the code already inside those images, so anything added to"
+  warn "  apps/ since they were built will not be on screen, with every check"
+  warn "  green. Rebuild once a registry is reachable:"
+  warn "    cd '$HERE' && SYSIBLE_SLOP_REV='$MIG_REV' \\"
+  warn "      ${DC[*]} -f docker-compose.yml -f docker-compose.integrated.yml \\"
+  warn "      --profile integrated up -d --build"
 fi
 run_sh "cd '$HERE' && SYSIBLE_SLOP_REV='$MIG_REV' ${DC[*]} -f docker-compose.yml -f docker-compose.integrated.yml --profile integrated up -d $MIG_BUILD --remove-orphans" \
   || die "compose could not bring the platform up (the error is above).

@@ -62,7 +62,19 @@ case "$1" in
       esac
     fi
     exit 0 ;;
-  image) grep -qx "${*: -1}" "$S/images" 2>/dev/null && exit 0 || exit 1 ;;
+  image)
+    # `docker image inspect <img> --format ...` asks for the build stamp; a bare
+    # `docker image inspect <img>` asks only whether it exists. The tool needs
+    # both and they answer differently, so the shim has to tell them apart.
+    case "$*" in
+      *--format*)
+        grep -qx "$3" "$S/images" 2>/dev/null || exit 1
+        rev="$(sed -n "s|^$3 ||p" "$S/image_revs" 2>/dev/null | head -1)"
+        [ -n "$rev" ] && echo "SYSIBLE_REV=$rev"
+        echo "PATH=/usr/bin"
+        exit 0 ;;
+      *) grep -qx "${*: -1}" "$S/images" 2>/dev/null && exit 0 || exit 1 ;;
+    esac ;;
   volume)
     case "$2" in
       inspect) grep -qx "$3" "$S/volumes" 2>/dev/null && exit 0 || exit 1 ;;
@@ -351,11 +363,18 @@ def test_it_says_which_way_it_went_and_why():
 def test_a_missing_image_still_builds():
     """The flag is conditional, not removed. A host that genuinely has no image
     must still be able to build one."""
+    # Bounded by the code, not by a character count. This used to take a
+    # 900-byte window after the default, which made it a test of how much
+    # COMMENT sat in between -- adding an explanation to the block failed it
+    # while the behaviour was untouched.
     text = _tool_text()
-    i = text.index("MIG_BUILD=\"--build\"")
-    window = text[i:i + 900]
-    assert 'MIG_BUILD=""' in window, "there is no path that keeps the build"
-    assert "MISSING" in window
+    default = text.index('MIG_BUILD="--build"')
+    cleared = text.index('MIG_BUILD=""', default)
+    used = text.index("$MIG_BUILD", cleared)
+    assert default < cleared < used, \
+        "the build flag is never cleared before the command that uses it"
+    assert "MISSING" in text[default:used], \
+        "nothing decides between building and not"
 
 
 def test_the_tool_is_still_valid_shell():
