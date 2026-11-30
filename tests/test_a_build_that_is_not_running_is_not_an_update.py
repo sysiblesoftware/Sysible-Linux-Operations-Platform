@@ -1,0 +1,169 @@
+"""`update` must not report success over containers running the old code.
+
+`docker compose up -d --build` exits 0 for two different outcomes: it built a new
+image AND recreated the container onto it, or it built a new image and left the
+container exactly where it was. Only the first is an update, and nothing told
+them apart -- so a green `sysiblectl update slop` could leave every container
+serving the code it was already serving.
+
+This is the fault that cost a day from the outside: the checkout commit was
+right, the image timestamp was right, both were checked repeatedly, and the
+container was still older than both. The one comparison never made was the
+container against the image.
+
+So two questions are asked after the build, because they fail differently:
+
+  1. Is the container's image the image its tag points at NOW? `docker inspect
+     <container> --format {{.Image}}` against `docker image inspect <tag>
+     --format {{.Id}}`. Either alone tells you nothing, which is precisely why
+     either alone was what got looked at.
+  2. Is the commit baked into that image the commit just built from? The compose
+     file passes SYSIBLE_REV as a build arg and keeps it as an ENV, so a running
+     container can be asked which source it came from.
+
+These tests EXECUTE the real functions out of the shipped sysiblectl with docker
+stubbed, because a Python restatement of a shell rule is a second thing to keep
+in step and the shell one is what runs.
+"""
+import subprocess
+import textwrap
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+CTL = ROOT / "apps/controller/deploy/sysiblectl"
+
+
+def _extract(name):
+    """Pull one shell function out of the real script, braces balanced."""
+    src = CTL.read_text()
+    start = src.index(f"\n{name}() {{") + 1
+    i = src.index("{", start)
+    depth, j = 0, i
+    while True:
+        if src[j] == "{":
+            depth += 1
+        elif src[j] == "}":
+            depth -= 1
+            if depth == 0:
+                break
+        j += 1
+    return src[start:j + 1]
+
+
+def _run(containers, want, tag_ids=None, revs=None):
+    """Drive _verify_build_landed against a stubbed docker.
+
+    containers: list of (id, name, image_id, config_image, rev)
+    tag_ids:    {tag: image_id_the_tag_points_at_now}
+    """
+    tag_ids = tag_ids or {}
+    lines = []
+    for cid, name, img, ctag, rev in containers:
+        lines.append(f"{cid}|{name}|{img}|{ctag}|{rev}")
+    table = "\n".join(lines)
+    tags = "\n".join(f"{t}|{i}" for t, i in tag_ids.items())
+    script = textwrap.dedent("""\
+        set -u
+        _err()  { printf 'ERR %s\\n' "$*"; }
+        _warn() { printf 'WARN %s\\n' "$*"; }
+        _ok()   { printf 'OK %s\\n' "$*"; }
+        _p_pretty() { printf 'Product'; }
+        TABLE='@@TABLE@@'
+        TAGS='@@TAGS@@'
+        _row() { printf '%s\\n' "$TABLE" | awk -F'|' -v id="$1" '$1==id'; }
+        docker() {
+          if [ "$1" = "inspect" ]; then
+            id="$2"; fmt="$4"
+            r="$(_row "$id")"
+            case "$fmt" in
+              *Config.Env*)   printf 'PATH=/usr/bin\\nSYSIBLE_REV=%s\\n' "$(printf '%s' "$r" | cut -d'|' -f5)" ;;
+              *.Name*)        printf '/%s\\n' "$(printf '%s' "$r" | cut -d'|' -f2)" ;;
+              *Config.Image*) printf '%s\\n' "$(printf '%s' "$r" | cut -d'|' -f4)" ;;
+              *.Image*)       printf '%s\\n' "$(printf '%s' "$r" | cut -d'|' -f3)" ;;
+            esac
+            return 0
+          fi
+          if [ "$1 $2" = "image inspect" ]; then
+            t="$3"
+            v="$(printf '%s\\n' "$TAGS" | awk -F'|' -v t="$t" '$1==t{print $2}')"
+            [ -n "$v" ] || return 1
+            printf '%s\\n' "$v"; return 0
+          fi
+          return 0
+        }
+        _compose() { printf '%s\\n' "$TABLE" | awk -F'|' 'NF{print $1}'; }
+        @@FNS@@
+        _verify_build_landed slop '@@WANT@@'; echo "rc=$?"
+        """)
+    script = (script.replace("@@TABLE@@", table).replace("@@TAGS@@", tags)
+                    .replace("@@WANT@@", want)
+                    .replace("@@FNS@@", _extract("_container_rev") + "\n"
+                             + _extract("_verify_build_landed")))
+    p = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=60)
+    assert p.returncode == 0, p.stderr
+    return p.stdout
+
+
+def test_it_passes_when_every_container_is_the_build_just_made():
+    out = _run(
+        [("c1", "sysible-controller", "sha256:aaa", "sysible-controller:latest", "abc123"),
+         ("c2", "sysible-slep", "sha256:bbb", "sysible-slep:latest", "abc123")],
+        want="abc123",
+        tag_ids={"sysible-controller:latest": "sha256:aaa",
+                 "sysible-slep:latest": "sha256:bbb"})
+    assert "rc=0" in out, out
+    assert "All 2 built container(s)" in out, out
+
+
+def test_it_catches_the_tag_moving_without_the_container():
+    """THE one that hid. The image is new, the tag points at it, and the
+    container was never recreated -- so nothing is running what was built."""
+    out = _run(
+        [("c1", "sysible-controller", "sha256:OLD", "sysible-controller:latest", "abc123")],
+        want="abc123",
+        tag_ids={"sysible-controller:latest": "sha256:NEW"})
+    assert "rc=1" in out, out
+    assert "never moved onto it" in out, out
+    assert "sysible-controller" in out
+
+
+def test_it_catches_a_container_built_from_another_commit():
+    out = _run(
+        [("c1", "sysible-slep", "sha256:aaa", "sysible-slep:latest", "oldrev")],
+        want="abc123",
+        tag_ids={"sysible-slep:latest": "sha256:aaa"})
+    assert "rc=1" in out, out
+    assert "built from oldrev, expected abc123" in out, out
+
+
+def test_it_does_not_judge_images_this_platform_did_not_build():
+    """caddy and postgres carry no build stamp. Failing on them would make the
+    check cry wolf on every single update, which is how a check gets removed."""
+    out = _run(
+        [("c1", "sysible-gateway", "sha256:ccc", "caddy:2", ""),
+         ("c2", "sysible-controller", "sha256:aaa", "sysible-controller:latest", "abc123")],
+        want="abc123",
+        tag_ids={"sysible-controller:latest": "sha256:aaa"})
+    assert "rc=0" in out, out
+    assert "All 1 built container(s)" in out, "the stock image was counted as ours"
+
+
+def test_a_check_that_cannot_run_says_so_rather_than_passing_quietly():
+    """No commit to compare against (not a git checkout). Silence here would read
+    exactly like a successful verification."""
+    out = _run([("c1", "sysible-controller", "sha256:aaa", "x:latest", "abc123")], want="")
+    assert "rc=0" in out, out
+    assert "Cannot confirm" in out, out
+
+
+def test_the_update_path_refuses_when_the_build_did_not_land():
+    """The wiring, not just the function: a mismatch has to stop `update` from
+    reporting success, and be reported before the health verdict -- a container
+    that is healthy and running last week's code is the whole point."""
+    src = CTL.read_text()
+    assert "_verify_build_landed \"$p\" \"$rev\" || land_rc=1" in src
+    land = src.index('if [[ $land_rc -ne 0 ]]; then')
+    health = src.index('if [[ $health_rc -ne 0 ]]; then')
+    ok = src.index('_ok "$(_p_pretty "$p") updated')
+    assert land < health < ok, \
+        "the landed check must be reported before health and before success"

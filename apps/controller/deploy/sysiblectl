@@ -1103,6 +1103,10 @@ p_update() {
   _compose ps 2>/dev/null || docker ps -a --filter "name=^/${CONTAINER}$" --format 'table {{.Names}}\t{{.Status}}\t{{.Ports}}'
   local health_rc=0
   _health_wait "$p" || health_rc=1
+  # Asked after the health wait, because a container that is still coming up has
+  # not necessarily been recreated yet.
+  local land_rc=0
+  _verify_build_landed "$p" "$rev" || land_rc=1
   if [[ $gw_rc -ne 0 ]]; then
     # The images were rebuilt, but the gateway is NOT running the config that was
     # just pulled. Saying "updated" here is the lie that hid this for a whole day.
@@ -1116,6 +1120,13 @@ p_update() {
     _err "$(_p_pretty "$p"): rebuilt from the code ALREADY on disk — the source never advanced, so this is not an update to newer code (see above)."
     return 1
   fi
+  if [[ $land_rc -ne 0 ]]; then
+    # Reported BEFORE health, because a container that is healthy and running last
+    # week's code is the failure this check exists for: everything else goes green
+    # and the fix that was just built never ships.
+    _err "$(_p_pretty "$p"): rebuilt, but the new images are not what is running (see above)."
+    return 1
+  fi
   if [[ $health_rc -ne 0 ]]; then
     # Everything above may have succeeded and the thing still not serve. Reporting
     # "updated" over a product that answers nothing is the same lie as reporting a
@@ -1124,6 +1135,81 @@ p_update() {
     return 1
   fi
   _ok "$(_p_pretty "$p") updated${after:+ to $after}. Volume '$(_p_volume "$p")' preserved."
+}
+
+# DID THE BUILD ACTUALLY BECOME WHAT IS RUNNING?
+#
+# `compose up -d --build` reports success for two different outcomes: it built a
+# new image AND recreated the container onto it, or it built a new image and left
+# the container where it was. Only the first is an update. Nothing here told them
+# apart, so a green `sysiblectl update slop` could leave every container running
+# the code it was already running.
+#
+# This is not hypothetical and it is not rare. Chasing it from the outside, the
+# checkout commit was right and the image timestamp was right -- both were
+# checked, repeatedly -- and the container was still older than both, because the
+# one thing never compared was the container against the image. That is the
+# comparison below.
+#
+# Two questions, because they fail differently:
+#
+#   1. Is the container's image the image its tag points at NOW? If the tag moved
+#      and the container did not, compose built something nothing is running.
+#      This is the one that hid: `docker inspect <container> --format {{.Image}}`
+#      against `docker image inspect <tag> --format {{.Id}}`. Looking at either
+#      alone tells you nothing, which is exactly why looking at either alone was
+#      what happened.
+#   2. Is the commit baked into that image the commit we just built from?
+#      SYSIBLE_REV is passed as a build arg by the compose file and kept as an ENV
+#      (see docker-compose.yml's header), so the running container can be asked
+#      which source it came from rather than inferred from file dates.
+#
+# Only images THIS platform builds carry the stamp. Stock images -- caddy,
+# postgres -- carry none and are not ours to judge, so an unstamped container is
+# skipped rather than failed.
+_container_rev() {
+  docker inspect "$1" --format '{{range .Config.Env}}{{println .}}{{end}}' 2>/dev/null \
+    | sed -n 's/^SYSIBLE_REV=//p' | head -1
+}
+
+_verify_build_landed() {
+  local p="$1" want="$2" ids id name got cimg ctag timg bad="" checked=0
+  if [[ -z "$want" ]]; then
+    # Not a git checkout, so there is no commit to compare against. Say so rather
+    # than passing silently: a check that cannot run is not a check that passed.
+    _warn "  Cannot confirm the running containers are the build just made:"
+    _warn "  this product is not a git checkout, so there is no commit to compare."
+    return 0
+  fi
+  ids="$(_compose ps -q 2>/dev/null || true)"
+  [[ -n "$ids" ]] || return 0
+  while read -r id; do
+    [[ -n "$id" ]] || continue
+    got="$(_container_rev "$id")"
+    [[ -n "$got" ]] || continue            # stock image, not built here
+    checked=$((checked + 1))
+    name="$(docker inspect "$id" --format '{{.Name}}' 2>/dev/null | sed 's|^/||')"
+    cimg="$(docker inspect "$id" --format '{{.Image}}' 2>/dev/null)"
+    ctag="$(docker inspect "$id" --format '{{.Config.Image}}' 2>/dev/null)"
+    timg="$(docker image inspect "$ctag" --format '{{.Id}}' 2>/dev/null || true)"
+    if [[ -n "$timg" && -n "$cimg" && "$timg" != "$cimg" ]]; then
+      bad="$bad
+       ${name:-$id}: running image ${cimg#sha256:}, but $ctag is now ${timg#sha256:}
+         -- a new image was built and this container was never moved onto it"
+    elif [[ "$got" != "$want" ]]; then
+      bad="$bad
+       ${name:-$id}: built from $got, expected $want"
+    fi
+  done <<< "$ids"
+  if [[ -n "$bad" ]]; then
+    _err "$(_p_pretty "$p"): the build did NOT become what is running:$bad"
+    _warn "  The command would otherwise have reported success over containers"
+    _warn "  serving the code they were already serving."
+    _warn "  Force it onto the new images:  $(basename "$0") $p update --force-recreate"
+    return 1
+  fi
+  (( checked > 0 )) && _ok "All $checked built container(s) are running this build ($want)."
+  return 0
 }
 
 # Has the Caddyfile changed since the running gateway read it?
