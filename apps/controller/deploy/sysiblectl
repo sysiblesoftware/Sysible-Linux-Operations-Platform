@@ -1248,7 +1248,7 @@ _container_rev() {
 }
 
 _verify_build_landed() {
-  local p="$1" want="$2" ids id name got cimg ctag timg bad="" checked=0
+  local p="$1" want="$2" ids id name got cimg ctag timg bad="" unconfirmed="" checked=0
   if [[ -z "$want" ]]; then
     # Not a git checkout, so there is no commit to compare against. Say so rather
     # than passing silently: a check that cannot run is not a check that passed.
@@ -1260,13 +1260,31 @@ _verify_build_landed() {
   [[ -n "$ids" ]] || return 0
   while read -r id; do
     [[ -n "$id" ]] || continue
-    got="$(_container_rev "$id")"
-    [[ -n "$got" ]] || continue            # stock image, not built here
-    checked=$((checked + 1))
     name="$(docker inspect "$id" --format '{{.Name}}' 2>/dev/null | sed 's|^/||')"
     cimg="$(docker inspect "$id" --format '{{.Image}}' 2>/dev/null)"
     ctag="$(docker inspect "$id" --format '{{.Config.Image}}' 2>/dev/null)"
     timg="$(docker image inspect "$ctag" --format '{{.Id}}' 2>/dev/null || true)"
+    got="$(_container_rev "$id")"
+    if [[ -z "$got" ]]; then
+      # NO SYSIBLE_REV. This used to `continue` with the comment "stock image,
+      # not built here", which is true of caddy or postgres and NOT true of one
+      # of ours that lost its stamp -- and that second case is exactly what this
+      # function exists to catch. Skipping it meant an unstamped image of ours
+      # was reported as a clean run, which is the failure wearing a tick.
+      #
+      # Telling them apart without guessing at names: an image that was PULLED
+      # carries at least one RepoDigest, because that digest is what it was
+      # pulled by. An image built on this host has none. So no stamp AND no
+      # RepoDigest means a local build of ours that cannot be confirmed.
+      local digests
+      digests="$(docker image inspect "$ctag" --format '{{len .RepoDigests}}' 2>/dev/null || echo 1)"
+      if [[ "${digests:-1}" == "0" ]]; then
+        unconfirmed="$unconfirmed
+       ${name:-$id}: $ctag was built on this host but carries no SYSIBLE_REV"
+      fi
+      continue
+    fi
+    checked=$((checked + 1))
     if [[ -n "$timg" && -n "$cimg" && "$timg" != "$cimg" ]]; then
       bad="$bad
        ${name:-$id}: running image ${cimg#sha256:}, but $ctag is now ${timg#sha256:}
@@ -1283,7 +1301,18 @@ _verify_build_landed() {
     _warn "  Force it onto the new images:  $(basename "$0") $p update --force-recreate"
     return 1
   fi
+  if [[ -n "$unconfirmed" ]]; then
+    # NOT a hard failure: a host carrying an image built before stamping existed
+    # is in this state through no fault of its own, and refusing to finish would
+    # strand it. But it is said out loud, because "nothing was checked" and
+    # "everything checked out" must never read the same.
+    _warn "$(_p_pretty "$p"): could not confirm what these are running:$unconfirmed"
+    _warn "  Rebuild them to stamp the image:  $(basename "$0") rebuild $p"
+  fi
   (( checked > 0 )) && _ok "All $checked built container(s) are running this build ($want)."
+  if (( checked == 0 )) && [[ -z "$unconfirmed" ]]; then
+    _warn "$(_p_pretty "$p"): nothing to verify -- no container here was built from source."
+  fi
   return 0
 }
 

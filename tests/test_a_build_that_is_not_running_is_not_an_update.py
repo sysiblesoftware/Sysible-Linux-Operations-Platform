@@ -51,11 +51,12 @@ def _extract(name):
     return src[start:j + 1]
 
 
-def _run(containers, want, tag_ids=None, revs=None):
+def _run(containers, want, tag_ids=None, revs=None, local_tags=()):
     """Drive _verify_build_landed against a stubbed docker.
 
     containers: list of (id, name, image_id, config_image, rev)
     tag_ids:    {tag: image_id_the_tag_points_at_now}
+    local_tags: tags whose image has NO RepoDigests, i.e. built here, not pulled
     """
     tag_ids = tag_ids or {}
     lines = []
@@ -71,6 +72,7 @@ def _run(containers, want, tag_ids=None, revs=None):
         _p_pretty() { printf 'Product'; }
         TABLE='@@TABLE@@'
         TAGS='@@TAGS@@'
+        LOCAL_TAGS='@@LOCAL@@'
         _row() { printf '%s\\n' "$TABLE" | awk -F'|' -v id="$1" '$1==id'; }
         docker() {
           if [ "$1" = "inspect" ]; then
@@ -85,7 +87,14 @@ def _run(containers, want, tag_ids=None, revs=None):
             return 0
           fi
           if [ "$1 $2" = "image inspect" ]; then
-            t="$3"
+            t="$3"; fmt="$5"
+            case "$fmt" in
+              *RepoDigests*)
+                # A PULLED image carries at least one RepoDigest -- that digest
+                # is what it was pulled by. One built here carries none.
+                case " $LOCAL_TAGS " in *" $t "*) printf '0\\n' ;; *) printf '1\\n' ;; esac
+                return 0 ;;
+            esac
             v="$(printf '%s\\n' "$TAGS" | awk -F'|' -v t="$t" '$1==t{print $2}')"
             [ -n "$v" ] || return 1
             printf '%s\\n' "$v"; return 0
@@ -97,6 +106,7 @@ def _run(containers, want, tag_ids=None, revs=None):
         _verify_build_landed slop '@@WANT@@'; echo "rc=$?"
         """)
     script = (script.replace("@@TABLE@@", table).replace("@@TAGS@@", tags)
+                    .replace("@@LOCAL@@", " ".join(local_tags))
                     .replace("@@WANT@@", want)
                     .replace("@@FNS@@", _extract("_container_rev") + "\n"
                              + _extract("_verify_build_landed")))
@@ -199,3 +209,43 @@ def test_the_flag_is_off_unless_asked_for():
     src = CTL.read_text()
     assert "local force_recreate=0" in src, \
         "force-recreate is not defaulted off"
+
+
+# --- an image of OURS that lost its stamp is not a stock image ---------------
+# `[[ -n "$got" ]] || continue` was commented "stock image, not built here". True
+# of caddy or postgres; NOT true of one of ours whose build did not stamp it --
+# and that is the case this whole function exists to catch, so skipping it
+# reported the failure as a clean run.
+#
+# They are told apart without guessing at names: a PULLED image has a RepoDigest,
+# because that digest is what it was pulled by. One built on this host has none.
+
+def test_an_unstamped_image_built_here_is_reported_not_skipped():
+    out = _run([("c1", "sysible-slep", "sha256:aaa", "slop-slep", "")],
+               "deadbeef", tag_ids={"slop-slep": "sha256:aaa"},
+               local_tags=("slop-slep",))
+    assert "could not confirm" in out, (
+        "an unstamped locally-built image was skipped in silence; that is the "
+        f"failure this check exists to catch.\n{out}"
+    )
+    assert "sysible-slep" in out, f"the warning does not name the container:\n{out}"
+    assert "rc=0" in out, "it must warn, not fail -- a host carrying a pre-stamp image is stranded otherwise"
+
+
+def test_a_pulled_image_without_a_stamp_is_still_left_alone():
+    """caddy, postgres and friends have no SYSIBLE_REV and never will. Warning
+    about them on every update is how a warning stops being read."""
+    out = _run([("c1", "slop-caddy", "sha256:bbb", "caddy:2", "")],
+               "deadbeef", tag_ids={"caddy:2": "sha256:bbb"})
+    assert "could not confirm" not in out, f"a pulled stock image was flagged:\n{out}"
+    assert "rc=0" in out
+
+
+def test_nothing_checked_does_not_read_as_everything_verified():
+    """Silence after a check that examined nothing is indistinguishable from
+    silence after a check that passed."""
+    out = _run([("c1", "slop-caddy", "sha256:bbb", "caddy:2", "")],
+               "deadbeef", tag_ids={"caddy:2": "sha256:bbb"})
+    assert "nothing to verify" in out, (
+        f"a run that verified no containers said nothing at all:\n{out}"
+    )
