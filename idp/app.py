@@ -1388,8 +1388,21 @@ fieldset[id^=cfg-]{scroll-margin-top:16px}
 .foot{margin-top:1.4em;color:var(--faint);font-size:12px;text-align:center;letter-spacing:.04em}
 fieldset{border:1px solid var(--line);border-radius:12px;padding:14px 16px;margin:1.2em 0 0}
 legend{color:var(--muted);font-size:12.5px;padding:0 6px}
+/* The sun/moon are INLINE SVG, not text. U+2600 and U+263E are in none of the
+   fonts this stack names (-apple-system / Segoe UI / Roboto / Helvetica / Arial
+   all lack the astronomical block), so every browser substituted whatever symbol
+   font it had and drew a thin, lopsided crescent with foreign metrics -- measured
+   at 13.5x17 in a 34x34 button. There was no centring either: width/height with no
+   flex leaves a glyph sitting wherever its baseline falls, low and to the left.
+   Two CSS fixes went at the box and neither could touch the cause, because the
+   cause was the font. An SVG has no font dependency and exact geometry. */
 .theme-btn{position:fixed;top:16px;right:16px;background:transparent;border:1px solid var(--line);
-color:var(--muted);width:34px;height:34px;border-radius:8px;cursor:pointer;font-size:15px;line-height:1}
+color:var(--muted);width:34px;height:34px;border-radius:8px;cursor:pointer;padding:0;
+display:inline-flex;align-items:center;justify-content:center}
+.theme-btn svg{width:16px;height:16px;display:block;flex:none}
+.theme-btn .i-moon{display:none}
+:root[data-theme="light"] .theme-btn .i-sun{display:none}
+:root[data-theme="light"] .theme-btn .i-moon{display:block}
 .theme-btn:hover{color:var(--text);border-color:var(--accent)}
 """
 
@@ -1515,7 +1528,19 @@ def _page(title: str, body: str, wide: bool = False, xl: bool = False) -> str:
         f"<script>{_THEME_JS}</script>"
         f"<style>{_CSS}</style></head><body>"
         f"<div class=bg></div>"
-        f"<button class=theme-btn id=theme title='Toggle light / dark' aria-label='Toggle theme'>&#9728;</button>"
+        # Both icons ship in the markup and CSS picks one off <html data-theme>, so the
+        # right one is correct before any script runs and the toggle needs no DOM
+        # writing -- which also means nothing can wipe the SVGs the way setting
+        # textContent used to.
+        f"<button class=theme-btn id=theme title='Toggle light / dark' aria-label='Toggle theme'>"
+        f"<svg class=i-sun viewBox='0 0 24 24' fill=none stroke=currentColor stroke-width=2"
+        f" stroke-linecap=round aria-hidden=true><circle cx=12 cy=12 r=4.2/>"
+        f"<path d='M12 2.2v2.6M12 19.2v2.6M2.2 12h2.6M19.2 12h2.6M5.1 5.1l1.8 1.8"
+        f"M17.1 17.1l1.8 1.8M18.9 5.1l-1.8 1.8M6.9 17.1l-1.8 1.8'/></svg>"
+        f"<svg class=i-moon viewBox='0 0 24 24' fill=none stroke=currentColor stroke-width=2"
+        f" stroke-linecap=round stroke-linejoin=round aria-hidden=true>"
+        f"<path d='M20.5 14.2A8.6 8.6 0 0 1 9.8 3.5a8.6 8.6 0 1 0 10.7 10.7z'/></svg>"
+        f"</button>"
         f"<div class='card{' wide' if (wide or xl) else ''}{' xl' if xl else ''}'>"
         f"<div class=brand>{_MARK}<div class=brand-text>Sysible <b>Linux Operations Platform</b></div></div>"
         f"{body}"
@@ -1538,10 +1563,11 @@ def _page(title: str, body: str, wide: bool = False, xl: bool = False) -> str:
         # localStorage directly from here is what let this drift in the first
         # place.
         f"<script>(function(){{var b=document.getElementById('theme'),r=document.documentElement;"
-        f"function s(){{b.textContent=r.getAttribute('data-theme')==='light'?'\\u263e':'\\u2600'}}s();"
-        f"addEventListener('storage',s);"
+        # No storage listener here: the shared pre-paint snippet already applies a
+        # theme changed in another tab to <html data-theme>, and the icon is chosen
+        # from that attribute by CSS, so it follows with nothing to wire up.
         f"b.addEventListener('click',function(){{"
-        f"window.sysibleTheme.set(r.getAttribute('data-theme')==='light'?'dark':'light');s()}})}})();</script>"
+        f"window.sysibleTheme.set(r.getAttribute('data-theme')==='light'?'dark':'light')}})}})();</script>"
         f"</body></html>"
     )
 
