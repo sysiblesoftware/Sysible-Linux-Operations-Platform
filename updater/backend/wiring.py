@@ -310,6 +310,98 @@ def plan_profile(slop_env: dict, integrated: bool | None = None) -> dict:
     return {PROFILE_KEY: ",".join(have + [INTEGRATED_PROFILE])}
 
 
+# ---------------------------------------------------------------------------
+# The OTHER half of the same switch: where the gateway LOOKS for those apps
+# ---------------------------------------------------------------------------
+# docker-compose.yml defaults the three app upstreams to
+# host.docker.internal:<port>. That is the right answer on a split host, where
+# the apps are their own stacks reached across the host. docker-compose.integrated.yml
+# moves them onto the service names, and that file's own header says what
+# forgetting it costs: "the gateway goes on dialling host.docker.internal:8800,
+# finds nothing listening now that the app is a service on this network, and
+# every app reports down on a platform that is running perfectly well."
+#
+# That is exactly what happened, and the reason is that only HALF of the switch
+# above was ever persisted. COMPOSE_PROFILES went into .env, so every compose
+# command carries the profile. The overlay was left to be passed as `-f` by
+# whoever ran the command -- and sysiblectl is the only thing that does. jobs.py
+# runs
+#
+#     docker compose up -d --build
+#
+# from a literal argv, so an automatic update recreated the gateway WITHOUT the
+# overlay: the three apps came up as services, the gateway came up dialling the
+# host, and the portal showed Controller, SLEP and Connect down while Flashback,
+# Baseline and Visualizer -- whose upstreams are service names in the base file
+# -- stayed green. Reported as "after the update slep controller and connect all
+# seem to be down", with a screenshot of exactly those three red.
+#
+# A restart does not clear it, which is why it survived one: a restart keeps the
+# environment the container was CREATED with.
+#
+# Same fix as the profile, for the same reason, and it belongs beside it: compose
+# reads COMPOSE_FILE from the project .env, so putting it there makes every
+# compose command run from that directory carry BOTH halves. An explicit -f on
+# the command line still wins, so sysiblectl's own invocations are unaffected.
+OVERLAY_KEY = "COMPOSE_FILE"
+BASE_COMPOSE = "docker-compose.yml"
+INTEGRATED_OVERLAY = "docker-compose.integrated.yml"
+
+
+def plan_overlay(slop_env: dict, overlay_present: bool,
+                 integrated: bool | None = None) -> dict:
+    """What COMPOSE_FILE must become, or {} if it is already right.
+
+    `overlay_present` is not a nicety. A COMPOSE_FILE naming a file that is not
+    there makes EVERY compose command in that directory fail -- including the
+    ones an operator would reach for to recover -- so a checkout too old to
+    carry the overlay is left exactly as it is.
+
+    Only ADDS to whatever is there, like plan_profile: an operator who set
+    COMPOSE_FILE for a reason of their own keeps it.
+    """
+    if integrated is None:
+        integrated = integrated_env(slop_env)
+    if not integrated or not overlay_present:
+        return {}
+    have = [f.strip() for f in (slop_env.get(OVERLAY_KEY) or "").split(":") if f.strip()]
+    if INTEGRATED_OVERLAY in have:
+        return {}
+    # An unset COMPOSE_FILE means "the default file", and naming the overlay
+    # alone would REPLACE that default rather than add to it -- leaving a
+    # one-file project with no services in it at all.
+    return {OVERLAY_KEY: ":".join((have or [BASE_COMPOSE]) + [INTEGRATED_OVERLAY])}
+
+
+def repair_overlay(slop_root: Path | None = None) -> tuple[dict, list[str]]:
+    """Put the integrated overlay in SLOP's .env if this host needs it."""
+    if slop_root is None:
+        slop_root = apps.checkout_dir("slop")
+        if slop_root is None:
+            return {}, []
+    slop_dir = apps.compose_dir(slop_root) or slop_root
+    slop_env_path = slop_dir / ".env"
+    if not slop_env_path.is_file():
+        return {}, []
+
+    env = read_env(slop_env_path)
+    changes = plan_overlay(
+        env,
+        (slop_dir / INTEGRATED_OVERLAY).is_file(),
+        integrated_env(env) or apps.layout_is_integrated())
+    if not changes:
+        return {}, []
+    try:
+        upsert(slop_env_path, changes)
+    except OSError as e:
+        return {}, [f"! could not write {slop_env_path}: {e}"]
+    return changes, [
+        f"+ {OVERLAY_KEY}={changes[OVERLAY_KEY]} in {slop_env_path} — without it a "
+        f"compose command that is not sysiblectl's recreates the gateway dialling "
+        f"host.docker.internal, and the Controller, SLEP and Connect all report "
+        f"down on a platform that is running perfectly well"]
+
+
 def repair_profile(slop_root: Path | None = None) -> tuple[dict, list[str]]:
     """Put the integrated profile in SLOP's .env if this host needs it."""
     if slop_root is None:

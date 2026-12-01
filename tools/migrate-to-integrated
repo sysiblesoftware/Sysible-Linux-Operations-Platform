@@ -285,6 +285,16 @@ if grep -q '^COMPOSE_PROFILES=' "$HERE/.env" 2>/dev/null; then
 else
   run_sh "printf 'COMPOSE_PROFILES=integrated\n' >> '$HERE/.env'"
 fi
+# The overlay that points the gateway at those three BY SERVICE NAME -- the other
+# half of the same switch. Without it in the .env, any compose command that is
+# not sysiblectl's recreates the gateway still dialling host.docker.internal and
+# all three apps report down on a stack that came up perfectly.
+if grep -q '^COMPOSE_FILE=' "$HERE/.env" 2>/dev/null; then
+  grep -q '^COMPOSE_FILE=.*docker-compose.integrated.yml' "$HERE/.env" \
+    || run_sh "sed -i 's|^COMPOSE_FILE=\(.*\)|COMPOSE_FILE=\1:docker-compose.integrated.yml|' '$HERE/.env'"
+else
+  run_sh "printf 'COMPOSE_FILE=docker-compose.yml:docker-compose.integrated.yml\n' >> '$HERE/.env'"
+fi
 did "SYSIBLE_INTEGRATED=1 and COMPOSE_PROFILES=integrated in .env -- every later"
 did "  docker compose command carries the profile, the updater's included"
 # --remove-orphans and the revision, both of which `sysiblectl <p> update` has

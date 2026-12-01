@@ -289,6 +289,19 @@ def _update_one(key: str, root: Path, compose: Path) -> tuple[bool, str]:
     if prof_changes:
         _log(mark("profile"))
 
+    # And the other half of that same switch: the overlay that points the gateway
+    # at those three as SERVICES. Without it this command recreates the gateway
+    # still dialling host.docker.internal, and all three report down on a stack
+    # that came up perfectly. See wiring.repair_overlay.
+    try:
+        ov_changes, ov_notes = wiring.repair_overlay(root)
+    except Exception as e:                                   # pragma: no cover
+        ov_changes, ov_notes = {}, [f"! overlay repair failed: {e}"]
+    for note in ov_notes:
+        _log(note)
+    if ov_changes:
+        _log(mark("overlay"))
+
     # --build so the image actually picks the new code up; -d so we return.
     #
     # SYSIBLE_SLOP_REV is read by the compose file as a build arg, so each image
@@ -597,6 +610,10 @@ def start_action(key: str, action: str, compose: Path, actor: str) -> tuple[bool
     # only when somebody happens to update.
     if key in SELF_AFFECTING and action in ("restart", "start", "recreate"):
         wiring.repair_profile()
+        # Both halves, for the same reason. A `recreate` from the GUI is the one
+        # verb that replaces the gateway container, so it is also the one that
+        # can leave it dialling the host if the overlay is not in the .env.
+        wiring.repair_overlay()
     if detached.running():
         return False, "An update of slop is already running — wait for it to finish."
     if not _lock.acquire(blocking=False):

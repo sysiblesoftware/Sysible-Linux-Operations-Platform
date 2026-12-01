@@ -100,8 +100,22 @@ def test_a_split_host_still_gets_every_product(tmp_path):
 
 
 def test_the_per_app_verbs_are_not_collapsed(tmp_path):
-    """status, logs, backup and destroy still mean something per app."""
-    for cmd in ("status", "backup"):
+    """logs, backup and destroy still mean something per app.
+
+    `status` was in this list and has deliberately left it. It was collapsed on
+    the operator's own instruction -- "I want this layout for sysiblectl status
+    all", against the one-pass shape of `restart all` -- because on an integrated
+    host every product resolves to SLOP's compose file, so the four passes
+    printed the SAME nine-container table four times and pushed the diagnostic
+    sections off the screen. It is not a per-app verb there: the slop pass
+    already reports app by app (_slop_upstream_status, and the half-recreated
+    check in p_status). test_status_all_is_one_board.py holds that, including
+    that a split host still gets four passes.
+
+    backup and destroy are different in kind and stay: each app has its own
+    volumes, and one tarball per app is the deliverable, not a view of one.
+    """
+    for cmd in ("backup",):
         out = _run(tmp_path, f'''
             _apps_are_in_slop() {{ return 0; }}
             _present() {{ return 0; }}

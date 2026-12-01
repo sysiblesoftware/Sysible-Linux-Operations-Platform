@@ -431,9 +431,58 @@ _integrated_args() {  # _integrated_args <compose-file>
     fi
   fi
   case "${val,,}" in
-    1|true|yes|on) printf '%s\n' -f "$overlay" --profile integrated ;;
+    1|true|yes|on) _persist_overlay "$env_file" "$dir"
+                   printf '%s\n' -f "$overlay" --profile integrated ;;
     *) return 0 ;;
   esac
+}
+
+# LEAVE THE OVERLAY BEHIND FOR WHOEVER RUNS COMPOSE NEXT.
+#
+# This script passes -f for the overlay on every invocation, so SLOP is always
+# correct when it is this script doing the work. Nothing else passes it. The
+# updater runs `docker compose up -d --build` from a literal argv it deliberately
+# does not let callers extend, so an automatic update recreated the gateway with
+# the BASE file's defaults -- host.docker.internal:<port> -- while the three apps
+# came up as services on the project network, and the portal showed Controller,
+# SLEP and Connect down on a platform that was running perfectly well.
+#
+# Compose reads COMPOSE_FILE from the project .env, exactly as it reads
+# COMPOSE_PROFILES, which is already put there for the other half of this same
+# switch. Writing it here means the FIRST sysiblectl command on an affected host
+# repairs it -- without this the updater has to run twice, because the update
+# that pulls the fix is still executing the updater image that predates it.
+#
+# An explicit -f on the command line wins over COMPOSE_FILE, so this changes
+# nothing about this script's own invocations.
+_persist_overlay() {
+  local env_file="$1" dir="$2"
+  [[ -f "$env_file" && -w "$env_file" ]] || return 0
+  # ONLY ON THE FILE'S OWN SAY-SO. _integrated_args honours SYSIBLE_INTEGRATED
+  # from the environment first, so `SYSIBLE_INTEGRATED=1 sysiblectl ...` is a
+  # deliberate one-off override of whatever this host is. Persisting from that
+  # would turn one command into a permanent setting -- and on a host that really
+  # is split it would point the gateway at service names that do not exist,
+  # causing exactly the outage this function exists to prevent. The inference
+  # branch above writes SYSIBLE_INTEGRATED to the .env when it is sure, so a host
+  # it rescued gets the overlay on the NEXT command rather than never.
+  # Same four spellings _integrated_args accepts, lowercased the same way, so
+  # there is ONE notion of "integrated" here rather than a second one to drift.
+  local _flag
+  _flag="$(sed -n 's/^SYSIBLE_INTEGRATED=//p' "$env_file" 2>/dev/null | tail -1)"
+  case "${_flag,,}" in 1|true|yes|on) ;; *) return 0 ;; esac
+  # A COMPOSE_FILE naming a file that is not there makes EVERY compose command in
+  # this directory fail, including the ones used to recover. Never write it blind.
+  [[ -f "$dir/docker-compose.integrated.yml" ]] || return 0
+  grep -q '^COMPOSE_FILE=' "$env_file" 2>/dev/null && return 0
+  printf 'COMPOSE_FILE=docker-compose.yml:docker-compose.integrated.yml\n' >> "$env_file" || return 0
+  # STDERR: this function is called from _integrated_args, whose STDOUT is the
+  # compose argument list. A note on stdout would be passed to docker as an
+  # argument.
+  printf '%s\n' \
+    "sysible: wrote COMPOSE_FILE=docker-compose.yml:docker-compose.integrated.yml to $env_file" \
+    "sysible: so a compose command that is not this script's also points the gateway at" \
+    "sysible: the apps, instead of leaving all three reported down after an update." >&2
 }
 
 # Run a compose subcommand against the discovered file, from its working dir.
@@ -1479,6 +1528,63 @@ _slop_verify_gateway_denies() {
 # nothing anywhere naming the app that is down. The gateway already publishes the
 # answer at /healthz/<app> (public, up/down only) — this just asks it, from the
 # same side of the proxy the browser is on.
+# What the RUNNING gateway is actually dialling for an app, read out of its own
+# environment. NOT out of the compose files: those say what a correctly applied
+# bring-up WOULD have set, and the whole point of the check below is the case
+# where the bring-up was not applied correctly.
+_gateway_upstream() {
+  local app="$1" var
+  case "$app" in
+    controller) var=SLOP_CONTROLLER_UPSTREAM ;;
+    slep)       var=SLOP_SLEP_UPSTREAM ;;
+    connect)    var=SLOP_CONNECT_UPSTREAM ;;
+    *)          return 0 ;;
+  esac
+  docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$(_p_container slop)" 2>/dev/null \
+    | sed -n "s/^${var}=//p" | tail -n1
+}
+
+# THE APP IS FINE AND THE GATEWAY IS LOOKING IN THE WRONG PLACE.
+#
+# docker-compose.yml defaults every app upstream to host.docker.internal:<port>,
+# and docker-compose.integrated.yml is the half of the switch that moves them to
+# the service names. Bring the project up without that -f and the gateway goes on
+# dialling the HOST while the apps sit on the project network -- so all three
+# report down on a platform that is running perfectly. The compose file says so
+# in its own header; this is that prediction, checked.
+#
+# It is worth a special case because the generic advice below is actively WRONG
+# here: it blames a container that is running and listening, and sends the
+# operator to `start` an app that is already started. And `restart` cannot fix it
+# -- a restart keeps the environment the container was CREATED with.
+#
+# Returns 0 only when it printed a specific cause, so the caller keeps its
+# general message for every other reason an app can be unreachable.
+_explain_unreachable_app() {
+  local app="$1" ups proj aproj
+  [[ "$(docker inspect -f '{{.State.Status}}' "$(_p_container "$app")" 2>/dev/null || true)" == running ]] \
+    || return 1                       # genuinely not running: the generic advice is the right one
+  ups="$(_gateway_upstream "$app")"
+  case "$ups" in host.docker.internal:*|localhost:*|127.0.0.1:*) ;; *) return 1 ;; esac
+  # Only if the app really is a service of the GATEWAY'S OWN project. A
+  # standalone app with the same container name is a different stack, and
+  # host.docker.internal is the correct address for it.
+  proj="$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' \
+          "$(_p_container slop)" 2>/dev/null || true)"
+  aproj="$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' \
+           "$(_p_container "$app")" 2>/dev/null || true)"
+  [[ -n "$proj" && "$proj" == "$aproj" ]] || return 1
+  _err "  $(_p_pretty "$app"): RUNNING, but the gateway is dialling $ups — the HOST,"
+  _err "    not this network. Both are in compose project '$proj', so the gateway should"
+  _err "    be reaching it at $app:$(_p_port "$app"). Nothing is wrong with the app."
+  _warn "    The gateway was recreated WITHOUT docker-compose.integrated.yml, the half of"
+  _warn "    the switch that moves these upstreams."
+  _warn "    Fix — and note that a restart will NOT do it, because a restart keeps the"
+  _warn "    environment the container was created with:"
+  _warn "      $(basename "$0") update slop"
+  return 0
+}
+
 _slop_upstream_status() {
   local app port code
   command -v curl >/dev/null 2>&1 || return 0
@@ -1489,8 +1595,10 @@ _slop_upstream_status() {
             "https://127.0.0.1:${port}/healthz/${app}" 2>/dev/null || true)"
     case "$code" in
       2*)         _ok "  $(_p_pretty "$app"): reachable from the gateway ($code)" ;;
-      50[234])    _warn "  $(_p_pretty "$app"): the gateway cannot reach it ($code) — its container is"
-                  _warn "    not running or not listening on port $(_p_port "$app"). Try: $(basename "$0") $app start" ;;
+      50[234])    if ! _explain_unreachable_app "$app"; then
+                    _warn "  $(_p_pretty "$app"): the gateway cannot reach it ($code) — its container is"
+                    _warn "    not running or not listening on port $(_p_port "$app"). Try: $(basename "$0") start $app"
+                  fi ;;
       ""|000)     _warn "  $(_p_pretty "$app"): no answer from the gateway at all — the gateway is down."; return 0 ;;
       *)          _warn "  $(_p_pretty "$app"): the gateway answered $code for its health path" ;;
     esac
@@ -1693,8 +1801,19 @@ p_status() {
   else docker ps -a --filter "name=^/$(_p_container "$p")$" --format 'table {{.Names}}\t{{.Status}}\t{{.Ports}}' 2>/dev/null | tail -n +1; fi
   _warn_half_recreated "$p" || true
   _health "$p" || true
-  [[ "$p" == "slop" ]] && { _slop_upstream_status; _flashback_status; \
-                           _split_deployment_status; _addresses_status; }
+  if [[ "$p" == "slop" ]]; then
+    # `status all` collapses to this one pass on an integrated host (see p_all),
+    # so the per-app checks that used to ride along on their own p_status calls
+    # have to be asked for here. Reachability is covered app by app in
+    # _slop_upstream_status; this is the other one, and silence about a
+    # half-finished update is exactly the silence that costs an afternoon.
+    if _apps_are_in_slop; then
+      local _ap
+      for _ap in controller slep connect; do _warn_half_recreated "$_ap" || true; done
+    fi
+    _slop_upstream_status; _flashback_status
+    _split_deployment_status; _addresses_status
+  fi
   return 0
 }
 
@@ -2227,10 +2346,17 @@ p_all() {
   # and then reporting "every image is already in the local store". Reported as
   # "why were there so many installs?", and the answer was that there was one.
   #
-  # Only the verbs that act on the WHOLE project collapse. status, logs, backup
-  # and destroy still mean something per app and are left alone.
+  # Only the verbs that act on the WHOLE project collapse. logs, backup and
+  # destroy still mean something per app and are left alone.
+  #
+  # `status` collapses for the same reason the others do, and it was the worst of
+  # them: every product resolves to SLOP's compose file on an integrated host, so
+  # `status all` printed the SAME nine-container table four times over, and the
+  # sections that actually diagnose the platform scrolled off the top. The
+  # per-app signals are not lost -- the slop pass names each app (see
+  # _slop_upstream_status and the half-recreated check in p_status).
   case "$cmd" in
-    start|stop|restart|update|rebuild)
+    start|stop|restart|update|rebuild|status)
       if _apps_are_in_slop; then
         targets=slop
         _warn "This host runs the apps inside the SLOP project, so $cmd slop covers"

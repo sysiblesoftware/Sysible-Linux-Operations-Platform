@@ -666,6 +666,18 @@ if [ "$INTEGRATED" -eq 1 ] && [ "$WANT_APPS" -eq 1 ]; then
   # which was true of the checkout and false of the three apps an operator
   # actually looks at.
   _upsert_kv "$ENV_FILE" COMPOSE_PROFILES integrated
+  # AND THE OTHER HALF OF THAT SWITCH. The profile brings the three apps up as
+  # services; docker-compose.integrated.yml is what points the gateway AT them,
+  # by service name. Leave it off a command and the gateway keeps dialling
+  # host.docker.internal, finds nothing now that the apps are on this network,
+  # and all three report down on a platform that is running perfectly well.
+  #
+  # It goes in the .env for exactly the reason the profile does: the updater
+  # runs `docker compose up -d --build` from a literal argv it does not let
+  # callers extend, so an automatic update recreated the gateway without the
+  # overlay and took the Controller, SLEP and Connect down with it. An explicit
+  # -f still wins, so sysiblectl's own invocations are unaffected.
+  _upsert_kv "$ENV_FILE" COMPOSE_FILE docker-compose.yml:docker-compose.integrated.yml
 fi
 if [ "$WANT_APPS" -eq 1 ]; then
   # The host's LAN IP — where the Controller publishes its backend/agent API on :9000.
