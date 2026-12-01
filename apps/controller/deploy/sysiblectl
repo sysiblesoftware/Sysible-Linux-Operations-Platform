@@ -2421,10 +2421,10 @@ ${BOLD}sysiblectl${RESET} — manage every Sysible product container from one CL
 IN PLACE. Your data volume is never touched, so DBs, TLS certs, keys, users and
 files survive every update.
 
-${BOLD}USAGE${RESET}  —  one syntax: a ${CYAN}target${RESET} and a command, in either order.
-  $me ${CYAN}<product|all>${RESET} <command> [args]   e.g. $me controller update
+${BOLD}USAGE${RESET}  —  ${BOLD}<command> <target>${RESET}. The command comes first.
   $me <command> ${CYAN}<product|all>${RESET} [args]   e.g. $me update controller
   $me <command>                        (no target)  → EVERY product
+  $me ${CYAN}<product|all>${RESET} <command> [args]   also accepted: $me controller update
   $me ${CYAN}<product|all>${RESET}                    (no command) → status
   $me                                  → status of every product
 
@@ -2463,6 +2463,14 @@ ${BOLD}COMMANDS${RESET}
  ${BOLD}data & teardown${RESET}
   ${CYAN}backup${RESET}    Tarball the product's data volume(s) into the current directory.
   ${CYAN}destroy${RESET}   Remove the container. Add ${BOLD}-v${RESET} to ALSO delete its data volume.
+
+ ${BOLD}check the host${RESET}
+  ${CYAN}verify${RESET}    Check this machine is ready for engineering work — network, DNS,
+              SSH, container runtime, Ansible, Terraform/OpenTofu, Kubernetes
+              tooling, virtualisation, security posture, Controller reachability
+              and pending updates. Takes no product; pass --json for automation,
+              or --network/--containers/--virtualization/--security for one area.
+              This is 'sysible verify', which also still works under that name.
 
 ${BOLD}EXAMPLES — running things${RESET}
   $me start                         # bring up EVERY product
@@ -2612,6 +2620,25 @@ main() {
       # is already implied; --help belongs to install.sh from here on).
       shift || true
       cmd_first_run "$@"; return 0 ;;
+    verify)
+      # `sysible verify` checks the HOST -- network, DNS, SSH, container runtime,
+      # Ansible, Terraform/OpenTofu, Kubernetes tooling, virtualisation, security
+      # posture, Controller reachability, pending updates. It is not a per-product
+      # command and never takes a product, so it is handled here with the other
+      # host-level verbs rather than going through target parsing.
+      #
+      # Absorbed because two CLIs on one box, one called `sysible` and one called
+      # `sysiblectl`, is a coin toss every time: the verb you want is under
+      # whichever name you did not type. `sysible verify` still works -- it is the
+      # program this runs -- so nothing an operator already knows stops working.
+      shift || true
+      if ! command -v sysible >/dev/null 2>&1; then
+        _err "'verify' runs 'sysible verify', and 'sysible' is not on this host's PATH."
+        _err "  It ships in the sysible-server-cli / sysible-workstation-cli package,"
+        _err "  so a host running only the platform containers will not have it."
+        exit 1
+      fi
+      exec sysible verify "$@" ;;
     install)
       # `install` means ONE thing now: put this CLI on your PATH. It used to mean
       # that with no argument and "build this product from source" with one —
@@ -2650,7 +2677,7 @@ main() {
     fi
   else
     _err "unknown or ambiguous: '$a1${a2:+ $a2}'"
-    _err "Write it as: $(basename "$0") <product|all> <command>   (either order)"
+    _err "Write it as: $(basename "$0") <command> <product|all>   (the reverse also works)"
     _err "  products: $PRODUCTS all"
     _err "  commands: $KNOWN_CMDS"
     echo >&2
