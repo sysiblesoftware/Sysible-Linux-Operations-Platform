@@ -28,7 +28,16 @@ set -euo pipefail
 
 # --- product registry ------------------------------------------------------
 # Every known product id. Add one here + a case in each _p_* accessor to extend.
-PRODUCTS="controller slep connect slop"
+# THE GATEWAY FIRST. p_all decides present-or-absent for each product in this
+# order, so with slop last the three apps were judged before SLOP's own update
+# had created anything -- and `update all` on a fresh host printed
+#
+#     Nothing to update for: controller slep connect
+#       Sysible Controller: no containers and no checkout on this host.
+#
+# about containers that were running by the time the message appeared. Order is
+# used in exactly one place (p_all), so this costs nothing else.
+PRODUCTS="slop controller slep connect"
 
 # For discovery we need ONE container of the product's compose stack.
 _p_container() { case "$1" in
@@ -850,8 +859,7 @@ _slop_seed_cross_app_env() {
       fi
       if [[ $fixed -eq 1 ]]; then
         _warn "  Until it is recreated it keeps showing its OWN login to operators already signed in to SLOP."
-        _recreate_product "$ap" \
-          || _warn "  seeded $aenv, but could not recreate $ap — run 'sysible_ctl $ap update'."
+        _queue_recreate "$ap"
       fi
     done
   else
@@ -934,9 +942,10 @@ _slop_seed_cross_app_env() {
   # else in this feature's history — the setting existed and never reached the
   # process, and the operator was told it had been wired up.
   if [[ $changed -eq 1 ]]; then
-    _recreate_product controller \
-      || _warn "  seeded $cenv, but could not recreate the Controller — run 'sysiblectl controller update' so it picks the new values up."
+    _queue_recreate controller
   fi
+  # Every key is written by now, so one recreate per product picks them all up.
+  _flush_recreates
 }
 
 # One KEY's value out of an env FILE. `|| true` built in: under `set -euo
@@ -951,6 +960,27 @@ _pick_env() {
 # Recreate a product from the images it already has, so it re-reads its .env.
 # No --build: this exists for an environment change, and a rebuild would cost
 # minutes for nothing.
+# Recreating costs a container restart, so do it once per product no matter how
+# many keys were seeded into its .env.
+#
+# The seeding writes keys in several passes -- the trust-the-gateway flag per
+# app, then the Controller's address for Baseline -- and each pass recreated
+# immediately. On one update that restarted the Controller twice, which is where
+# two of the "installs" in "why were there so many installs?" came from.
+_RECREATE_PENDING=''
+_queue_recreate() {
+  case " $_RECREATE_PENDING " in *" $1 "*) return 0 ;; esac
+  _RECREATE_PENDING="$_RECREATE_PENDING $1"
+}
+_flush_recreates() {
+  local p
+  for p in $_RECREATE_PENDING; do
+    _recreate_product "$p" \
+      || _warn "  seeded the settings, but could not recreate $(_p_pretty "$p") — run '$(basename "$0") update $p'."
+  done
+  _RECREATE_PENDING=''
+}
+
 _recreate_product() {
   local p="$1" dir cfg
   dir="$(_product_compose_dir "$p")" || return 1
@@ -1879,9 +1909,13 @@ p_start() {
     docker start "$(_p_container "$p")" >/dev/null && _ok "started"
     return
   fi
-  _hdr "$(_p_pretty "$p") is not built yet — building it from source"
-  _warn "  first run for this product: this builds images and takes a few minutes."
-  _warn "  (already built and just stopped? that path is instant; this one is not.)"
+  # NOT "building it from source" -- p_rebuild decides that, and on a host whose
+  # images are already in the local store it answers "starting without a rebuild".
+  # Claiming the build here and skipping it two lines later is how one real
+  # install read as five.
+  _hdr "$(_p_pretty "$p") is not running — bringing it up"
+  _warn "  if nothing is built for it yet this builds from source and takes minutes;"
+  _warn "  if the images are already here it starts in seconds. The next line says which."
   p_rebuild "$p" "${@:2}"
 }
 
@@ -2167,11 +2201,44 @@ _slop_url() {
   printf 'https://%s/\n' "${ip:-<this-host-IP>}"
 }
 
+# True when the three apps are SERVICES inside SLOP's compose project rather than
+# products with checkouts of their own.
+#
+# install.sh --integrated writes SYSIBLE_INTEGRATED=1 to that .env and builds all
+# nine services as one project; _integrated_args keys on the same line. This asks
+# the same question for the one case that matters here -- whether acting on the
+# gateway has already acted on the apps.
+_apps_are_in_slop() {
+  local slop
+  slop="$(_find_checkout slop 2>/dev/null)" || return 1
+  [[ -f "$slop/.env" ]] || return 1
+  grep -qs '^SYSIBLE_INTEGRATED=1' "$slop/.env"
+}
+
 # Run a command across every present product.
 p_all() {
   local cmd="$1"; shift || true
-  local any=0 p failed="" absent=""
-  for p in $PRODUCTS; do
+  local any=0 p failed="" absent="" targets="$PRODUCTS"
+
+  # ONE PROJECT, ONE PASS. On an integrated host `slop` IS the apps: the same
+  # compose project, brought up by the same command. Running the whole list
+  # anyway meant `start all` did the gateway, then repeated a no-op `compose up`
+  # once per app -- each announcing "is not built yet -- building it from source"
+  # and then reporting "every image is already in the local store". Reported as
+  # "why were there so many installs?", and the answer was that there was one.
+  #
+  # Only the verbs that act on the WHOLE project collapse. status, logs, backup
+  # and destroy still mean something per app and are left alone.
+  case "$cmd" in
+    start|stop|restart|update|rebuild)
+      if _apps_are_in_slop; then
+        targets=slop
+        _warn "This host runs the apps inside the SLOP project, so $cmd slop covers"
+        _warn "  the Controller, SLEP and Connect as well — doing it once."
+      fi ;;
+  esac
+
+  for p in $targets; do
     # For a bring-up, attempt every product whose checkout we can find — not just
     # the ones already built, or `up all` could never install anything new.
     #
