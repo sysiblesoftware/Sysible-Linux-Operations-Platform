@@ -943,6 +943,17 @@ _git_says_unreachable() {
 
 p_update() {
   local p="$1"
+  # --force-recreate, because the check at the end of this function tells the
+  # operator to run it and it has to exist. `up -d --build` reports success for
+  # two outcomes -- built and recreated, or built and left alone -- and when it
+  # takes the second one the only way forward is to recreate regardless of what
+  # compose thinks changed. Seen on a real host: all five built services came back
+  # from an update still on their previous images, with `docker ps` showing raw
+  # sha256 ids in its IMAGE column because the tags no longer pointed at them.
+  local force_recreate=0 _ua
+  for _ua in "${@:2}"; do
+    [[ "$_ua" == "--force-recreate" ]] && force_recreate=1
+  done
   # Fall back to the standard checkout location, exactly as `up` does. _discover
   # only knows a product by its CONTAINER or by SYSIBLE_<P>_DIR, so a product
   # whose container has been REMOVED (a failed build, a `compose down`) was
@@ -1055,6 +1066,7 @@ p_update() {
   # container whose service still exists in the file is never touched — so a
   # configured config manager survives this, and only the stranded one goes.
   local up_extra=()
+  (( force_recreate )) && up_extra+=(--force-recreate)
   if [[ "$p" == "slop" ]]; then
     up_extra+=(--remove-orphans)
     local _stale

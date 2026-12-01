@@ -25,6 +25,7 @@ These tests EXECUTE the real functions out of the shipped sysiblectl with docker
 stubbed, because a Python restatement of a shell rule is a second thing to keep
 in step and the shell one is what runs.
 """
+import re
 import subprocess
 import textwrap
 from pathlib import Path
@@ -167,3 +168,34 @@ def test_the_update_path_refuses_when_the_build_did_not_land():
     ok = src.index('_ok "$(_p_pretty "$p") updated')
     assert land < health < ok, \
         "the landed check must be reported before health and before success"
+
+
+def test_the_remedy_it_names_is_a_command_that_exists():
+    """The check told the operator to run
+
+        sysiblectl <product> update --force-recreate
+
+    and `update` accepted no such flag: up_extra was built only from
+    --remove-orphans, so the flag was silently ignored and the second run failed
+    exactly like the first. Found on a real host, by the operator, after the check
+    fired correctly and then sent them nowhere.
+
+    A diagnosis that names a command is only as good as the command."""
+    src = CTL.read_text()
+    msg = src[src.index("Force it onto the new images"):]
+    flag = msg[msg.index("update"):msg.index('"', msg.index("update"))].strip()
+    assert "--force-recreate" in flag, flag
+    # and the flag is parsed, and reaches compose
+    assert re.search(r'"\$_ua" == "--force-recreate"', src), \
+        "update does not parse --force-recreate, so the remedy is ignored"
+    assert re.search(r"force_recreate \)\) && up_extra\+=\(--force-recreate\)|"
+                     r"\(\( force_recreate \)\) && up_extra\+=\(--force-recreate\)", src), \
+        "the flag is parsed but never passed to compose"
+
+
+def test_the_flag_is_off_unless_asked_for():
+    """Recreating on every update is an outage on every update. The check exists
+    so it can stay opt-in."""
+    src = CTL.read_text()
+    assert "local force_recreate=0" in src, \
+        "force-recreate is not defaulted off"
