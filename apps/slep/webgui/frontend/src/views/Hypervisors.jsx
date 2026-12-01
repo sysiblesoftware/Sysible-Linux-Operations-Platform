@@ -517,7 +517,16 @@ function ManageHypervisor({ hv, onClose }) {
           <input type="password" value={pw} onChange={(e) => setPw(e.target.value)} autoComplete="off" />
         </Field>
       )}
-      <div style={{ marginTop: 10, border: '1px solid var(--line)', borderRadius: 8, overflow: 'hidden' }}>
+      {/* flexShrink: 0 IS WHAT MAKES THIS SCROLL. The modal is `card modal col`,
+          and .col is display:flex — so every child is a flex item with the default
+          flex-shrink: 1. Against .modal's max-height:88vh the browser SHRANK this
+          list instead of overflowing, and the overflow:hidden that rounds its
+          corners then hid the rest: the list was sliced through the middle of a
+          row with no scrollbar anywhere. Reported as "I can't scroll through this
+          menu". Refusing to shrink lets the modal exceed its cap, which is what
+          .modal's own overflow:auto is for. */}
+      <div style={{ marginTop: 10, border: '1px solid var(--line)', borderRadius: 8,
+                    overflow: 'hidden', flexShrink: 0 }}>
         {ACTIONS.filter((a) => writable || !a.writes).map((a, i) => (
           <button key={a.path} onClick={() => fire(a)}
             disabled={!!busy || (local && overSsh(a)) || (needsPw(a) && !pw.trim())}
@@ -552,7 +561,7 @@ function ManageHypervisor({ hv, onClose }) {
                         text={() => log} />
           </div>
           <pre ref={logRef} className="mono" style={{
-            marginTop: 4, maxHeight: 220, overflowY: 'auto', fontSize: 11.5,
+            marginTop: 4, maxHeight: 220, overflowY: 'auto', fontSize: 11.5, flexShrink: 0,
             background: 'var(--bg-sunken, rgba(0,0,0,.25))', border: '1px solid var(--line)',
             borderRadius: 6, padding: 8, whiteSpace: 'pre-wrap', wordBreak: 'break-word',
           }}>{log || 'Waiting for the host…'}</pre>

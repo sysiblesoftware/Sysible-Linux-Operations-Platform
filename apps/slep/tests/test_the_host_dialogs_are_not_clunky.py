@@ -164,3 +164,90 @@ def test_a_stream_that_reports_nothing_is_not_called_success(client, monkeypatch
     end = [e for e in events if e["type"] == "end"][0]
     assert end["ok"] is False, "a host that reported no steps was called prepared"
     assert "no steps" in end["output"].lower(), end["output"]
+
+
+# ---------------------------------------------------------------------------
+# THE LIST HAS TO BE REACHABLE, AND THE REMEDY HAS TO BE ON SCREEN
+# ---------------------------------------------------------------------------
+
+def test_the_action_list_is_not_squeezed_by_the_modal():
+    """Reported as "I can't scroll through this menu", with the list sliced
+    through the middle of a row.
+
+    The modal is `card modal col`, and .col is display:flex, so every child is a
+    flex item with the default flex-shrink: 1. Against .modal's max-height:88vh
+    the browser SHRANK the list rather than overflowing, and the overflow:hidden
+    that rounds its corners hid the remainder -- no scrollbar anywhere, because
+    after shrinking the modal's own content fitted.
+
+    Measured in Chromium at 560x620 with six rows, .modal's real stylesheet:
+
+        without flex-shrink: 0   list 315px tall, 401px of content, 86px hidden,
+                                 modal not scrollable, last row unreachable
+        with    flex-shrink: 0   list 403px, nothing hidden, modal scrollable
+    """
+    # CODE, not VIEW: the comment above the fix quotes "flexShrink: 0", so counting
+    # occurrences in the raw text passed with the property removed from the list and
+    # only the explanation left behind. Caught by reverting the fix to check the
+    # test could see it -- the fourth check today to match prose instead of code.
+    manage = CODE[CODE.index("function ManageHypervisor"):]
+    assert "overflow: 'hidden', flexShrink: 0 }}>" in manage, (
+        "the action list can be shrunk by the modal again, which hides its last "
+        "rows with no scrollbar anywhere")
+    # The log pane sets its own maxHeight and would be squeezed below it too.
+    assert "overflowY: 'auto', fontSize: 11.5, flexShrink: 0," in manage, (
+        "the log pane is not protected, so it shrinks below its own maxHeight")
+
+
+def test_the_key_install_control_exists_for_a_saved_host():
+    """The failure text says, in as many words, to use "Install key with password"
+    above. That button was inside `mode === 'remote'`, so for a saved host it was
+    not rendered at all and the advice pointed at nothing."""
+    assert "mode === 'remote' || !!(savedHv && savedHv.host)" in INFRA, (
+        "the credential controls are still remote-only, so a saved host whose key "
+        "was refused has no way to install one")
+    assert "setHost((rec.host || '').trim())" in INFRA, (
+        "choosing a saved host does not set the SSH target, so the install-key "
+        "button acts on whatever was last typed into the manual boxes")
+
+
+def test_the_host_and_user_boxes_stay_manual():
+    """A saved record owns its address. Editing it here would quietly disagree
+    with the record the rest of the platform uses."""
+    i = INFRA.index("mode === 'remote' || !!(savedHv && savedHv.host)")
+    block = INFRA[i:i + 1200]
+    assert "{mode === 'remote' && (" in block, (
+        "the host and SSH user boxes render for a saved host too, so the record "
+        "and this form can disagree about the address")
+
+
+def test_the_selector_puts_the_machines_before_the_methods():
+    """"this menu doesn't make sense": it opened with two ways of CONNECTING and
+    then listed actual machines, leaving the reader to work out which was which."""
+    opts = INFRA[INFRA.index("<select value={mode}"):]
+    opts = opts[:opts.index("</select>")]
+    assert opts.index("Saved hypervisors") < opts.index('value="local"'), (
+        "the connection methods still come before the saved machines")
+    assert "Not saved here" in opts or "Connect to" in opts, (
+        "the two methods are not grouped as methods, so they read as more hosts")
+
+
+def test_reopening_a_spec_shows_the_saved_host_it_uses():
+    """The mode is derived from the stored URI at first render, before the records
+    have loaded, so it could only land on local/remote -- and a project built on a
+    saved hypervisor reopened as "A host by address" with the fields filled in."""
+    assert "h.uri === (values.uri || '')" in INFRA, (
+        "nothing matches the spec's URI against the saved records, so a saved "
+        "host is forgotten the moment the dialog is reopened")
+
+
+def test_the_summary_does_not_contradict_the_controls_under_it():
+    """It used to say to change the address, test it and repair its storage from
+    Manage, directly above a Test button, an editable URI and Load from host."""
+    i = INFRA.index("{savedHv && (")
+    block = INFRA[i:i + 1400]
+    assert "Change the address" not in block, (
+        "the summary still sends the operator elsewhere for something this panel "
+        "offers two lines below")
+    assert "this project" in block, (
+        "it does not say which settings belong to the project rather than the host")

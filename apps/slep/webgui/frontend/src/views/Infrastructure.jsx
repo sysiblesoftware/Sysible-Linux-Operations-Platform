@@ -931,6 +931,18 @@ function LibvirtConnect({ values, set }) {
   }, [])
   const savedId = mode.startsWith('saved:') ? mode.slice(6) : ''
   const savedHv = saved.find((x) => String(x.id) === savedId) || null
+
+  // A SPEC THAT ALREADY USES A SAVED HOST SHOULD SAY SO. The mode is worked out
+  // from the stored URI at first render, before the records have loaded, so it
+  // could only ever land on local/remote -- and reopening a project built on a
+  // saved hypervisor showed "A host by address" with the fields filled in, as
+  // though the record had nothing to do with it. Matched on the URI, which is
+  // what the record and the spec actually share.
+  useEffect(() => {
+    if (!saved.length || mode.startsWith('saved:')) return
+    const hit = saved.find((h) => h.uri && h.uri === (values.uri || ''))
+    if (hit) setMode('saved:' + hit.id)
+  }, [saved])   // eslint-disable-line
   // Default ON: on a real host this was the actual cause while every file
   // permission was already correct.
   const [apparmor, setApparmor] = useState(true)
@@ -1004,11 +1016,21 @@ function LibvirtConnect({ values, set }) {
                     if (rec) {
                       if (rec.network) set('network', rec.network)
                       if (rec.pool) set('pool', rec.pool)
+                      // The SSH target, so "Install key with password" and the
+                      // deploy-key helper act on this record rather than on
+                      // whatever was last typed into the manual boxes.
+                      setHost((rec.host || '').trim())
+                      setUser((rec.username || 'root').trim())
                     }
                   }
                 }}>
-          <option value="local">Local host (qemu:///system)</option>
-          <option value="remote">Remote KVM host over SSH</option>
+          {/* WHICH HOST, THEN HOW -- not both jumbled together. The list opened with
+              "Local host" and "Remote KVM host over SSH", which are ways of
+              connecting, and then named actual machines underneath. Reported as
+              "this menu doesn't make sense": a reader has to work out that the
+              first two are kinds and the rest are instances. The saved machines
+              are the answer in almost every case, so they come first, and the two
+              ways of reaching something unsaved are grouped as what they are. */}
           {saved.length > 0 && (
             <optgroup label="Saved hypervisors">
               {saved.map((h) => (
@@ -1018,6 +1040,10 @@ function LibvirtConnect({ values, set }) {
               ))}
             </optgroup>
           )}
+          <optgroup label={saved.length ? 'Not saved here' : 'Connect to'}>
+            <option value="local">This machine (qemu:///system)</option>
+            <option value="remote">A host by address…</option>
+          </optgroup>
         </select>
       </div>
 
@@ -1034,15 +1060,25 @@ function LibvirtConnect({ values, set }) {
             .
           </div>
           <div className="muted" style={{ fontSize: 11.5, marginTop: 2 }}>
-            network <span className="mono">{savedHv.network || 'default'}</span>,
-            pool <span className="mono">{savedHv.pool || 'default'}</span>.
-            Change the address, install libvirt, test it or repair its storage from
-            <b> Hypervisors → Manage</b>.
+            Its address and SSH user come from that record. The network, pool and URI
+            below belong to <b>this project</b> and can differ from it. Installing
+            libvirt on the host, or repairing its storage, is a host-level job and
+            lives in <b>Hypervisors → Manage</b>.
           </div>
         </div>
       )}
-      {mode === 'remote' && (
+      {/* THE REMEDY HAS TO BE ON THE SCREEN THAT NAMES IT.
+          When a test fails on authentication this panel says, in as many words,
+          to use "Install key with password" above -- and that button lived inside
+          `mode === 'remote'`, so for a SAVED host it was not rendered at all. The
+          advice pointed at a control the operator could not see, which is the same
+          dead-end as the Prepare button that could never be enabled.
+          So the credential controls render for any host with an address, saved or
+          typed. Only the host and user BOXES stay manual: a saved record owns
+          those, and editing them here would quietly disagree with it. */}
+      {(mode === 'remote' || !!(savedHv && savedHv.host)) && (
         <>
+          {mode === 'remote' && (
           <div className="row" style={{ gap: 10, marginTop: 8 }}>
             {/* NO PLACEHOLDER. Reported: "That IP should be blank because it's
                 confusing and looks like it's already in there." A bare address
@@ -1054,6 +1090,7 @@ function LibvirtConnect({ values, set }) {
             <Field label="Host (IP or name)"><input value={host} onChange={(e) => setHost(e.target.value)} /></Field>
             <Field label="SSH user"><input value={user} onChange={(e) => setUser(e.target.value)} placeholder="root / admin" /></Field>
           </div>
+          )}
           {/* One-time password: let SLEP install its key for you, breaking the
               chicken-and-egg (key auth can't work until the key is on the host).
               The password is used once and never stored; it may be a Vault variable. */}

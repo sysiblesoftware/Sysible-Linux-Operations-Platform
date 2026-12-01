@@ -229,9 +229,37 @@ def publish(doc: dict, key: str, dry_run: bool, force: bool, message: str,
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+# THE CONTROLLER HAS ITS OWN PUBLISHER, AND THIS ONE MUST NOT TOUCH IT.
+#
+# Both tools write to github.com/sysiblesoftware/Sysible-Controller, and they do
+# not mean the same thing by it:
+#
+#   tools/publish-controller.py COPIES apps/controller over the target and keeps
+#   an allow-list of files the standalone repo legitimately owns -- its README.md
+#   (which carries the MIT licence pointer), its requirements.txt (same pins,
+#   different comments) and deploy/sysible_ctl, a symlink in both.
+#
+#   this tool REPLACES the target's tracked files with apps/controller/. Those
+#   three would be deleted, and the symlink replaced by a regular file.
+#
+# So `publish-app controller` is destructive to that repo, and `--status` reported
+# it as DRIFTED every time the other tool ran, because publish-controller.py does
+# not record a sync in VENDORED.json. A refusal that fires after every correct
+# publish is an alarm people learn to ignore, and the one time it meant something
+# it would have been overridden with --force.
+#
+# The manifest entry stays: idp/app.py, updater/backend/apps.py and the visualizer
+# read its label, repo, compose_service and path_prefix. Only publishing is
+# withheld, and the CI job for the Controller is publish-controller.py's own.
+PUBLISHED_ELSEWHERE = {
+    "controller": "tools/publish-controller.py /path/to/Sysible-Controller",
+}
+
+
 def main() -> int:
     doc = _load()
     known = sorted(doc["apps"])
+    publishable = [k for k in known if k not in PUBLISHED_ELSEWHERE]
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("app", nargs="?", choices=known,
                     help="which app to publish")
@@ -249,10 +277,18 @@ def main() -> int:
                     help="commit message for the published commit")
     args = ap.parse_args()
 
-    keys = known if (args.all or args.status and not args.app) else (
+    keys = publishable if (args.all or args.status and not args.app) else (
         [args.app] if args.app else [])
     if not keys:
         ap.error("name an app, or pass --all / --status")
+
+    # Naming it explicitly is not a way around the above: say where it is done.
+    named = [k for k in keys if k in PUBLISHED_ELSEWHERE]
+    if named:
+        for k in named:
+            print(f"{k}: published by its own tool, not this one.", file=sys.stderr)
+            print(f"  use:  {PUBLISHED_ELSEWHERE[k]}", file=sys.stderr)
+        return 2
 
     if args.status:
         return status(doc, keys)
