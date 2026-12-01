@@ -26,7 +26,7 @@
       "label": "Sysible Linux Engineering Platform",
       "repo": "https://github.com/sysiblesoftware/sysible-linux-engineering-platform",
       "branch": "main",
-      "commit": "c979061fc1bc",
+      "commit": "7718e36c9422",
       "compose_service": "slep",
       "path_prefix": "/slep/"
     },
@@ -34,7 +34,7 @@
       "label": "Sysible Connect",
       "repo": "https://github.com/sysiblesoftware/sysible-connect",
       "branch": "main",
-      "commit": "a9975e8433db",
+      "commit": "ca4456368f71",
       "compose_service": "connect",
       "path_prefix": "/connect/"
     }
