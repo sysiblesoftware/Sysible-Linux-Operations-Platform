@@ -103,19 +103,45 @@ S() { printf 'SYSIBLE_STEP|%s|%s|%s\n' "$1" "$2" "$3"; }
 # the password unread would hand it to whatever ran next on the same stdin.
 SUDOPW=''
 if [ ! -t 0 ]; then read -r SUDOPW 2>/dev/null || SUDOPW=''; fi
+
+# EVERY privileged call gets the password, instead of one `sudo -v` priming a
+# ticket the rest rely on.
+#
+# That is what this used to do: validate once with `sudo -S -v`, wipe the
+# password, then run every step as `sudo -n` on the cached credential. Reported
+# from a real prepare, and the step list said it exactly:
+#
+#     ok  Administrative access   sudo accepted
+#     ok  Identify the distribution
+#     ok  CPU virtualisation
+#     X   Install KVM and libvirt  sudo: a password is required
+#
+# The validate proved the password was right and the very next sudo refused it.
+# A sudo ticket in a TTY-less, non-interactive ssh session is not something to
+# build on -- its keying depends on tty_tickets, on whether a terminal exists at
+# all, and on the sudo version -- and nothing here can check which of those
+# applied on somebody else's host. So the dependency is removed rather than
+# diagnosed: `sudo -S` reads the password from stdin, which is what it is for,
+# and giving it to each call costs nothing.
+#
+# Still never in argv and never in `ps`: it goes in on stdin every time. It is
+# held in a shell variable for the life of the script and wiped at the end,
+# which is strictly less exposure than a cached root credential sitting on the
+# host for the next fifteen minutes.
+_sudo() { printf '%s\n' "$SUDOPW" | sudo -S -p '' "$@"; }
+
 SUDO=''
 if [ "$(id -u)" -eq 0 ]; then
   S sudo already 'running as root'
 else
-  if printf '%s\n' "$SUDOPW" | sudo -S -p '' -v >/dev/null 2>&1; then
-    SUDO='sudo -n'
+  if _sudo -v >/dev/null 2>&1; then
+    SUDO='_sudo'
     S sudo ok 'sudo accepted'
   else
     S sudo failed 'This account cannot use sudo on the host (or the password was wrong). Making a host a hypervisor needs root to install packages.'
     exit 10
   fi
 fi
-SUDOPW=''
 
 # ------------------------------------------------------------ which distro is it
 ID=''; ID_LIKE=''; PRETTY_NAME=''

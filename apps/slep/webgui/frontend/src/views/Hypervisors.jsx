@@ -128,6 +128,13 @@ function HypervisorForm({ hv, onClose, onDone }) {
   const [prepPw, setPrepPw] = useState('')
   const [prepRes, setPrepRes] = useState(null)
   const [saving, setSaving] = useState('')
+  // THE RECORD WE JUST CREATED, so a second click does not add a second host.
+  //
+  // This dialog stays open after a prepare so its step list can be read, and the
+  // handler decided between POST and PATCH on `hv` alone -- which is null for an
+  // Add. So every further click on the button POSTed again: "it's registering the
+  // hypervisor every time I click Save + prepare". One duplicate per click.
+  const [savedId, setSavedId] = useState(hv?.id || null)
 
   // ASKING THE HOST WHAT IT HAS, in one place: the button below and the prepare
   // step both need it. Preparing is what CREATES the default network and pool, so
@@ -303,7 +310,13 @@ function HypervisorForm({ hv, onClose, onDone }) {
         <button className="ghost sm" disabled={!!saving} onClick={onClose}>
           {prepRes ? 'Close' : 'Cancel'}
         </button>
-        <button className="primary sm" disabled={!!saving || !name.trim() || !uri || (prep && !prepPw.trim())}
+        {/* TWO ACTIONS, TWO BUTTONS. One button labelled "Save + prepare" did both,
+            so there was no way to save a host without preparing it, no way to
+            prepare one you had already saved, and no way to retry a prepare
+            without the save running again. Asked for directly: "those 2 buttons
+            should be different". */}
+        <button className={savedId ? 'ghost sm' : 'primary sm'}
+                disabled={!!saving || !name.trim() || !uri}
                 onClick={() => wrap(async () => {
           const body = {
             name: name.trim(), uri, network: network.trim() || 'default', pool: pool.trim() || 'default',
@@ -312,36 +325,42 @@ function HypervisorForm({ hv, onClose, onDone }) {
           }
           setPrepRes(null)
           setSaving('saving')
-          let created = null
           try {
-            if (hv) await api('hypervisors/' + hv.id, { method: 'PATCH', json: body })
-            else created = await api('hypervisors', { method: 'POST', json: body })
+            // PATCH once anything exists -- the record this dialog created counts,
+            // not just one it was opened on.
+            if (savedId) await api('hypervisors/' + savedId, { method: 'PATCH', json: body })
+            else {
+              const created = await api('hypervisors', { method: 'POST', json: body })
+              if (created && created.id) setSavedId(created.id)
+            }
           } finally { setSaving('') }
-          // THE HOST IS SAVED EITHER WAY. Preparing is a second, long call over
-          // SSH, and a host that was added but not prepared is a real state worth
-          // keeping -- so a failure here must not throw the record away or look
-          // like the add failed. The list is refreshed first, then the result of
-          // the prepare is shown in place.
-          if (!hv && prep && created && created.id) {
-            onDone({ keepOpen: true })
-            setSaving('preparing')
-            try {
-              const pr = await api('infra/hypervisor-provision', {
-                method: 'POST',
-                json: { hypervisor_id: created.id, password: prepPw.trim() },
-              })
-              setPrepRes(pr)
-              // The pool and network now EXIST because preparing just made them,
-              // so fill the fields instead of leaving the operator to go and ask.
-              if (pr && pr.ok) await listNetsPools()
-            } catch (e) {
-              setPrepRes({ ok: false, steps: [],
-                           output: 'Added, but preparing it failed: ' + String(e.message || e) })
-            } finally { setSaving('') }
-            return
-          }
-          onDone()
-        })}>{saving === 'preparing' ? 'Preparing\u2026' : saving ? 'Saving\u2026' : (prep ? 'Save + prepare' : 'Save')}</button>
+          onDone({ keepOpen: true })
+        })}>{saving === 'saving' ? 'Saving\u2026' : (savedId ? 'Save changes' : 'Save')}</button>
+
+        <button className="primary sm"
+                disabled={!!saving || !savedId || !prepPw.trim()}
+                title={!savedId ? 'Save the host first — preparing needs a record to act on'
+                                : (!prepPw.trim() ? 'Preparing installs packages, so it needs the host password' : '')}
+                onClick={() => wrap(async () => {
+          // THE HOST IS ALREADY SAVED. Preparing is a long call over SSH and a
+          // saved-but-unprepared host is a real state worth keeping, so a failure
+          // here must not throw the record away or read as if the add failed.
+          setPrepRes(null)
+          setSaving('preparing')
+          try {
+            const pr = await api('infra/hypervisor-provision', {
+              method: 'POST',
+              json: { hypervisor_id: savedId, password: prepPw.trim() },
+            })
+            setPrepRes(pr)
+            // The pool and network EXIST now, because preparing just made them.
+            if (pr && pr.ok) await listNetsPools()
+          } catch (e) {
+            setPrepRes({ ok: false, steps: [],
+                         output: 'Preparing the host failed: ' + String(e.message || e) })
+          } finally { setSaving('') }
+          onDone({ keepOpen: true })
+        })}>{saving === 'preparing' ? 'Preparing\u2026' : 'Prepare host'}</button>
       </div>
     </Modal>
   )
