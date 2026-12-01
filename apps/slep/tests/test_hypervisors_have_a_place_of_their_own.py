@@ -108,14 +108,18 @@ def test_changing_a_host_needs_more_than_reading_it(view):
 
 
 def test_the_destructive_action_is_marked_as_such(view):
-    """Three of the four change nothing. Exactly one does, and it is the one
-    gated on write access."""
-    rows = re.findall(r"\['infra/hypervisor-[\w-]+', '[^']*', (true|false),", view)
-    assert rows.count("true") == 1, rows
-    assert rows.count("false") == 3, rows
+    """The read-only checks and the ones that change the host must not look alike.
 
-
-# ----------------------------------------------------------- the safety rules
+    The list grew a Test action and preparing moved into it, so it is now two that
+    write and four that do not; the entries became objects when each gained its
+    own description, so this reads `writes:` rather than a tuple position."""
+    writes = re.findall(r"writes: (true|false)", view)
+    assert writes.count("true") == 2, writes
+    assert writes.count("false") == 4, writes
+    assert "ACTIONS.filter((a) => writable || !a.writes)" in view, (
+        "the destructive actions are no longer gated on write access")
+    assert view.count("CHANGES THIS HOST") == writes.count("true"), (
+        "an action that changes the host does not say so in its own description")
 
 
 def _button(form, label):
@@ -210,42 +214,34 @@ def test_one_organizations_hypervisor_cannot_be_driven_by_another():
 
 # ---------------------------------------------- preparing while adding a host
 
-def test_adding_a_host_can_prepare_it(view):
-    """Reported: "the menu was supposed to also be able to 'prepare' the
-    hypervisors with all needed software and create the network/domain etc".
+def test_a_new_host_is_not_left_looking_finished(view):
+    """The concern that put preparing in this dialog, kept after it left.
 
-    Everything needed already existed. /infra/hypervisor-provision installs
-    qemu-kvm, libvirt and virtinst for the host's own package family, starts the
-    daemon, adds the SSH account to the libvirt group, and defines, builds and
-    autostarts the default storage pool and network.
-
-    What did not exist was any way to reach it while ADDING a host: the button
-    lived in the Manage dialog, which only opens once the host is in the list. So
-    adding a brand-new KVM box recorded a connection to something that was not a
-    hypervisor yet and said nothing about it."""
+    Recording a connection to something that is not a hypervisor yet, and saying
+    nothing about it, is the actual failure -- not the absence of a button. So a
+    saved new remote host now says what is still missing and where to do it."""
     form = view[view.index("function HypervisorForm"):view.index("const ACTIONS")]
-    assert "infra/hypervisor-provision" in form, \
-        "the Add form cannot prepare a host — preparing is still Manage-only"
-    assert "Prepare this host now" in form
+    assert "setSavedNote" in form, "saving says nothing at all"
+    assert "Make this a hypervisor" in form, (
+        "the note does not point at the thing that is still undone")
+    assert "infra/hypervisor-provision" not in form, (
+        "the Add dialog provisions again — preparing acts on the SAVED record, so "
+        "doing it from the form prepares an address the operator may have just "
+        "corrected")
 
 
-def test_the_record_survives_a_failed_prepare(view):
-    """Adding and preparing are two operations and the second is long and remote.
-    A host that was added but not prepared is a real state worth keeping, so a
-    failed prepare must not look like a failed add or discard the record.
+def test_a_failed_prepare_cannot_destroy_the_record(view):
+    """A host added but not prepared is a real state worth keeping, so a failed
+    prepare must not read as a failed add or discard what was saved.
 
-    This is now structural rather than a matter of ordering inside one handler:
-    they are two buttons, and Prepare cannot run until a save has produced an id."""
-    form = view[view.index("function HypervisorForm"):view.index("const ACTIONS")]
-    prep = _button(form, "'Prepare host'")
-    assert "infra/hypervisor-provision" in prep, "the Prepare button does not provision"
-    assert "api('hypervisors'" not in prep.split("infra/hypervisor-provision")[0][-900:], \
-        "the Prepare button also creates the host, which is what made a failed " \
-        "prepare read as a failed add"
-    assert "catch" in prep, \
-        "a failed prepare is not caught, so it surfaces as though the add failed"
-    assert "setPrepRes({ ok: false" in prep, \
-        "the failure is swallowed rather than shown as a failed prepare"
+    Now structural: preparing happens in Manage, which opens only on a saved host
+    and never writes a hypervisor record at all."""
+    manage = view[view.index("function ManageHypervisor"):]
+    assert "api('hypervisors'" not in manage and "method: 'POST', json: body" not in manage, (
+        "Manage writes hypervisor records, so a failed action there can damage one")
+    assert "catch (e)" in manage, "a failed action is not caught"
+    assert "Preparing the host failed: " in manage, (
+        "the failure is swallowed rather than shown as a failed prepare")
 
 
 def test_a_second_save_updates_instead_of_adding_another_host(view):
@@ -263,34 +259,44 @@ def test_a_second_save_updates_instead_of_adding_another_host(view):
         "the id of the created host is never remembered"
 
 
-def test_preparing_is_refused_until_the_host_is_saved(view):
-    """Preparing acts on a hypervisor_id. With no record there is nothing to
-    prepare, and the button says so rather than failing in the backend."""
-    form = view[view.index("function HypervisorForm"):view.index("const ACTIONS")]
-    prep = _button(form, "'Prepare host'")
-    cond = re.findall(r"disabled=\{([^}]*)\}", prep)
-    assert cond, "Prepare has no disabled condition"
-    assert "!savedId" in cond[0], (
-        "Prepare is not disabled before the host is saved: %r" % cond[0])
-    assert "!prepPw.trim()" in cond[0], \
-        "Prepare is offered with no password, which cannot install anything"
+def test_preparing_needs_a_saved_host_and_a_password(view):
+    """Preparing acts on a hypervisor_id and installs packages as root.
+
+    The id half is structural now -- Manage is reachable only from a row in the
+    list -- so what is left to check is that it is not offered with no password,
+    which cannot install anything."""
+    manage = view[view.index("function ManageHypervisor"):]
+    assert "hypervisor_id: hv.id" in manage, (
+        "the actions do not identify the host they act on")
+    assert "needsPw(a) && !pw.trim()" in manage, (
+        "an SSH action is offered with no password, so its only outcome is a "
+        "refusal from the host")
 
 
 def test_the_result_of_preparing_is_shown_rather_than_dismissed(view):
-    """Which step installed what, and which one stopped, is the whole value of a
-    step-by-step provisioner. Closing the dialog on save would throw it away."""
-    assert "keepOpen" in view, \
-        "the dialog closes as soon as the record is written, so no step output is readable"
-    form = view[view.index("function HypervisorForm"):view.index("const ACTIONS")]
-    assert "prepRes" in form and "st.status === 'failed'" in form
+    """Which step did what, and which one stopped, is the whole value of a
+    step-by-step provisioner. It must survive the run finishing."""
+    assert "keepOpen" in view, (
+        "the Add dialog closes as soon as the record is written")
+    manage = view[view.index("function ManageHypervisor"):]
+    assert "liveSteps" in manage and "st.status === 'failed'" in view, (
+        "the steps are not rendered")
+    assert "'Finished. '" in manage, (
+        "the pane does not survive the run, so the output vanishes with the spinner")
 
 
-def test_preparing_is_only_offered_where_it_can_work(view):
-    """It runs over SSH, so it needs a remote host. Offering it for
-    qemu:///system would be a checkbox whose every outcome is an error."""
-    form = view[view.index("function HypervisorForm"):view.index("const ACTIONS")]
-    assert "!hv && mode === 'remote'" in form, \
-        "preparing is offered when editing, or for the local host, where it cannot run"
+def test_the_ssh_jobs_are_only_offered_where_they_can_work(view):
+    """They run over SSH, so a record for THIS machine (qemu:///system, no host)
+    has nothing for them to reach -- the server refuses them with "A host is
+    required" and every outcome is that error. The old dialog gated its prepare
+    on mode === 'remote'; moving the action to Manage must not drop the guard."""
+    manage = view[view.index("function ManageHypervisor"):]
+    assert "const local = !hv.host" in manage, (
+        "Manage does not know whether this record is the local machine")
+    assert "(local && overSsh(a))" in manage, (
+        "the SSH jobs are offered for a local record, where they cannot run")
+    assert "do not apply to it" in manage, (
+        "nothing says why they are unavailable, so it reads as a broken dialog")
 
 
 def test_a_viewer_is_told_why_there_is_no_add_button(view):
@@ -369,16 +375,26 @@ def test_preparing_comes_before_listing(view):
         "the host can still be asked for its networks before anything has made them"
 
 
-def test_a_successful_prepare_fills_the_fields_itself(view):
+def test_a_successful_prepare_reads_back_what_it_created(view):
     """Having prepared the host, the pool and network now exist. Making the
-    operator go and press another button to discover what was just created is the
-    same question again."""
-    form = view[view.index("function HypervisorForm"):view.index("const ACTIONS")]
-    assert "if (pr && pr.ok) await listNetsPools()" in form, \
-        "preparing creates the pool and network and then does not read them back"
+    operator go and press another button to discover whether they are really
+    there is the same question again -- so a successful prepare runs the
+    read-only check and reports its verdict instead of its own."""
+    manage = view[view.index("function ManageHypervisor"):]
+    assert "if (ended && ended.ok)" in manage, (
+        "a successful prepare does not read anything back")
+    assert "infra/hypervisor-check" in manage.split("if (ended && ended.ok)")[1][:900], (
+        "it reads something back, but not the check that confirms the pool and "
+        "network are actually there")
 
 
 # --- the sudo password has to reach every privileged call -------------------
+#
+# Recovered after a careless edit: a replacement that cut from one test's `def`
+# to the next swallowed this helper and the heading above it, and the three
+# tests below then failed on NameError rather than on anything about the code
+# they guard. The same slip has now happened twice in this tree, both times by
+# assuming nothing but tests lives between two tests.
 
 def _provision_sh():
     import re as _re
