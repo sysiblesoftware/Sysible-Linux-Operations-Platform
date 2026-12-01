@@ -475,6 +475,28 @@ if [ "$(id -u)" -ne 0 ]; then
   else S sudo failed 'Needs sudo on the host.'; exit 10; fi
 fi
 POOLDIR="${POOLDIR:-/var/lib/libvirt/images}"
+
+# APPEND AS ROOT WITHOUT HANDING THE DATA TO SUDO'S STDIN.
+#
+# _sudo feeds the password in on stdin, which is what removed the dependency on a
+# cached ticket -- but it also means `printf ... | $SUDO tee -a FILE` silently
+# loses its input: sudo consumes the password line, tee then reads EOF and writes
+# nothing, and every exit status along the way stays 0. That is exactly how the
+# apparmor rule stopped being written the moment this preamble changed.
+#
+# It was caught by CI, where these scripts actually execute against a temp dir,
+# and was invisible to every test that only reads their text -- which is most of
+# them, because the real ones need apparmor on the machine running them.
+#
+# So nothing pipes data into a privileged command any more. The text is an
+# ARGUMENT, and the redirection happens inside the privileged shell.
+_append_root() {   # _append_root <file> <text>
+  if [ -z "$SUDO" ]; then
+    printf '%s\n' "$2" >> "$1"
+  else
+    _sudo sh -c 'printf "%s\n" "$2" >> "$1"' _ "$1" "$2"
+  fi
+}
 """
 
 # How the VM process is actually credentialed, which is the whole crux:
@@ -640,7 +662,7 @@ if [ "$SET_REMEMBER" = "1" ]; then
     if $SUDO grep -qE '^[[:space:]]*remember_owner' /etc/libvirt/qemu.conf 2>/dev/null; then
       $SUDO sed -i 's/^[[:space:]]*remember_owner.*/remember_owner = 0/' /etc/libvirt/qemu.conf
     else
-      printf '\n# Set by Sysible SLEP: a base image shared by several VMs must not be\n# handed back to its original owner when one of them stops.\nremember_owner = 0\n' | $SUDO tee -a /etc/libvirt/qemu.conf >/dev/null
+      _append_root /etc/libvirt/qemu.conf "$(printf '\n# Set by Sysible SLEP: a base image shared by several VMs must not be\n# handed back to its original owner when one of them stops.\nremember_owner = 0')"
     fi
     now="$($SUDO sed -n 's/^[[:space:]]*remember_owner[[:space:]]*=[[:space:]]*\([0-9]\).*/\1/p' /etc/libvirt/qemu.conf | tail -1)"
     if [ "$now" = "0" ]; then
@@ -704,10 +726,10 @@ if [ "$FIX_APPARMOR" = "1" ]; then
     rule="  $POOLDIR/** rwk,"
     if $SUDO grep -q 'local/abstractions/libvirt-qemu' "$ABS" 2>/dev/null; then
       $SUDO mkdir -p "$(dirname "$ABS_LOCAL")"
-      printf '%s\n' "$rule" | $SUDO tee -a "$ABS_LOCAL" >/dev/null
+      _append_root "$ABS_LOCAL" "$rule"
       where="$ABS_LOCAL"
     else
-      printf '%s\n' "$rule" | $SUDO tee -a "$ABS" >/dev/null
+      _append_root "$ABS" "$rule"
       where="$ABS (previous kept as $ABS.sysible-bak)"
     fi
     $SUDO apparmor_parser -r "$ABS" >/dev/null 2>&1 || $SUDO systemctl reload apparmor >/dev/null 2>&1 || true

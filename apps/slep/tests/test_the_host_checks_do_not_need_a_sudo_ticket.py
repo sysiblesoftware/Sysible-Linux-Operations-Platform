@@ -68,3 +68,58 @@ def test_the_vm_process_probe_also_carries_the_password():
     ticket, so the storage probe failed for the same reason the steps did."""
     assert "_sudo -u \"$QU\" -g \"$QG\"" in H._QEMU_ID_SH, (
         "as_qemu still uses a ticket-dependent sudo to become the VM process")
+
+
+# ---------------------------------------------------------------------------
+# THE COST OF PUTTING THE PASSWORD ON STDIN
+# ---------------------------------------------------------------------------
+# Sending the password to each sudo removed the ticket dependency and introduced
+# a quieter failure in its place: sudo's stdin is now spoken for, so
+#
+#     printf '%s\n' "$rule" | $SUDO tee -a "$FILE"
+#
+# loses its input entirely. sudo consumes the password line, tee reads EOF and
+# writes nothing, and every exit status in the pipeline is still 0. The apparmor
+# rule stopped being written the moment the shared preamble changed, and three of
+# the four scripts had no test that would notice, because the tests that execute
+# these scripts need apparmor on the machine running them and skip everywhere
+# else. CI caught it; nothing local did.
+#
+# Demonstrated rather than assumed: with a stub sudo that consumes one line of
+# stdin and execs the rest, the pipeline above writes 0 bytes.
+
+import re as _re
+
+
+@pytest.mark.parametrize("name", sorted(SCRIPTS))
+def test_no_script_pipes_data_into_a_privileged_command(name):
+    """The data has to be an ARGUMENT, with the redirection inside the privileged
+    shell -- see _append_root."""
+    # SHELL COMMENTS ARE NOT CODE. The preamble now explains this very hazard in
+    # a comment that contains the offending pattern verbatim, so matching the raw
+    # text fails on the explanation rather than on anything executable. That is
+    # the third time today a check has matched prose instead of code in this
+    # tree; it is cheaper to strip comments than to keep rewording them.
+    offenders = [l.strip() for l in SCRIPTS[name].split("\n")
+                 if not l.lstrip().startswith("#")
+                 and _re.search(r"(?<!\|)\|\s*\$SUDO\b", l)]
+    assert not offenders, (
+        f"{name} pipes data into $SUDO, which now eats stdin for the password, so "
+        f"the command receives nothing:\n  " + "\n  ".join(offenders))
+
+
+def test_appending_as_root_keeps_the_text_out_of_stdin():
+    assert "_append_root()" in H._PREAMBLE_SH, (
+        "there is no safe way to append to a root-owned file, so the next one "
+        "written will be a pipe into $SUDO again")
+    body = H._REPAIR_BODY
+    assert "_append_root /etc/libvirt/qemu.conf" in body, "qemu.conf is not appended safely"
+    assert body.count('_append_root "$ABS') == 2, (
+        "the apparmor rule is not written through the safe helper")
+
+
+def test_appending_still_works_when_running_as_root():
+    """SUDO is empty for a root session, and calling _sudo there would invoke a
+    sudo that need not even be installed."""
+    assert 'if [ -z "$SUDO" ]; then' in H._PREAMBLE_SH, (
+        "_append_root always goes through sudo, including as root")
