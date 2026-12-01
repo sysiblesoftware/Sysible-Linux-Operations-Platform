@@ -354,9 +354,72 @@ _integrated_args() {  # _integrated_args <compose-file>
   overlay="$dir/docker-compose.integrated.yml"
   [[ -f "$overlay" ]] || return 0
   val="${SYSIBLE_INTEGRATED:-}"
+  env_file="$dir/.env"
   if [[ -z "$val" ]]; then
-    env_file="$dir/.env"
     [[ -f "$env_file" ]] && val="$(sed -n 's/^SYSIBLE_INTEGRATED=//p' "$env_file" | tail -1)"
+  fi
+  # NOTHING SAID EITHER WAY? ASK THE HOST, not the source tree.
+  #
+  # A .env with no SYSIBLE_INTEGRATED on a host that is plainly integrated is not
+  # a host that has not migrated -- it is a .env that has lost the line, and the
+  # cost of reading it as "not integrated" is total silence: every service behind
+  # the profile (controller, slep, connect) is a service compose is not
+  # considering, so `update` neither builds nor recreates it, `ps` does not list
+  # it, and the container goes on running whatever it was built from. Forever,
+  # and with every command reporting success.
+  #
+  # Found on a real host after three rounds of "I rebuilt and the feature still
+  # isn't there": SLEP was running, the source had the change, the image had been
+  # built, and `sysiblectl update slop` had never touched the service once.
+  #
+  # The EVIDENCE is a container of a profiled service. The comment above rejects
+  # keying on apps/ being present, and rightly: that directory arrives with a git
+  # pull, and a pull must not change what comes up. A container cannot arrive with
+  # a pull. It is a fact about what this host is RUNNING, which is exactly the
+  # question being asked, so inferring from it respects that rule rather than
+  # bending it.
+  #
+  # Said out loud and written back, because a mode guessed afresh on every
+  # invocation is its own trap: the next run takes the explicit path.
+  if [[ -z "$val" ]] && command -v docker >/dev/null 2>&1; then
+    # WHOSE container, though. `container_name` is a fixed string, and the
+    # STANDALONE SLEP stack uses the same one -- so a host running SLEP from
+    # /opt/sysible-src/sysible-linux-engineering-platform has a `sysible-slep`
+    # that has nothing to do with this project. Reading that as "integrated"
+    # would be worse than reading nothing: compose would try to start a SECOND
+    # slep, collide on the name every time, and attach a fresh empty data volume
+    # if the name were ever freed. Seen on a real host, which is what caught this.
+    #
+    # So the container must belong to THIS compose project. Anything else is
+    # evidence of a conflict, not of a mode, and is reported rather than acted on.
+    local _svc _found="" _proj _owner
+    _proj="${COMPOSE_PROJECT_NAME:-$(basename "$dir")}"
+    for _svc in sysible-controller sysible-slep sysible-connect; do
+      docker inspect "$_svc" >/dev/null 2>&1 || continue
+      _owner="$(docker inspect "$_svc" \
+                  --format '{{index .Config.Labels "com.docker.compose.project"}}' 2>/dev/null)"
+      if [[ "$_owner" == "$_proj" ]]; then _found="$_svc"; break; fi
+      printf '%s\n' \
+        "sysible: $_svc is running, but under compose project '${_owner:-<none>}', not" \
+        "sysible: '$_proj'. That is another stack (the standalone app has the same" \
+        "sysible: container_name), so it is NOT treated as evidence of an integrated" \
+        "sysible: deployment. Set SYSIBLE_INTEGRATED in $env_file to say which you want." >&2
+    done
+    if [[ -n "$_found" ]]; then
+      val=1
+      # STDERR, not stdout: this function's stdout IS the compose argument list
+      # (see _compose's mapfile). A note printed to stdout would be passed to
+      # docker compose as arguments.
+      printf '%s\n' \
+        "sysible: $env_file has no SYSIBLE_INTEGRATED, but $_found is on this host." \
+        "sysible: Treating this as an integrated deployment and recording it, or every" \
+        "sysible: service behind that profile stays invisible to this command." >&2
+      if [[ -f "$env_file" && -w "$env_file" ]] \
+         && ! grep -q '^SYSIBLE_INTEGRATED=' "$env_file" 2>/dev/null; then
+        printf 'SYSIBLE_INTEGRATED=1\n' >> "$env_file" \
+          && printf '%s\n' "sysible: wrote SYSIBLE_INTEGRATED=1 to $env_file" >&2
+      fi
+    fi
   fi
   case "${val,,}" in
     1|true|yes|on) printf '%s\n' -f "$overlay" --profile integrated ;;
