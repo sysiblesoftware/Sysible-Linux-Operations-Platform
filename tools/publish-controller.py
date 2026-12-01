@@ -20,6 +20,7 @@ import argparse
 import filecmp
 import os
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -30,7 +31,15 @@ SRC = Path(__file__).resolve().parent.parent / "apps" / "controller"
 # and at worst a leaked secret.
 SKIP_DIRS = {".git", ".venv", "venv", "__pycache__", ".pytest_cache", "node_modules",
              "dist", "run", ".mypy_cache", ".ruff_cache"}
-SKIP_SUFFIX = {".pyc", ".pyo", ".log", ".key", ".db"}
+# ".db" alone was not enough. Path.suffix of "sysible.db-wal" is ".db-wal", not
+# ".db", so SQLite's sidecars walked straight past this filter and --check
+# reported backend/sysible.db-shm and backend/sysible.db-wal as publishable
+# drift. Nothing was ever committed from them -- both repos' .gitignore
+# covers *.db-wal and *.db-shm, so `git add -A` on the target skipped them --
+# but a drift alarm that reports changes which can never be published is an
+# alarm people learn to ignore, which is the failure this tool exists to stop.
+SKIP_SUFFIX = {".pyc", ".pyo", ".log", ".key", ".db",
+               ".db-wal", ".db-shm", ".db-journal"}
 SKIP_NAMES = {".env", ".DS_Store"}
 
 # The standalone repo legitimately owns these. They are NOT drift:
@@ -74,8 +83,35 @@ OWNED_BY_STANDALONE = {"README.md", "requirements.txt", "CLAUDE.md",
                        "deploy/sysible_ctl"}
 
 
+def _git_ignored(root: Path, rels: list[str]) -> set[str]:
+    """Of `rels`, the ones the repository at `root` ignores.
+
+    The suffix and name lists above are a hand-maintained guess at what is
+    runtime junk. The repository already states that, precisely, in its
+    .gitignore -- so ask it, and stop maintaining the guess. Anything git
+    ignores could not be committed on the target anyway (its .gitignore is a
+    published copy of this one), so reporting it as drift is always wrong.
+
+    Best effort: no git, no repo, or a git too old for --stdin just means the
+    static lists above are all that filter, which is how this worked before.
+    """
+    if not rels:
+        return set()
+    try:
+        r = subprocess.run(["git", "check-ignore", "--stdin"],
+                           cwd=root, input="\n".join(rels), text=True,
+                           capture_output=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return set()
+    # 0 = some ignored, 1 = none ignored, anything else = it did not work.
+    if r.returncode not in (0, 1):
+        return set()
+    return {ln.strip() for ln in r.stdout.splitlines() if ln.strip()}
+
+
 def publishable(root: Path):
     """Every file under root that should be published, as paths relative to it."""
+    found = []
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
         for name in sorted(filenames):
@@ -85,6 +121,10 @@ def publishable(root: Path):
                 continue
             if rel in OWNED_BY_STANDALONE:
                 continue
+            found.append(rel)
+    ignored = _git_ignored(root, found)
+    for rel in found:
+        if rel not in ignored:
             yield rel
 
 

@@ -226,3 +226,72 @@ def test_publishing_the_cli_carries_the_build_landed_check(target):
     assert "_verify_build_landed" in cli.read_text(encoding="utf-8"), \
         "the publish left the CLI behind"
     assert before != cli.read_text(encoding="utf-8") or "_verify_build_landed" in before
+
+
+# --- what must never be published ------------------------------------------
+# A drift alarm is only useful while it reports things that could actually be
+# published. It was reporting backend/sysible.db-shm and backend/sysible.db-wal
+# as "new" on every run: Path.suffix of "sysible.db-wal" is ".db-wal", not ".db",
+# so SQLite's sidecars walked past the ".db" filter. Nothing was ever committed
+# from them (both repos' .gitignore covers them, so `git add -A` on the target
+# skipped them), but an alarm that cries wolf is one people stop reading -- which
+# is the exact failure this tool was built to prevent.
+
+def _publishable_module():
+    """tools/publish-controller.py, imported despite the hyphen in its name."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("publish_controller", TOOL)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _git_init(root):
+    for args in (["init", "-q"], ["config", "user.email", "t@t"],
+                 ["config", "user.name", "t"]):
+        subprocess.run(["git", *args], cwd=root, check=True,
+                       capture_output=True, timeout=60)
+
+
+@pytest.mark.parametrize("name", ["sysible.db", "sysible.db-wal",
+                                  "sysible.db-shm", "sysible.db-journal"])
+def test_sqlite_files_are_never_publishable(tmp_path, name):
+    mod = _publishable_module()
+    src = tmp_path / "src"
+    (src / "backend").mkdir(parents=True)
+    (src / "backend" / name).write_bytes(b"\x00" * 16)
+    (src / "backend" / "server.py").write_text("x = 1\n", encoding="utf-8")
+    rels = set(mod.publishable(src))
+    assert "backend/server.py" in rels, "the filter threw out real source"
+    assert f"backend/{name}" not in rels, (
+        f"{name} is publishable. A -wal can hold committed rows that have not been "
+        "checkpointed into the database yet, so this must never leave the host."
+    )
+
+
+def test_anything_the_source_repo_ignores_is_never_publishable(tmp_path):
+    """The .gitignore already states precisely what is runtime junk. Asking it
+    beats maintaining a second, hand-written list that drifts behind it."""
+    mod = _publishable_module()
+    src = tmp_path / "src"
+    (src / "junk").mkdir(parents=True)
+    _git_init(src)
+    (src / ".gitignore").write_text("junk/\nlocal-notes.txt\n", encoding="utf-8")
+    (src / "junk" / "thing.txt").write_text("ignored", encoding="utf-8")
+    (src / "local-notes.txt").write_text("ignored", encoding="utf-8")
+    (src / "keep.py").write_text("x = 1\n", encoding="utf-8")
+    rels = set(mod.publishable(src))
+    assert "keep.py" in rels
+    assert "junk/thing.txt" not in rels, "a gitignored directory was publishable"
+    assert "local-notes.txt" not in rels, "a gitignored file was publishable"
+
+
+def test_the_ignore_check_degrades_instead_of_exploding(tmp_path):
+    """No git, or a directory that is not a repo, must not break publishing --
+    it just falls back to the static lists, which is how this worked before."""
+    mod = _publishable_module()
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "keep.py").write_text("x = 1\n", encoding="utf-8")
+    assert "keep.py" in set(mod.publishable(src))      # not a git repo at all
+    assert mod._git_ignored(src, []) == set()          # nothing to ask about
