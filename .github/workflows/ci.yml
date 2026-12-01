@@ -138,3 +138,28 @@ jobs:
 
       - name: The published Controller must not be behind SLOP
         run: python3 tools/publish-controller.py .published-controller --check
+
+  # EVERY OTHER VENDORED APP, for the reason the Controller got its own job and
+  # the rest did not: a host installs SLEP from
+  # github.com/sysiblesoftware/sysible-linux-engineering-platform, not from this
+  # tree's apps/slep. An unpublished change to apps/slep is therefore invisible to
+  # every operator, however many times SLOP is rebuilt on their machine.
+  #
+  # That is not hypothetical. The Add-hypervisor work was committed here, SLOP was
+  # updated and rebuilt on a real host, and the feature was not there -- reported
+  # as "I had to rebuild. When I did and updated i still don't see the prepare
+  # function". It was correct in this repo the whole time and had never been
+  # published. The Controller's alarm would have caught the same mistake for the
+  # Controller; nothing watched SLEP or Connect.
+  #
+  # Pushes nothing and needs no credentials: --check clones the public standalone
+  # repo read-only, compares, and exits non-zero if a publish would change
+  # anything. To clear it:  tools/publish-app <app>
+  apps-published:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    name: vendored apps are published
+    steps:
+      - uses: actions/checkout@v4
+      - name: Every vendored app must be published
+        run: python3 tools/publish-app --all --check

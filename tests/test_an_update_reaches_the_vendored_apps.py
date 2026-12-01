@@ -128,3 +128,45 @@ def test_the_repair_runs_before_the_rebuild():
     repair = jobs.index("wiring.repair_profile")
     build = jobs.index('"docker", "compose", "up", "-d", "--build"')
     assert repair < build, "the profile is repaired after the build it was needed for"
+
+
+# ------------------------------------------- the alarm that was missing
+
+def test_every_vendored_app_has_a_drift_alarm():
+    """The Controller had one; SLEP and Connect did not.
+
+    A host installs SLEP from its own standalone repo, not from this tree's
+    apps/slep, so an unpublished change here is invisible to every operator no
+    matter how often SLOP is rebuilt on their machine. That is exactly what
+    happened: the Add-hypervisor work was committed, SLOP was updated and rebuilt
+    on a real host, and the feature was not there -- "I had to rebuild. When I did
+    and updated i still don't see the prepare function". Correct in this repo the
+    whole time, never published, and nothing anywhere said so.
+    """
+    ci = yaml.safe_load((REPO / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
+    runs = " ".join(
+        str(step.get("run", ""))
+        for job in ci["jobs"].values()
+        for step in job.get("steps", [])
+    )
+    assert "publish-app" in runs and "--check" in runs, (
+        "CI never asks whether the vendored apps are published — only the "
+        "Controller has an alarm, and SLEP is the one an operator installs")
+
+
+def test_the_alarm_needs_no_push_credentials():
+    """CI can read those repos and cannot push to them. --check must therefore
+    skip the push preflight, or the alarm fails for the wrong reason on every
+    run and gets switched off."""
+    src = (REPO / "tools" / "publish-app").read_text(encoding="utf-8")
+    assert "None if check else subprocess.run(" in src, (
+        "--check still probes push rights, which CI does not have")
+    assert "probe is not None and probe.returncode != 0" in src
+
+
+def test_the_check_fails_when_a_publish_would_change_something():
+    """An alarm that exits 0 on drift is not an alarm."""
+    src = (REPO / "tools" / "publish-app").read_text(encoding="utf-8")
+    body = src[src.index("if check:"):src.index("if dry_run:")]
+    assert "return 1" in body, "--check reports drift and then exits successfully"
+    assert "publish-app %s" in body, "it does not name the command that clears it"

@@ -139,7 +139,8 @@ def status(doc: dict, keys: list[str]) -> int:
     return worst
 
 
-def publish(doc: dict, key: str, dry_run: bool, force: bool, message: str) -> int:
+def publish(doc: dict, key: str, dry_run: bool, force: bool, message: str,
+            check: bool = False) -> int:
     app = doc["apps"][key]
     here = os.path.join(REPO, "apps", key)
     if not os.path.isdir(here):
@@ -175,10 +176,10 @@ def publish(doc: dict, key: str, dry_run: bool, force: bool, message: str) -> in
         # committed and only then discovered it could not push, so the work was
         # thrown away and the operator was left holding a prompt instead of a
         # reason.
-        probe = subprocess.run(
+        probe = None if check else subprocess.run(
             ["git", "push", "--dry-run", "origin", app["branch"]],
             cwd=clone, text=True, capture_output=True, env=_GIT_ENV)
-        if probe.returncode != 0:
+        if probe is not None and probe.returncode != 0:
             why = (probe.stderr or probe.stdout).strip().splitlines()
             print("   CANNOT PUSH to %s" % app["repo"])
             for line in why[-3:]:
@@ -200,6 +201,17 @@ def publish(doc: dict, key: str, dry_run: bool, force: bool, message: str) -> in
                        quiet=True).stdout.strip().splitlines()
         for line in changed[-12:]:
             print("   ", line)
+        if check:
+            # NON-ZERO when a publish WOULD change something. That is the whole
+            # point: it is the drift alarm for every vendored app, and the
+            # Controller had one while SLEP and Connect did not. A host installs
+            # SLEP from its standalone repo, so an unpublished change to
+            # apps/slep is invisible to every operator no matter how many times
+            # SLOP is rebuilt -- reported as "I had to rebuild. When I did and
+            # updated i still don't see the prepare function".
+            print("   NOT PUBLISHED: the standalone repo is behind this tree.")
+            print("   Publish it:  tools/publish-app %s" % key)
+            return 1
         if dry_run:
             print("   --dry-run: not committing, not pushing")
             return 0
@@ -226,6 +238,9 @@ def main() -> int:
     ap.add_argument("--all", action="store_true", help="every app")
     ap.add_argument("--status", action="store_true",
                     help="report drift and change nothing")
+    ap.add_argument("--check", action="store_true",
+                    help="exit non-zero if a publish would change anything; "
+                         "pushes nothing and needs no push credentials")
     ap.add_argument("--dry-run", action="store_true",
                     help="say what would be published; push nothing")
     ap.add_argument("--force", action="store_true",
@@ -251,7 +266,8 @@ def main() -> int:
         "overwritten by the next publish.")
     worst = 0
     for key in keys:
-        worst = max(worst, publish(doc, key, args.dry_run, args.force, message))
+        worst = max(worst, publish(doc, key, args.dry_run or args.check,
+                                   args.force, message, check=args.check))
     return worst
 
 
