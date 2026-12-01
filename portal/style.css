@@ -44,11 +44,27 @@ body { background: var(--bg); color: var(--text); font-family: var(--font);
 .head { display: flex; align-items: center; justify-content: space-between;
   padding: 20px 28px; max-width: 1040px; margin: 0 auto; }
 .brand { display: flex; align-items: center; gap: 12px; }
-.mark { border-radius: 8px; display: block; }
-.brand-text { font-size: 18px; letter-spacing: .2px; }
+/* NOTHING FIXED-SIZE IN A FLEX ROW MAY BE THE SLACK. Reported again, against the
+   portal this time: "this glyph still isn't fixed on the platform". The same
+   fault was repaired in the Administration header (idp/app.py) and that fix was
+   scoped to that one file, so the portal -- which has its own copy of the same
+   header -- kept it.
+   A flex item's default flex-shrink is 1, and shrinking happens on the MAIN axis
+   only, so when the row runs out of width the 34x34 mark loses width while
+   align-items:center holds its height at 34. It draws as a tall narrow sliver
+   with the arches squeezed inside. Measured on this stylesheet, before the fix:
+       1200px  mark 34.0x34.0   theme-btn 34.0x34.0
+        700px  mark 27.1x34.0   theme-btn 28.4x34.0
+        520px  mark 13.5x34.0   theme-btn 28.4x34.0
+   The text is what should give way, so it gets min-width:0 and wraps. */
+.mark { border-radius: 8px; display: block; flex: none; }
+.brand-text { font-size: 18px; letter-spacing: .2px; min-width: 0; }
 .brand-text b { color: var(--accent); font-weight: 700; }
+/* flex:none for the same reason as .mark above -- it is a 34x34 box in the same
+   row, and it was being squeezed to 28.4x34 with the sun glyph clipped inside. */
 .theme-btn { background: transparent; border: 1px solid var(--line); color: var(--muted);
-  width: 34px; height: 34px; border-radius: 8px; cursor: pointer; font-size: 15px; }
+  width: 34px; height: 34px; border-radius: 8px; cursor: pointer; font-size: 15px;
+  flex: none; }
 .theme-btn:hover { color: var(--text); border-color: var(--accent); }
 
 .wrap { max-width: 1040px; margin: 0 auto; padding: 12px 28px 48px; }
