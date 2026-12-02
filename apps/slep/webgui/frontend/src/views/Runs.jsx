@@ -2,7 +2,7 @@ import React, { Fragment, useEffect, useMemo, useRef, useState } from 'react'
 import { api, tail, getTheme } from '../api.js'
 import { parseRun } from '../runParse.js'
 import RunViz, { PipelineFlow, stageTally, FleetFlow, StepDetailFlow } from './RunViz.jsx'
-import { fleetView } from '../fleet.js'
+import { fleetView, detailStage } from '../fleet.js'
 import { RunModal } from './Ide.jsx'
 import { Modal, Field, CopyButton } from '../ui.jsx'
 
@@ -390,8 +390,13 @@ export function RunLog({ runId, onBack, onOpenRun, backLabel = 'Runs' }) {
     })
     const sel = list.find((_, i) => (seq.length ? seq[i].id : runId) === runId)
       || { engine, model }
+    // The fan-out above follows the SELECTION; the task detail does not, because
+    // the tasks a play ran are a fact about the run. See detailStage().
+    const ans = detailStage(list, sel)
     return { ...fleetView(list, sel.engine, sel.model, seedHosts),
-             engine: sel.engine, model: sel.model }
+             engine: sel.engine, model: sel.model,
+             detailEngine: ans ? 'ansible' : sel.engine,
+             detailModel: ans ? ans.model : null }
   }, [seq, stages, runId, engine, model, seedHosts])
   const fleetTitle = fleet.fleet.length
     ? `${fleet.fleet.length} machine(s)` : ''
@@ -479,8 +484,8 @@ export function RunLog({ runId, onBack, onOpenRun, backLabel = 'Runs' }) {
           {/* ...and under it, whatever the SELECTED step draws — full width,
               not a third of a column. Only Ansible has one; the rest render
               nothing here and keep their numbers in their own block. */}
-          <StepDetailFlow engine={fleet.engine} model={fleet.model}
-                          status={status} seedHosts={seedHosts} />
+          <StepDetailFlow engine={fleet.detailEngine} model={fleet.detailModel}
+                          status={status} seedHosts={fleet.fleet} />
           {seq.length > 1 ? (
             // Overview: all stages side by side. Click a stage to MAXIMIZE it — that
             // stage becomes the selected run (log follows) and fills the pane; the

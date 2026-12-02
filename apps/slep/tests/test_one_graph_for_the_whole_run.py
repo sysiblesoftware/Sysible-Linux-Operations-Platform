@@ -390,3 +390,69 @@ def test_the_zoom_moved_with_the_diagram_it_controls():
     nxt = re.search(r"\n(?:export )?function ", ans[1:])
     ans = ans[:nxt.start() + 1] if nxt else ans
     assert "setZoom" not in ans, "AnsibleViz still owns a zoom with nothing to zoom"
+
+
+# ------------------------------------------------------------------------
+# AND THEN THE TASK DOTS DISAPPEARED.
+#
+# Reported with a screenshot of the Enroll step selected and no per-task matrix
+# anywhere on the screen: "You didn't fix this. All steps need to be in the
+# graphic. It was there before."
+#
+# The fleet graph was correctly keyed to the SELECTION -- that is the whole
+# point of the feature above, each step in its own words. The task detail under
+# it was keyed to the selection too, by copying the same two props, and only
+# Ansible draws one. So selecting any of the other three steps rendered nothing:
+# not an empty box, not a message, nothing. The dots looked deleted.
+#
+# The tasks a play ran are a fact about the RUN, so detailStage() answers from
+# the sequence, not from the selection.
+# ------------------------------------------------------------------------
+def test_the_task_detail_survives_selecting_a_step_that_has_none():
+    """Enroll selected -- the exact screenshot. The Ansible stage still supplies
+    the matrix."""
+    got = _node("F.detailStage(SEQ, SEQ[3]).engine")
+    assert got == "ansible", got
+    for i, name in ((0, "terraform"), (1, "inventory"), (3, "enroll")):
+        assert _node(f"F.detailStage(SEQ, SEQ[{i}]).engine") == "ansible", name
+
+
+def test_selecting_the_ansible_step_still_shows_that_step():
+    """It must not quietly swap in a different stage's tasks when you HAVE
+    selected the one you want to look at."""
+    assert _node("F.detailStage(SEQ, SEQ[2]) === SEQ[2]") is True
+
+
+def test_the_latest_ansible_stage_wins():
+    """Two plays in one pipeline: the matrix shows where the hosts ended up, which
+    is the last one -- the same state the rest of the view is showing."""
+    setup = ("const A2 = {engine:'ansible', model:{...ans, tasks:[]}};\n"
+             "const TWO = [SEQ[0], SEQ[2], SEQ[1], A2, SEQ[3]];\n")
+    assert _node("F.detailStage(TWO, TWO[4]) === TWO[3]", setup) is True
+
+
+def test_a_run_with_no_ansible_step_draws_nothing():
+    """A terraform-only run genuinely has no tasks. An empty grid would be a
+    worse answer than no grid."""
+    assert _node("F.detailStage([SEQ[0], SEQ[1]], SEQ[0])") is None
+    assert _node("F.detailStage([], null)") is None
+    assert _node("F.detailStage(null, null)") is None
+
+
+def test_a_selected_ansible_step_with_nothing_parsed_yet_falls_back():
+    """A stage that is still starting has no model. Keying off it would blank the
+    matrix mid-run, which is exactly how this regression looked."""
+    setup = ("const PENDING = {engine:'ansible', model:null};\n"
+             "const MID = [SEQ[0], SEQ[2], PENDING];\n")
+    assert _node("F.detailStage(MID, MID[2]) === MID[1]", setup) is True
+
+
+def test_the_view_feeds_the_detail_from_the_run_not_the_selection():
+    """The component must read the run-derived stage. Passing fleet.engine /
+    fleet.model straight back in is the bug."""
+    runs = _read("views", "Runs.jsx")
+    i = runs.index("<StepDetailFlow")
+    tag = runs[i:i + 240]
+    assert "detailEngine" in tag and "detailModel" in tag, tag
+    assert "fleet.engine" not in tag and "fleet.model" not in tag, tag
+    assert "detailStage(" in runs, "the view no longer uses the shared helper"

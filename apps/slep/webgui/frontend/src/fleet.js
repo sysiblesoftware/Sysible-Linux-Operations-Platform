@@ -228,3 +228,27 @@ export function fleetView(stages, selectedEngine, selectedModel, extra = []) {
     legend: legendFor(selectedEngine, selectedModel),
   }
 }
+
+
+// Which stage supplies the per-TASK detail (the host x task matrix under the
+// fleet graph).
+//
+// THIS IS A FACT ABOUT THE RUN, NOT ABOUT THE SELECTION. It used to be keyed to
+// the selected stage, so standing on Enroll -- or Terraform, or Inventory --
+// drew no task dots at all and the per-task picture disappeared from the screen:
+// "All steps need to be in the graphic. It was there before."
+//
+// Only Ansible has per-task detail, so: the selected stage when that IS an
+// Ansible stage, otherwise the LAST Ansible stage in the sequence (the latest
+// state of the hosts, which is what the rest of the view shows). null when the
+// run has no Ansible stage at all -- a terraform-only run genuinely has no tasks
+// and must draw nothing rather than an empty grid.
+export function detailStage(stages, sel) {
+  if (sel && sel.engine === 'ansible' && sel.model) return sel
+  const list = stages || []
+  for (let i = list.length - 1; i >= 0; i--) {
+    const s = list[i]
+    if (s && s.engine === 'ansible' && s.model) return s
+  }
+  return null
+}
