@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react'
+import { ViewBoundary } from './ViewBoundary.jsx'
 import { api, setToken, setRole, isSuperuser, getTheme, applyTheme, apiUrl } from './api.js'
 import { Field, useErr } from './ui.jsx'
 import Logo from './Logo.jsx'
@@ -232,6 +233,11 @@ export default function App() {
       </aside>
       <main className="view">
         {runId == null && !project && <HealthBanner />}
+        {/* Keyed so navigating away clears a crash: an error panel that outlived
+            the view it belonged to would read as the whole console being broken,
+            which is the thing this exists to stop. */}
+        <ViewBoundary key={runId != null ? `run:${runId}` : project ? `project:${project.id}` : `view:${view}`}
+                      label={runId != null ? `run #${runId}` : project ? `project ${project.name}` : view}>
         {runId != null ? <RunLog runId={runId} onBack={() => setRunId(null)} onOpenRun={setRunId}
           backLabel={project ? project.name : (NAV.find((n) => n.key === view)?.label || 'Runs')} />
           : project ? <><InfraActions project={project} refreshKey={infraBump} onOpenRun={setRunId} onOpenProject={setProject} /><Ide project={project} theme={theme} onBack={() => setProject(null)} onRun={(id) => setRunId(id)} onInfraChanged={() => setInfraBump((n) => n + 1)} /></>
@@ -251,6 +257,7 @@ export default function App() {
                         : view === 'activity' ? <Activity />
                           : view === 'users' ? <Users />
                             : <Runs onOpen={setRunId} />}
+        </ViewBoundary>
       </main>
     </div>
   )
