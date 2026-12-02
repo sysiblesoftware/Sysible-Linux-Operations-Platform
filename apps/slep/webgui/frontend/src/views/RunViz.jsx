@@ -388,7 +388,22 @@ export function RunGrid({ stages, seedHosts = [], selectedStep = '', status = ''
   const nudge = (d) => setZoom((z) => Math.min(3, Math.max(0.5, Math.round((z + d) * 10) / 10)))
   const grid = useMemo(() => runGrid(stages, seedHosts), [stages, seedHosts])
   const { cols, rows } = grid
-  if (!rows.length || !cols.length) return null
+  // ONLY when there is no pipeline at all. NOT when there are no machines yet.
+  //
+  // `rows` comes from the machines, and for the first seconds of a run there are
+  // none: Terraform has not printed a resource name the parser can read, and
+  // seedHosts arrives from a separate inventory fetch that a terraform-first run
+  // may not even have an inventory_id for. Returning null on an empty fleet meant
+  // the whole graphic was absent for about ten seconds after launch and then
+  // appeared -- reported as "the graphic is not showing up for about 10 seconds
+  // into the run".
+  //
+  // The run's SHAPE is known the moment it is launched, so draw it immediately:
+  // the step columns are real from the first render and the machines fill in
+  // underneath as they are created. An empty fleet is a state to show, not a
+  // reason to show nothing.
+  if (!cols.length) return null
+  const waiting = rows.length === 0
 
   const n = rows.length
   const m = cols.length
@@ -405,7 +420,7 @@ export function RunGrid({ stages, seedHosts = [], selectedStep = '', status = ''
   // where Terraform stops and Ansible starts.
   const groupH = 18
   const headerH = (dense ? 10 : Math.round(20 + longest * 4.2)) + groupH
-  const bodyH = Math.max(84, n * rowH + 18)
+  const bodyH = Math.max(84, (n || 1) * rowH + 18)
   const H = headerH + bodyH
   const cx = 46, cy = headerH + bodyH / 2, ex = 150
   const dotsX = ex + 20
@@ -430,7 +445,7 @@ export function RunGrid({ stages, seedHosts = [], selectedStep = '', status = ''
         <div className="flow-head">
           <div className="flow-title">
             <span className="faint">RUN</span>
-            <b>{n} machine(s) · {groups.length} step(s)</b>
+            <b>{waiting ? `${groups.length} step(s)` : `${n} machine(s) · ${groups.length} step(s)`}</b>
           </div>
           <div className="spacer" />
           <div className="zoom-ctl">
@@ -503,6 +518,11 @@ export function RunGrid({ stages, seedHosts = [], selectedStep = '', status = ''
                   </g>
                 ))}
               </g>
+              {waiting && (
+                <text x={dotsX} y={headerH + 28} fontSize="12" fill="var(--text-faint)">
+                  {ENDED.has(status) ? 'no machines' : 'waiting for the first machine\u2026'}
+                </text>
+              )}
               {rows.map((r, i) => {
                 const y = rowY(i)
                 const first = r.cells[0]

@@ -460,3 +460,60 @@ def test_the_zoom_belongs_to_the_grid_it_controls():
     assert "useState(1)" in body and "zoom-ctl" in body
     # hooks before the early return, or React #310 unmounts the console
     assert body.index("useState(1)") < body.index("return null")
+
+
+# ------------------------------------------------------------------------
+# AND IT HAS TO BE THERE FROM THE FIRST SECOND.
+#
+# "The graphic is not showing up for about 10 seconds into the run."
+#
+# RunGrid bailed on `!rows.length || !cols.length`. rows comes from the MACHINES,
+# and for the first seconds of a run there are none: Terraform has not yet
+# printed a resource name the parser can read, and seedHosts arrives from a
+# separate inventory fetch that a terraform-first run may not even have an
+# inventory_id for. So the entire graphic was absent until the first machine
+# appeared, then popped in.
+#
+# The run's SHAPE is known the instant it is launched. Draw it then, and let the
+# machines fill in underneath. An empty fleet is a state to show, not a reason to
+# show nothing. (This was visible in the very first test run of runGrid -- "cols
+# 4 rows 0" -- and read past.)
+# ------------------------------------------------------------------------
+def test_a_freshly_launched_run_already_has_its_columns():
+    """Nothing logged, no inventory yet: the steps are still known."""
+    setup = ("const FRESH = [{engine:'terraform',model:null},{engine:'inventory',model:null},"
+             "{engine:'ansible',model:null},{engine:'enroll',model:null}];\n")
+    g = _node("(() => { const g = F.runGrid(FRESH, []);"
+              " return { cols: g.cols.map((c) => c.group), rows: g.rows.length } })()", setup)
+    assert g["cols"] == ["Terraform", "Inventory", "Ansible", "Enroll"], g
+    assert g["rows"] == 0, "no machines yet — that is the state this test is about"
+
+
+def test_the_graphic_is_not_withheld_just_because_the_fleet_is_empty():
+    """The early return must test the COLUMNS, not the rows. Testing rows is
+    exactly the ten-second gap."""
+    viz = _read("views", "RunViz.jsx")
+    i = viz.index("export function RunGrid(")
+    body = viz[i:i + 2600]
+    assert "if (!cols.length) return null" in body, body[:400]
+    assert "!rows.length ||" not in body, \
+        "RunGrid still bails on an empty fleet — the graphic will vanish at launch again"
+
+
+def test_an_empty_fleet_says_which_empty_it_is():
+    """"waiting" while it runs and "no machines" once it has ended are different
+    facts, and an operator watching a launch needs to know which one they have."""
+    viz = _read("views", "RunViz.jsx")
+    i = viz.index("export function RunGrid(")
+    body = viz[i:]
+    assert "waiting for the first machine" in body
+    assert "no machines" in body
+    assert "ENDED.has(status)" in body, "it cannot tell the two apart without the status"
+
+
+def test_the_empty_grid_still_has_a_body_to_draw_in():
+    """n is 0 then, and a height of 0 * rowH collapses the box to its header."""
+    viz = _read("views", "RunViz.jsx")
+    i = viz.index("export function RunGrid(")
+    body = viz[i:i + 3000]
+    assert "(n || 1)" in body, "bodyH collapses when there are no rows"
