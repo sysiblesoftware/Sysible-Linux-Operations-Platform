@@ -126,7 +126,9 @@ def _why_the_yaml_will_not_parse(target: str, e) -> str:
               "playbook to run.)")
 
 
-_VAULT_REF = re.compile(r"\bvault\.([A-Za-z_][A-Za-z0-9_]*)")
+# Either prefix: `secrets.` is the name the console now uses, `vault.` is the
+# one older playbooks were written against. Both resolve, so both are checked.
+_VAULT_REF = re.compile(r"\b(?:secrets|vault)\.([A-Za-z_][A-Za-z0-9_]*)")
 
 
 def unresolved_vault_refs(text: str, known) -> list:
@@ -194,25 +196,25 @@ def vault_warning(missing, vault_names, cred_names=()) -> str:
     """
     if not missing:
         return ""
-    refs = ", ".join("vault." + n for n in missing)
+    refs = ", ".join("secrets." + n for n in missing)
     is_are = "is" if len(missing) == 1 else "are"
     out = [f"WARNING: this playbook reads {refs}, which {is_are} not in this "
-           "project's Variable Vault."]
+           "project's Secrets."]
     crossed = [n for n in missing if n in set(cred_names or ())]
     if crossed:
         names = ", ".join(crossed)
         out.append(
             f"{names} {'is' if len(crossed) == 1 else 'are'} a CREDENTIAL, not a "
-            "Variable Vault secret -- those are two different stores, and only the "
-            "vault is readable as vault.<name>. A credential is an SSH identity for "
-            "reaching a machine; it is not a value a playbook can read, and an SSH "
-            "key is not a password.")
+            "Secret -- those are two different stores, and only Secrets are readable "
+            "as secrets.<name> (or the older vault.<name>). A credential is an SSH "
+            "identity for reaching a machine; it is not a value a playbook can read, "
+            "and an SSH key is not a password.")
     if vault_names:
-        out.append("The vault has: " + ", ".join(sorted(vault_names)) + ".")
+        out.append("Secrets has: " + ", ".join(sorted(vault_names)) + ".")
     else:
-        out.append("The vault is empty.")
-    out.append("Add the secret under Variable Vault, or correct the name, or the "
-               "task that reads it will fail.")
+        out.append("Secrets is empty.")
+    out.append("Add it under Secrets, or correct the name, or the task that reads "
+               "it will fail.")
     return " ".join(out)
 
 
@@ -775,7 +777,14 @@ def launch(run_id: int) -> None:
                 vfile = tmp / "vault.json"
                 fd = os.open(str(vfile), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
                 try:
-                    os.write(fd, json.dumps({"vault": {n: vault.decrypt(ct) for n, ct in secrets}}).encode())
+                    # BOTH names, one dict. The page is called Secrets and new
+                    # playbooks say secrets.<name>; `vault.` is what every existing
+                    # playbook says and keeps working indefinitely. Renaming the
+                    # label without this would have broken all of them, and leaving
+                    # the label alone keeps a name that collides with Ansible Vault
+                    # -- a different thing entirely (ansible-vault encrypted files).
+                    _vals = {n: vault.decrypt(ct) for n, ct in secrets}
+                    os.write(fd, json.dumps({"secrets": _vals, "vault": _vals}).encode())
                 finally:
                     os.close(fd)
                 cmd += ["-e", "@" + str(vfile)]

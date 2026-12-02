@@ -912,7 +912,7 @@ function LibvirtConnect({ values, set }) {
   const [mode, setMode] = useState(startRemote ? 'remote' : 'local')
   const [host, setHost] = useState(_m ? _m[2].split(':')[0] : '')
   const [user, setUser] = useState(_m ? _m[1] : 'root')
-  const [pw, setPw] = useState('')             // one-time host password (or vault.NAME)
+  const [pw, setPw] = useState('')             // one-time host password (or secrets.NAME)
   const [installing, setInstalling] = useState(null)  // {ok, output} | 'installing'
   const [key, setKey] = useState(null)        // {public_key, keyfile}
   const [hvTest, setHvTest] = useState(null)   // {ok, output} | 'testing'
@@ -1095,7 +1095,7 @@ function LibvirtConnect({ values, set }) {
               chicken-and-egg (key auth can't work until the key is on the host).
               The password is used once and never stored; it may be a Vault variable. */}
           <div className="row" style={{ gap: 10, marginTop: 8, alignItems: 'flex-end' }}>
-            <Field label="Host password (one-time — installs SLEP’s key; or vault.NAME)">
+            <Field label="Host password (one-time — installs SLEP’s key; or secrets.NAME)">
               <input type="password" value={pw} onChange={(e) => setPw(e.target.value)} placeholder="password or vault.kvm_pw" />
             </Field>
             <button className="primary sm" disabled={installing === 'installing' || !host || !pw}

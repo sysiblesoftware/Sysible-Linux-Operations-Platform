@@ -11,7 +11,7 @@ import Controllers from './views/Controllers.jsx'
 import Credentials from './views/Credentials.jsx'
 import JumpHosts from './views/JumpHosts.jsx'
 import Hypervisors from './views/Hypervisors.jsx'
-import Vault from './views/Vault.jsx'
+import Secrets from './views/Secrets.jsx'
 import Users from './views/Users.jsx'
 import Infrastructure from './views/Infrastructure.jsx'
 import { InfraActions } from './views/InfraActions.jsx'
@@ -37,7 +37,7 @@ const NAV = [
   { key: 'credentials', label: 'Credentials', icon: 'key' },
   { key: 'jumphosts', label: 'Jump Hosts', icon: 'jump' },
   { key: 'hypervisors', label: 'Hypervisors', icon: 'hypervisor' },
-  { key: 'vault', label: 'Variable Vault', icon: 'lock' },
+  { key: 'vault', label: 'Secrets', icon: 'lock' },
   { key: 'templates', label: 'Job Templates', icon: 'template', group: 'Run' },
   { key: 'runs', label: 'Runs', icon: 'play' },
   { key: 'pipelines', label: 'Pipelines', icon: 'pipeline' },
@@ -252,7 +252,7 @@ export default function App() {
                 : view === 'controllers' ? <Controllers />
                   : view === 'credentials' ? <Credentials />
                     : view === 'jumphosts' ? <JumpHosts />
-                    : view === 'vault' ? <Vault />
+                    : view === 'vault' ? <Secrets />
                       : view === 'schedules' ? <Schedules />
                         : view === 'activity' ? <Activity />
                           : view === 'users' ? <Users />

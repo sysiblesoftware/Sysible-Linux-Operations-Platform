@@ -1,4 +1,4 @@
-"""Setting a password is a building block, and it reads SLEP's own vault.
+"""Setting a password is a building block, and it reads SLEP's own Secrets.
 
 REPORTED, twice, in two sentences:
 
@@ -33,7 +33,7 @@ correct code as broken, or let a mutation live, because a character class stoppe
 at a nested delimiter: `[^)]*` at `_index()`, `[^}]*` at `${runId}`, `[^/]*` at
 `dotGap / 2`. A regex is the wrong tool for nested anything.
 
-Run: pytest tests/test_a_password_block_uses_the_slep_vault.py
+Run: pytest tests/test_a_password_block_uses_slep_secrets.py
 """
 import json
 import os
@@ -47,7 +47,7 @@ import yaml
 HERE = os.path.dirname(os.path.abspath(__file__))
 SRC = os.path.join(os.path.dirname(HERE), "webgui", "frontend", "src")
 SNIPPETS = os.path.join(SRC, "ansibleSnippets.js")
-VAULT_VIEW = os.path.join(SRC, "views", "Vault.jsx")
+VAULT_VIEW = os.path.join(SRC, "views", "Secrets.jsx")
 IDE = os.path.join(SRC, "views", "Ide.jsx")
 
 pytestmark = pytest.mark.skipif(shutil.which("node") is None,
@@ -141,16 +141,18 @@ def test_no_block_carries_a_plaintext_password():
                 f"{it['name']} ({grp}) hard-codes the password {m.group(1)}")
 
 
-def test_a_password_comes_from_the_slep_variable_vault():
+def test_a_password_comes_from_slep_secrets():
     # Not `vault_deploy_password` (an ad-hoc var the operator has to invent and
-    # wire up themselves) but `vault.deploy_password`, which is what
-    # ansible_runner.py actually injects.
+    # wire up themselves) but `secrets.deploy_password`, which is what
+    # ansible_runner.py actually injects. `vault.` is accepted as well, because
+    # that is what the store was called before and older playbooks still say it.
     for grp, it in _password_items():
         hashed = _calls(it["yaml"], "password_hash")
         if not hashed:
             continue
-        assert re.search(r"\{\{\s*vault\.[A-Za-z_][A-Za-z0-9_]*\s*\|", it["yaml"]), \
-            f"{it['name']} ({grp}) does not read a Variable Vault entry"
+        assert re.search(r"\{\{\s*(?:secrets|vault)\.[A-Za-z_][A-Za-z0-9_]*\s*\|",
+                         it["yaml"]), \
+            f"{it['name']} ({grp}) does not read a Secrets entry"
 
 
 def test_every_password_hash_is_given_a_salt():
@@ -196,18 +198,18 @@ def test_every_password_hash_pins_its_rounds():
 
 
 def test_the_vault_names_are_names_the_vault_will_accept():
-    # Vault.jsx holds the one rule, and the backend enforces the same one. A block
+    # Secrets.jsx holds the one rule, and the backend enforces the same one. A block
     # that references a name the vault cannot store is a dead end.
     src = open(VAULT_VIEW, encoding="utf-8").read()
     line = re.search(r"^const VAR_RE = /(.+)/$", src, re.M)
-    assert line, "VAR_RE is gone from Vault.jsx -- this test is now checking nothing"
+    assert line, "VAR_RE is gone from Secrets.jsx -- this test is now checking nothing"
     rule = re.compile(line.group(1))
     names = set()
     for _, it in _password_items():
-        names.update(re.findall(r"\{\{\s*vault\.([A-Za-z0-9_]+)", it["yaml"]))
-    assert names, "no vault references to check"
+        names.update(re.findall(r"\{\{\s*(?:secrets|vault)\.([A-Za-z0-9_]+)", it["yaml"]))
+    assert names, "no secret references to check"
     for n in names:
-        assert rule.match(n), f"vault.{n} is not a name the Variable Vault accepts"
+        assert rule.match(n), f"secrets.{n} is not a name the Secrets store accepts"
 
 
 def test_a_block_that_reads_a_secret_does_not_log_it():

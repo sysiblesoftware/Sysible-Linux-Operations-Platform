@@ -388,7 +388,7 @@ function HypervisorForm({ hv, onClose, onDone }) {
             needs no password again. The password is used for this one call and is never saved.
           </div>
           <div className="row" style={{ gap: 10, marginTop: 8, alignItems: 'flex-end' }}>
-            <Field label="Host password (used once; or vault.NAME)">
+            <Field label="Host password (used once; or secrets.NAME)">
               <input type="password" value={keyPw} autoComplete="off"
                      onChange={(e) => setKeyPw(e.target.value)} />
             </Field>
@@ -669,7 +669,7 @@ function ManageHypervisor({ hv, onClose }) {
           on, so the SSH jobs below do not apply to it. Listing its VMs still works.
         </div>
       ) : (
-        <Field label="Host password (used once — for sudo; or vault.NAME)">
+        <Field label="Host password (used once — for sudo; or secrets.NAME)">
           <input type="password" value={pw} onChange={(e) => setPw(e.target.value)} autoComplete="off" />
         </Field>
       )}

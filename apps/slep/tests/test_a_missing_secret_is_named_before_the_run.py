@@ -26,7 +26,7 @@ Note the thing that made the original error so hard to read is NOT a bug:
 `no_log` on a password task is correct, and censoring the per-host output is what
 it is for. The fix is to say it earlier, not to log more.
 
-Run: pytest tests/test_a_missing_vault_secret_is_named_before_the_run.py
+Run: pytest tests/test_a_missing_secret_is_named_before_the_run.py
 """
 import os
 import sys

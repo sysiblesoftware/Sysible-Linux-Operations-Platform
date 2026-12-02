@@ -5298,8 +5298,11 @@ def _resolve_secret_ref(value: str, org_ids=None) -> str:
     s = (value or "").strip()
     if not s:
         return ""
-    m = re.fullmatch(r"\{\{\s*vault\.([A-Za-z0-9_.-]+)\s*\}\}", s) \
-        or re.fullmatch(r"\$?vault\.([A-Za-z0-9_.-]+)", s)
+    # secrets.NAME is what the console shows; vault.NAME is what older setups
+    # stored. Both must resolve, or renaming the label would silently break every
+    # saved host-password reference.
+    m = re.fullmatch(r"\{\{\s*(?:secrets|vault)\.([A-Za-z0-9_.-]+)\s*\}\}", s) \
+        or re.fullmatch(r"\$?(?:secrets|vault)\.([A-Za-z0-9_.-]+)", s)
     name = m.group(1) if m else s
     for n, ct in db.all_secret_ciphertexts(org_ids=org_ids):
         if n == name:
