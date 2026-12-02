@@ -126,6 +126,96 @@ def _why_the_yaml_will_not_parse(target: str, e) -> str:
               "playbook to run.)")
 
 
+_VAULT_REF = re.compile(r"\bvault\.([A-Za-z_][A-Za-z0-9_]*)")
+
+
+def unresolved_vault_refs(text: str, known) -> list:
+    """Names a playbook reads as `vault.<name>` that this run's vault will not carry.
+
+    REPORTED as a run that did nine tasks, changed five things on one host, and
+    then died on task ten with "object of type 'dict' has no attribute
+    'deploy_key'" -- Jinja's phrasing for a key that is not in the vault dict. It
+    never says "there is no vault secret called deploy_key", and because the task
+    carried no_log every host's own line was censored, so the only useful words
+    in the whole run were in the task-level error.
+
+    SLEP knows both sides before it launches: the playbook text, and the names
+    db.all_secret_ciphertexts returns for the project's org. Comparing them costs
+    nothing and moves the news from task ten to the header.
+
+    A WARNING, never a refusal, and deliberately under-eager -- a false positive
+    here would block a working playbook, which is worse than the error it saves:
+
+      * Only the dotted `vault.name` form. `vault['name']`, a computed name, or a
+        name built by concatenation are all left alone.
+      * An expression carrying `default(` is skipped: an explicit fallback is the
+        author saying absence is fine.
+      * YAML comment lines are skipped, or the commentary around a snippet would
+        report itself.
+      * Unparsable or unreadable playbook -> nothing. ansible-playbook will say
+        so in its own words a moment later.
+    """
+    out = set()
+    body = text or ""
+    for m in _VAULT_REF.finditer(body):
+        name = m.group(1)
+        if name in known:
+            continue
+        line_start = body.rfind("\n", 0, m.start()) + 1
+        if body[line_start:m.start()].lstrip().startswith("#"):
+            continue
+        # The enclosing {{ ... }}, so `default(` anywhere in the chain counts.
+        open_at = body.rfind("{{", 0, m.start())
+        close_at = body.find("}}", m.end())
+        if open_at != -1 and close_at != -1 and "default(" in body[open_at:close_at]:
+            continue
+        out.add(name)
+    return sorted(out)
+
+
+def vault_warning(missing, vault_names, cred_names=()) -> str:
+    """The header note for vault names a run cannot resolve, or '' for none.
+
+    Separate from unresolved_vault_refs so the WORDS can be tested, because the
+    words are the whole point: the error this replaces was "object of type 'dict'
+    has no attribute 'deploy_key'".
+
+    It names the missing reference, lists what the vault does hold (the reported
+    case was a wrong name, not a missing secret, and the operator cannot see the
+    vault from a run log), and -- the part that would actually have ended it --
+    says so when the name belongs to a CREDENTIAL instead.
+
+    SLEP keeps two stores and the sidebar offers both: Credentials are SSH
+    identities for REACHING machines, Variable Vault holds values a playbook
+    READS. Only the vault is injected, as vault.<name>. The reporter had a
+    credential named deploy_key, wrote {{ vault.deploy_key }}, and got a sentence
+    about dict attributes. Nothing told them the two are different stores -- so
+    this does, by name.
+    """
+    if not missing:
+        return ""
+    refs = ", ".join("vault." + n for n in missing)
+    is_are = "is" if len(missing) == 1 else "are"
+    out = [f"WARNING: this playbook reads {refs}, which {is_are} not in this "
+           "project's Variable Vault."]
+    crossed = [n for n in missing if n in set(cred_names or ())]
+    if crossed:
+        names = ", ".join(crossed)
+        out.append(
+            f"{names} {'is' if len(crossed) == 1 else 'are'} a CREDENTIAL, not a "
+            "Variable Vault secret -- those are two different stores, and only the "
+            "vault is readable as vault.<name>. A credential is an SSH identity for "
+            "reaching a machine; it is not a value a playbook can read, and an SSH "
+            "key is not a password.")
+    if vault_names:
+        out.append("The vault has: " + ", ".join(sorted(vault_names)) + ".")
+    else:
+        out.append("The vault is empty.")
+    out.append("Add the secret under Variable Vault, or correct the name, or the "
+               "task that reads it will fail.")
+    return " ".join(out)
+
+
 def why_not_a_playbook(workdir, target: str):
     """A sentence saying why `target` cannot be a playbook, or None.
 
@@ -680,6 +770,7 @@ def launch(run_id: int) -> None:
             # PROJECT'S org so a run can never materialise another tenant's secrets.
             _porg = (project or {}).get("org_id")
             secrets = db.all_secret_ciphertexts([_porg] if _porg else None)
+            vault_names = {n for n, _ in secrets}
             if secrets:
                 vfile = tmp / "vault.json"
                 fd = os.open(str(vfile), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -785,7 +876,23 @@ def launch(run_id: int) -> None:
             emit(f"$ {_common.shown_cmd(cmd, redact)}")
             emit(f"-- inventory: {len(hosts)} host(s); credential: "
                  f"{credential['name'] if credential else 'none'}"
-                 f"{'; jump host: ' + bastion if bastion else ''} --\n")
+                 f"{'; jump host: ' + bastion if bastion else ''} --")
+            # Say it HERE, not on the task that reads it. See unresolved_vault_refs.
+            try:
+                _missing = unresolved_vault_refs(
+                    playbook.read_text(encoding="utf-8", errors="replace"), vault_names)
+            except OSError:
+                _missing = []
+            if _missing:
+                # Credential NAMES only -- include_secret stays off; this needs to
+                # recognise a name, not read a key.
+                try:
+                    _creds = [c["name"] for c in db.list_credentials(
+                        org_ids=[_porg] if _porg else None)]
+                except Exception:   # noqa: BLE001 - a warning must never break a run
+                    _creds = []
+                emit("-- " + vault_warning(_missing, vault_names, _creds) + " --")
+            emit("")
             log.flush()
 
             if _common.is_stopped(run_id):
