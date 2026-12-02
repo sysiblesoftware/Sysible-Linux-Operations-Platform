@@ -356,7 +356,12 @@ _discover() {
   # comma is legal in a filename, so splitting that would invent a second file.
   CFG_FILES=()
   if [[ "$CFG" == *,* ]]; then
-    local _f
+    # ASSIGNED, not just declared. `local _f` leaves it unset, and the set -u
+    # landmine check reads a bare declaration as a variable that is referenced
+    # without ever being assigned -- which is what a reader sees too. `read`
+    # does assign it before the body runs, so this is belt and braces, and it
+    # makes the check pass honestly rather than by exemption.
+    local _f=""
     while IFS= read -r -d ',' _f; do [[ -n "$_f" ]] && CFG_FILES+=("$_f"); done <<< "$CFG,"
     # CFG keeps naming ONE file for everything that wants a directory or a
     # revision from it; the array is what compose is actually given.
@@ -1265,6 +1270,30 @@ p_update() {
     _warn "  Nothing was changed on the running system; it is still serving what it was."
     return 1
   fi
+  # COMPOSE DOES NOT ALWAYS MOVE THE CONTAINERS ONTO WHAT IT JUST BUILT. It
+  # reports `Container x  Running` and exits 0, and the update is then a build
+  # nothing is running. The check at the end of this function caught that and
+  # told the operator to run the whole update again with --force-recreate --
+  # making them do by hand the one thing the command can already see is needed,
+  # after a 30-second build, for every service.
+  #
+  # Deliberately NOT --build: the images were just built, and building again
+  # re-exports them under fresh digests for nothing. Stock images carry no stamp,
+  # so the gateway is not restarted by this.
+  if (( ! force_recreate )); then
+    local behind
+    behind="$(_containers_behind_rev "$rev" || true)"
+    if [[ -n "$behind" ]]; then
+      _warn "  compose built new images but left these containers on older code:"
+      _warn "    $behind"
+      _warn "  Recreating them onto the images just built."
+      if ! SYSIBLE_SLOP_REV="$rev" _compose up -d --force-recreate "${up_extra[@]+"${up_extra[@]}"}"; then
+        _err "$(_p_pretty "$p"): could not recreate onto the new images — see above."
+        _warn "  The running system is still serving what it was."
+        return 1
+      fi
+    fi
+  fi
   # SLOP's gateway is the stock caddy image with a BIND-MOUNTED Caddyfile + portal,
   # so `up --build` recreates the built idp but leaves the gateway container as-is
   # (its image and compose config didn't change). A Caddyfile the git pull just
@@ -1335,18 +1364,30 @@ p_update() {
 # one thing never compared was the container against the image. That is the
 # comparison below.
 #
-# Two questions, because they fail differently:
+# ONE question, and it is not the obvious one:
 #
-#   1. Is the container's image the image its tag points at NOW? If the tag moved
-#      and the container did not, compose built something nothing is running.
-#      This is the one that hid: `docker inspect <container> --format {{.Image}}`
-#      against `docker image inspect <tag> --format {{.Id}}`. Looking at either
-#      alone tells you nothing, which is exactly why looking at either alone was
-#      what happened.
-#   2. Is the commit baked into that image the commit we just built from?
-#      SYSIBLE_REV is passed as a build arg by the compose file and kept as an ENV
-#      (see docker-compose.yml's header), so the running container can be asked
-#      which source it came from rather than inferred from file dates.
+#   Is the commit baked into the running image the commit we just built from?
+#   SYSIBLE_REV is passed as a build arg by the compose file and kept as an ENV
+#   (see docker-compose.yml's header), so the running container can be asked
+#   which source it came from rather than inferred from file dates.
+#
+# It USED to ask a different question FIRST -- is the container's image the image
+# its tag points at now -- and fail on that alone. That comparison cannot answer
+# it, because BuildKit re-exports the image on every build and mints a new
+# manifest digest even when every layer was a cache hit. Measured on a live host:
+# two consecutive updates of an UNCHANGED checkout exported sysible-baseline as
+# 9a6c98bc... and then 2db421ca..., with the container untouched in between.
+#
+# So the id test fired on every no-op update -- reporting eight containers as
+# stale while all eight were serving the commit just built -- and because it was
+# the FIRST arm of an if/elif it also shadowed the commit test that would have
+# said so. A check that cries wolf on every run is worse than no check: it
+# teaches the operator to ignore the one run where it is right.
+#
+# The id difference is still worth SEEING when the commit is wrong, because it
+# separates "compose never moved the container" from "the image itself was built
+# from older source". It is printed as a detail of that failure, never as the
+# failure.
 #
 # Only images THIS platform builds carry the stamp. Stock images -- caddy,
 # postgres -- carry none and are not ours to judge, so an unstamped container is
@@ -1354,6 +1395,32 @@ p_update() {
 _container_rev() {
   docker inspect "$1" --format '{{range .Config.Env}}{{println .}}{{end}}' 2>/dev/null \
     | sed -n 's/^SYSIBLE_REV=//p' | head -1
+}
+
+# WHICH of this project's containers are not serving $1? Names, space-separated.
+#
+# The same question _verify_build_landed asks, available BEFORE the verdict so
+# `update` can fix it rather than print an instruction and exit 1. Asked by
+# COMMIT and never by image id, for the reason written above.
+#
+# Empty (rc 1) when everything is on it, when there is no commit to compare, or
+# when the project has no containers -- so the caller does nothing in all three.
+_containers_behind_rev() {
+  local want="$1" ids id name got out=""
+  [[ -n "$want" ]] || return 1
+  ids="$(_compose ps -q 2>/dev/null || true)"
+  [[ -n "$ids" ]] || return 1
+  while read -r id; do
+    [[ -n "$id" ]] || continue
+    got="$(_container_rev "$id")"
+    # Unstamped: caddy and friends. Not ours to judge, and not ours to restart.
+    [[ -n "$got" ]] || continue
+    [[ "$got" == "$want" ]] && continue
+    name="$(docker inspect "$id" --format '{{.Name}}' 2>/dev/null | sed 's|^/||')"
+    out="$out ${name:-$id}"
+  done <<< "$ids"
+  [[ -n "$out" ]] || return 1
+  printf '%s\n' "${out# }"
 }
 
 _verify_build_landed() {
@@ -1394,20 +1461,26 @@ _verify_build_landed() {
       continue
     fi
     checked=$((checked + 1))
-    if [[ -n "$timg" && -n "$cimg" && "$timg" != "$cimg" ]]; then
+    if [[ "$got" != "$want" ]]; then
       bad="$bad
-       ${name:-$id}: running image ${cimg#sha256:}, but $ctag is now ${timg#sha256:}
-         -- a new image was built and this container was never moved onto it"
-    elif [[ "$got" != "$want" ]]; then
-      bad="$bad
-       ${name:-$id}: built from $got, expected $want"
+       ${name:-$id}: serving code from $got, but this update built $want"
+      if [[ -n "$timg" && -n "$cimg" && "$timg" != "$cimg" ]]; then
+        bad="$bad
+         -- $ctag now points at ${timg#sha256:}; this container is still on ${cimg#sha256:}"
+      fi
     fi
   done <<< "$ids"
   if [[ -n "$bad" ]]; then
     _err "$(_p_pretty "$p"): the build did NOT become what is running:$bad"
     _warn "  The command would otherwise have reported success over containers"
     _warn "  serving the code they were already serving."
-    _warn "  Force it onto the new images:  $(basename "$0") $p update --force-recreate"
+    # NOT --force-recreate any more: `update` already recreates a container that
+    # is behind (see p_update), so reaching this message means recreating did not
+    # help and the IMAGE itself carries the older commit. Sending the operator
+    # round the same loop again is the advice that wastes the trip.
+    _warn "  These were recreated onto the images just built and still report older"
+    _warn "  code, so the stamp is not reaching the image. Rebuild from scratch:"
+    _warn "      $(basename "$0") rebuild $p"
     return 1
   fi
   if [[ -n "$unconfirmed" ]]; then
