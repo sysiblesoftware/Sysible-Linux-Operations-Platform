@@ -1,7 +1,8 @@
 import { CopyButton } from '../ui.jsx'
-import React, { useState } from 'react'
+import React, { useState, useMemo } from 'react'
 import {
   TF_COLOR, compKind, machinesOf, machineLabel, isDestroy as isTeardown,
+  runGrid,
 } from '../fleet.js'
 
 // AAP-style run visualizations. Each takes the parsed model from runParse.js and
@@ -256,178 +257,10 @@ function AnsibleViz({ model, seedHosts, status, text }) {
     </div>
   )
 }
-
-// THE SELECTED STEP'S DETAIL GRAPH, drawn at the top with the fleet rather than
-// squeezed into that step's column.
-//
-// Reported against the screen the one-graph change produced: "why is the smaller
-// graphic the one with ALL the run steps? That should be at the top. The
-// individual pipeline items don't need a graph." Quite right -- the host x task
-// matrix is the richest picture in the whole console and it was rendering at
-// about a third of the width of the fan-out above it, inside a stage column,
-// while every other column carried a picture of its own.
-//
-// So there is ONE graph area: the fleet, then whatever the selected step draws,
-// both full width. Stage blocks keep their numbers, recaps and host cards and
-// draw nothing. Only Ansible has a detail graph; the others return null, which is
-// why the enroll list and the inventory summary stay where they are -- they are
-// content, not diagrams.
-export function StepDetailFlow({ engine, model, status, seedHosts }) {
-  // Hooks first, before any early return: a hook that runs on some renders and
-  // not others is React #310, which unmounts the whole tree -- a blank console,
-  // not a blank diagram. (The same mistake inside AnsibleViz is what the comment
-  // there is about.)
-  const [zoom, setZoom] = useState(1)
-  const nudge = (d) => setZoom((z) => Math.min(3, Math.max(0.5, Math.round((z + d) * 10) / 10)))
-  if (engine !== 'ansible' || !model) return null
-  const names = Array.from(new Set([...(seedHosts || []), ...Object.keys(model.hosts || {})])).sort()
-  const hosts = names.map((n) => ({ name: n, ...((model.hosts || {})[n] || { ok: 0, changed: 0, failed: 0, skipped: 0, unreachable: 0, last: 'pending' }) }))
-  if (!hosts.length && !model.tasks) return null
-  const recap = model.recap
-  return (
-    <div className="viz">
-      <div className="viz-flow-box">
-        <div className="flow-head">
-          <div className="flow-title">
-            <span className="faint">{model.currentPlay ? `PLAY · ${model.currentPlay}` : 'Ansible'}</span>
-            <b>{model.currentTask ? model.currentTask
-              : recap ? 'Play recap'
-                : ENDED.has(status) ? (status === 'canceled' ? 'Canceled' : 'Stopped')
-                  : 'Starting…'}</b>
-          </div>
-          <div className="spacer" />
-          <div className="zoom-ctl">
-            <button className="ghost sm" title="Zoom out" onClick={() => nudge(-0.2)}>−</button>
-            <button className="ghost sm" title="Reset zoom" onClick={() => setZoom(1)}>{Math.round(zoom * 100)}%</button>
-            <button className="ghost sm" title="Zoom in" onClick={() => nudge(0.2)}>+</button>
-          </div>
-          <span className="faint" style={{ fontSize: 12 }}>{hosts.length} host(s) · {model.tasks} task(s)</span>
-        </div>
-        <div className="flow-legend faint">
-          <span><i style={{ background: STATUS_COLOR.ok }} />ok</span>
-          <span><i style={{ background: STATUS_COLOR.changed }} />changed</span>
-          <span><i style={{ background: STATUS_COLOR.failed }} />failed</span>
-          <span><i style={{ background: STATUS_COLOR.unreachable }} />unreachable</span>
-          <span><i style={{ background: 'transparent', border: `2px solid ${STATUS_COLOR.notrun}` }} />didn’t run</span>
-        </div>
-        <div className="flow-resize flow-fit">
-          <HostReachFlow hosts={hosts} tasks={model.tasks} hostTasks={model.hostTasks || {}} taskList={model.taskList || []} done={!!recap} zoom={zoom} />
-        </div>
-      </div>
-
-    </div>
-  )
-}
-
-// The SLEP server reaching each host, and — per host — a row of task dots (one
-// per task in the play) so you can see which task failed on which host, then the
-// full hostname. Green ok · amber changed · red failed · purple unreachable ·
-// dim pending. Hover a dot for "task: status".
-// Colour of a track segment by the outcome of the task it leaves: green when the
-// task completed and the flow continued, red on failure, purple unreachable,
-// else a dim track (pending / not run).
 const segColor = (st) => (st === 'ok' || st === 'changed') ? STATUS_COLOR.ok
   : st === 'failed' ? STATUS_COLOR.failed
     : st === 'unreachable' ? STATUS_COLOR.unreachable
       : 'var(--line-strong)'
-
-function HostReachFlow({ hosts, tasks, hostTasks, taskList, done, zoom = 1 }) {
-  const n = hosts.length
-  const nTasks = Math.max(1, tasks || 0)
-  // Scale down for big playbooks: tighter dots/rows, and drop the angled column
-  // headers once they'd overlap (tooltips still name each dot). Everything stays
-  // inside the pane's scroll, so hundreds of tasks/hosts just scroll.
-  const dense = nTasks > 18
-  const dotGap = nTasks > 60 ? 8 : nTasks > 30 ? 11 : dense ? 15 : 22
-  const dotR = nTasks > 60 ? 2.6 : nTasks > 30 ? 3.2 : 4.5
-  const rowH = n > 40 ? 15 : n > 20 ? 20 : 26
-  const maxLabel = 26
-  const trunc = (s) => (s.length > maxLabel ? s.slice(0, maxLabel - 1) + '…' : s)
-  // Header height must fit the angled (-40°) labels so their tops aren't clipped:
-  // rise ≈ sin(40°)·labelWidth. Size it from the longest visible label.
-  const longest = (tasks > 0 && !dense)
-    ? Math.min(maxLabel, Math.max(6, ...Array.from({ length: nTasks }, (_, i) => (taskList[i]?.name || '').length)))
-    : 0
-  const headerH = (tasks > 0 && !dense) ? Math.round(20 + longest * 4.2) : 10
-  const bodyH = Math.max(84, n * rowH + 18)
-  const H = headerH + bodyH
-  const cx = 46, cy = headerH + bodyH / 2, ex = 150   // ex = where the fan lines end
-  const dotsX = ex + 20
-  const lastDotX = dotsX + (nTasks - 1) * dotGap
-  const nameX = lastDotX + 16
-  const W = nameX + 160 + Math.round(longest * 3)   // room for the rightmost angled label
-  const step = n > 1 ? (bodyH - 26) / (n - 1) : 0
-  const rowY = (i) => n > 1 ? headerH + 13 + i * step : cy
-  return (
-    <div style={{ overflow: 'auto', height: '100%' }}>
-      <svg className="viz-flow" width={Math.round(W * zoom)} height={Math.round(H * zoom)} viewBox={`0 0 ${W} ${H}`}>
-        {/* Task column headers (angled) + faint guide line down each column.
-            Hidden when there are too many tasks to label without overlap. */}
-        {tasks > 0 && !dense && Array.from({ length: nTasks }).map((_, ti) => {
-          const x = dotsX + ti * dotGap
-          return (
-            <g key={'h' + ti}>
-              <line x1={x} y1={headerH - 6} x2={x} y2={H - 8} stroke="var(--line)" strokeOpacity="0.5" strokeWidth="1" />
-              <text x={x} y={headerH - 10} fontSize="10.5" fill="var(--muted)" textAnchor="start"
-                transform={`rotate(-40 ${x} ${headerH - 10})`}>{trunc(taskList[ti]?.name || 'task ' + (ti + 1))}
-                <title>{taskList[ti]?.name || 'task ' + (ti + 1)}</title>
-              </text>
-            </g>
-          )
-        })}
-        {dense && <text x={dotsX} y={8} fontSize="10.5" fill="var(--faint)">{nTasks} tasks — hover a dot for its name</text>}
-        {hosts.map((h, i) => {
-          const y = rowY(i)
-          const col = STATUS_COLOR[h.last] || STATUS_COLOR.pending
-          const reached = h.last !== 'pending'
-          const statuses = hostTasks[h.name] || []
-          // Effective status per task: after a host fails/becomes unreachable
-          // (or once the run has ended), tasks it never reached are 'notrun'.
-          let stopped = false
-          const eff = Array.from({ length: nTasks }).map((_, ti) => {
-            const st = statuses[ti]
-            if (st) { if (st === 'failed' || st === 'unreachable') stopped = true; return st }
-            return (stopped || done) ? 'notrun' : 'pending'
-          })
-          return (
-            <g key={h.name}>
-              {/* server → host fan line, coloured by whether the first task passed */}
-              <path d={`M ${cx + 15} ${cy} C ${(cx + ex) / 2} ${cy}, ${(cx + ex) / 2} ${y}, ${ex - 6} ${y}`}
-                fill="none" stroke={reached ? segColor(eff[0]) : col} strokeWidth={reached ? 1.8 : 1} strokeOpacity={reached ? 0.85 : 0.22} />
-              <circle cx={ex} cy={y} r={4} fill={col} fillOpacity={reached ? 1 : 0.3} />
-              {/* each track segment reflects the task it LEAVES: green if that task
-                  completed and the flow continued, red on failure. */}
-              {eff.map((st, ti) => {
-                const x2 = dotsX + ti * dotGap
-                const x1 = ti === 0 ? ex : dotsX + (ti - 1) * dotGap
-                return <line key={'seg' + ti} x1={x1} y1={y} x2={x2} y2={y}
-                  stroke={segColor(ti === 0 ? eff[0] : eff[ti - 1])} strokeWidth="2"
-                  strokeOpacity={eff[ti === 0 ? 0 : ti - 1] === 'pending' || eff[ti === 0 ? 0 : ti - 1] === 'notrun' ? 0.35 : 0.85} />
-              })}
-              {eff.map((st, ti) => {
-                const ran = st !== 'pending' && st !== 'notrun'
-                const c = STATUS_COLOR[st] || STATUS_COLOR.pending
-                // 'notrun' shows as a hollow purple ring; ran = solid; pending = dim.
-                return (
-                  <circle key={ti} cx={dotsX + ti * dotGap} cy={y} r={dotR}
-                    fill={st === 'notrun' ? 'none' : c} fillOpacity={ran ? 1 : (st === 'pending' ? 0.3 : 1)}
-                    stroke={st === 'notrun' ? STATUS_COLOR.notrun : 'var(--bg)'} strokeWidth={st === 'notrun' ? 1.8 : 1.5}>
-                    <title>{`${h.name} · ${taskList[ti]?.name || 'task ' + (ti + 1)}: ${st}`}</title>
-                  </circle>
-                )
-              })}
-              <text x={nameX} y={y + 3.5} fontSize="12" fill="var(--text)" className="mono">{h.name}</text>
-            </g>
-          )
-        })}
-        <ServerIcon cx={cx} cy={cy} />
-      </svg>
-    </div>
-  )
-}
-
-// The source node: a SLEP server (a small rack with unit slots + status LEDs)
-// instead of a generic play triangle — this is the SLEP box reaching the fleet.
 function ServerIcon({ cx, cy }) {
   const w = 26, h = 30, x = cx - w / 2, y = cy - h / 2
   const green = 'var(--green-bright, #63c869)'
@@ -550,79 +383,159 @@ function TerraformViz({ model }) {
     </div>
   )
 }
+export function RunGrid({ stages, seedHosts = [], selectedStep = '', status = '' }) {
+  const [zoom, setZoom] = useState(1)
+  const nudge = (d) => setZoom((z) => Math.min(3, Math.max(0.5, Math.round((z + d) * 10) / 10)))
+  const grid = useMemo(() => runGrid(stages, seedHosts), [stages, seedHosts])
+  const { cols, rows } = grid
+  if (!rows.length || !cols.length) return null
 
-// SLEP → machines: the box fanning out to each machine being built, coloured by
-// status (green created · amber building · dim planned · red error), with a live
-// elapsed on whatever's still building — the Terraform analogue of the Ansible
-// host-reach flow.
-// ONE FAN-OUT FOR THE WHOLE RUN.
-//
-// Was MachineFlow, drawn inside the Terraform step and therefore gone the moment
-// the sequence moved on -- which is what was reported: "This graph should be
-// applied to all steps in the pipeline and be unified". The geometry is unchanged;
-// what changed is where the nodes come from. They are now the FLEET (every machine
-// the sequence touches, see fleet.js), so they stay put from the first step to the
-// last, and each node says what the SELECTED step says about it, in that step's own
-// words -- created/building/planned under Terraform, ok/changed/failed under
-// Ansible, enrolled under the enroll step. The legend changes with it.
-//
-// Nodes are {name, status, word, color, detail, busy} and come from
-// fleet.fleetView(); this component decides nothing, which is what lets the
-// decisions be tested without a browser.
-export function FleetFlow({ nodes, legend, title }) {
-  const n = (nodes || []).length
-  if (!n) return null
-  const rowH = n > 12 ? 22 : 30
-  const H = Math.max(90, n * rowH + 16)
-  const cx = 40, cy = H / 2, ex = 150, nodeX = ex, nameX = ex + 16
-  const step = n > 1 ? (H - 30) / (n - 1) : 0
-  const rowY = (i) => (n > 1 ? 15 + i * step : cy)
-  const W = 460
-  // "Not started here yet" is drawn faint, so a step in flight reads as a front
-  // moving down the fleet rather than as a wall of identical nodes.
-  const IDLE = new Set(['planned', 'waiting', 'pending'])
+  const n = rows.length
+  const m = cols.length
+  const dense = m > 18
+  const dotGap = m > 60 ? 8 : m > 30 ? 11 : dense ? 15 : 24
+  const dotR = m > 60 ? 2.6 : m > 30 ? 3.2 : 4.5
+  const rowH = n > 40 ? 15 : n > 20 ? 20 : 26
+  const maxLabel = 26
+  const trunc = (s) => (s.length > maxLabel ? s.slice(0, maxLabel - 1) + '…' : s)
+  const longest = dense ? 0
+    : Math.min(maxLabel, Math.max(6, ...cols.map((c) => c.label.length)))
+  // Two header bands: the angled per-column labels, and above them the STEP
+  // names spanning their own columns -- without that band a reader cannot tell
+  // where Terraform stops and Ansible starts.
+  const groupH = 18
+  const headerH = (dense ? 10 : Math.round(20 + longest * 4.2)) + groupH
+  const bodyH = Math.max(84, n * rowH + 18)
+  const H = headerH + bodyH
+  const cx = 46, cy = headerH + bodyH / 2, ex = 150
+  const dotsX = ex + 20
+  const lastDotX = dotsX + (m - 1) * dotGap
+  const nameX = lastDotX + 16
+  const W = nameX + 160 + Math.round(longest * 3)
+  const step = n > 1 ? (bodyH - 26) / (n - 1) : 0
+  const rowY = (i) => (n > 1 ? headerH + 13 + i * step : cy)
+  const colX = (j) => dotsX + j * dotGap
+
+  // Where each step's columns begin and end, for the band and the dividers.
+  const groups = []
+  cols.forEach((c, j) => {
+    const last = groups[groups.length - 1]
+    if (last && last.group === c.group && last.stageIndex === c.stageIndex) last.end = j
+    else groups.push({ group: c.group, stageIndex: c.stageIndex, start: j, end: j })
+  })
+
   return (
-    <div className="viz-flow-box">
-      <div className="flow-legend faint">
-        {title && <span style={{ fontWeight: 600, marginRight: 4 }}>{title}</span>}
-        {(legend || []).map((l) => (
-          <span key={l.key}><i style={{ background: l.color }} />{l.label}</span>
-        ))}
-      </div>
-      <div className="flow-resize flow-fit">
-        <div style={{ overflow: 'auto', height: '100%' }}>
-          {/* SCALES DOWN TO THE PANE, never up. The drawing is laid out at 460
-              wide; `max-width:100%` with `height:auto` (see .fleet-svg) lets the
-              browser shrink it to whatever the pane gives it, so a narrow pane
-              shows the whole fleet smaller instead of a 460px drawing behind a
-              horizontal scrollbar — which was the "on a small screen I can't see
-              anything" report. It never grows past 460: scaling a 12px label up
-              to 23px on a wide pane would be the opposite problem. */}
-          <svg className="viz-flow fleet-svg" width={W} height={H}
-               viewBox={`0 0 ${W} ${H}`} preserveAspectRatio="xMinYMid meet">
-            {nodes.map((m, i) => {
-              const y = rowY(i)
-              const col = m.color
-              const active = !IDLE.has(m.status)
-              return (
-                <g key={m.name}>
-                  <path d={`M ${cx + 15} ${cy} C ${(cx + ex) / 2} ${cy}, ${(cx + ex) / 2} ${y}, ${nodeX - 8} ${y}`}
-                    fill="none" stroke={col} strokeWidth={active ? 1.9 : 1} strokeOpacity={active ? 0.85 : 0.25} />
-                  {m.busy
-                    ? <circle cx={nodeX} cy={y} r={5.5} fill="none" stroke={col} strokeWidth="2" className="pulse" />
-                    : <circle cx={nodeX} cy={y} r={5} fill={col} fillOpacity={active ? 1 : 0.3} />}
-                  <text x={nameX} y={y - 2} fontSize="12" fill="var(--text)" className="mono">{m.name}</text>
-                  <text x={nameX} y={y + 11} fontSize="10.5" fill="var(--muted)">
-                    {m.word}{m.detail ? ` · ${m.detail}` : ''}
+    <div className="viz">
+      <div className="viz-flow-box">
+        <div className="flow-head">
+          <div className="flow-title">
+            <span className="faint">RUN</span>
+            <b>{n} machine(s) · {groups.length} step(s)</b>
+          </div>
+          <div className="spacer" />
+          <div className="zoom-ctl">
+            <button className="ghost sm" title="Zoom out" onClick={() => nudge(-0.2)}>&minus;</button>
+            <button className="ghost sm" title="Reset zoom" onClick={() => setZoom(1)}>{Math.round(zoom * 100)}%</button>
+            <button className="ghost sm" title="Zoom in" onClick={() => nudge(0.2)}>+</button>
+          </div>
+        </div>
+        <div className="flow-legend faint">
+          <span><i style={{ background: STATUS_COLOR.ok }} />done</span>
+          <span><i style={{ background: STATUS_COLOR.changed }} />changed / in progress</span>
+          <span><i style={{ background: STATUS_COLOR.failed }} />failed</span>
+          <span><i style={{ background: STATUS_COLOR.unreachable }} />unreachable</span>
+          <span><i style={{ background: '#7d8ca3' }} />not yet</span>
+          <span><i style={{ background: 'transparent', border: `2px solid ${STATUS_COLOR.notrun}` }} />didn&rsquo;t run</span>
+          <span className="faint">&mdash; hover a dot for the step&rsquo;s own word</span>
+        </div>
+        <div className="flow-resize flow-fit">
+          <div style={{ overflow: 'auto', height: '100%' }}>
+            <svg className="viz-flow fleet-svg" width={Math.round(W * zoom)} height={Math.round(H * zoom)}
+                 viewBox={`0 0 ${W} ${H}`} preserveAspectRatio="xMinYMid meet">
+              {/* step band: name + extent, and a divider before each step after the first */}
+              {groups.map((g, gi) => {
+                const x0 = colX(g.start), x1 = colX(g.end)
+                const on = selectedStep && g.group === selectedStep
+                return (
+                  <g key={'g' + gi}>
+                    {gi > 0 && (
+                      <line x1={x0 - dotGap / 2} y1={groupH - 4} x2={x0 - dotGap / 2} y2={H - 8}
+                            stroke="var(--line-strong)" strokeOpacity="0.55" strokeWidth="1" />
+                    )}
+                    {on && (
+                      <rect x={x0 - dotGap / 2} y={groupH - 4} width={(x1 - x0) + dotGap}
+                            height={H - groupH} fill="var(--accent)" fillOpacity="0.07" />
+                    )}
+                    {/* Only a step that SPANS columns gets a band label. A
+                        one-column step is named by its own angled label, and
+                        printing both put "Terraform" and "Inventory" on top of
+                        each other 24px apart. */}
+                    {g.end > g.start && (
+                      <text x={(x0 + x1) / 2} y={12} fontSize="10.5" textAnchor="middle"
+                            fill={on ? 'var(--accent)' : 'var(--muted)'}
+                            fontWeight={on ? 700 : 500}>{g.group}</text>
+                    )}
+                  </g>
+                )
+              })}
+              {/* per-column labels, angled, unless there are too many to read */}
+              {!dense && cols.map((c, j) => (
+                <g key={'h' + j}>
+                  <line x1={colX(j)} y1={headerH - 6} x2={colX(j)} y2={H - 8}
+                        stroke="var(--line)" strokeOpacity="0.5" strokeWidth="1" />
+                  <text x={colX(j)} y={headerH - 10} fontSize="10.5" textAnchor="start"
+                        fill={c.kind === 'stage'
+                          ? (selectedStep === c.group ? 'var(--accent)' : 'var(--text)')
+                          : 'var(--muted)'}
+                        fontWeight={c.kind === 'stage' ? 600 : 400}
+                        transform={`rotate(-40 ${colX(j)} ${headerH - 10})`}>{trunc(c.label)}
+                    <title>{c.group} · {c.label}</title>
                   </text>
                 </g>
-              )
-            })}
-            <ServerIcon cx={cx} cy={cy} />
-          </svg>
+              ))}
+              {dense && <text x={dotsX} y={groupH + 8} fontSize="10.5" fill="var(--faint)">{m} columns &mdash; hover a dot for its step and name</text>}
+              <g>
+                <rect x={cx - 15} y={cy - 14} width={30} height={28} rx={6}
+                      fill="none" stroke="var(--ok,#63c869)" strokeWidth="1.6" />
+                {[0, 1, 2].map((k) => (
+                  <g key={k}>
+                    <rect x={cx - 9} y={cy - 9 + k * 7} width={18} height={4} rx={1.4} fill="var(--ok,#63c869)" fillOpacity="0.75" />
+                  </g>
+                ))}
+              </g>
+              {rows.map((r, i) => {
+                const y = rowY(i)
+                const first = r.cells[0]
+                return (
+                  <g key={r.name}>
+                    <path d={`M ${cx + 15} ${cy} C ${(cx + ex) / 2} ${cy}, ${(cx + ex) / 2} ${y}, ${ex - 6} ${y}`}
+                          fill="none" stroke={first.color} strokeWidth="1.8" strokeOpacity="0.8" />
+                    <circle cx={ex} cy={y} r={4} fill={first.color} />
+                    {r.cells.map((cell, j) => {
+                      if (j === 0) return null
+                      const prev = r.cells[j - 1]
+                      return (
+                        <line key={'s' + j} x1={colX(j - 1)} y1={y} x2={colX(j)} y2={y}
+                              stroke={segColor(prev.status)} strokeWidth="1.8" strokeOpacity="0.8" />
+                      )
+                    })}
+                    {r.cells.map((cell, j) => (
+                      <circle key={'c' + j} cx={colX(j)} cy={y} r={dotR}
+                              fill={cell.status === 'notrun' ? 'transparent' : cell.color}
+                              stroke={cell.status === 'notrun' ? STATUS_COLOR.notrun : 'none'}
+                              strokeWidth={cell.status === 'notrun' ? 2 : 0}>
+                        <title>{cell.step} · {cell.label}: {cell.word}{cell.detail ? ' (' + cell.detail + ')' : ''}</title>
+                      </circle>
+                    ))}
+                    <text x={nameX} y={y + 4} fontSize="12.5" fill="var(--text)"
+                          fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace">{r.name}</text>
+                  </g>
+                )
+              })}
+            </svg>
+          </div>
         </div>
       </div>
     </div>
   )
 }
-

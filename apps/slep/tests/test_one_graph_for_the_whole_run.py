@@ -266,16 +266,6 @@ def test_a_step_with_nothing_parsed_yet_says_waiting():
 # ---- wired once, and only once ----------------------------------------------
 def _read(*parts):
     return open(os.path.join(SRC, *parts), encoding="utf-8").read()
-
-
-def test_the_graph_is_rendered_once_for_the_whole_run():
-    """ONE graph. Rendering it per stage would be the thing that was reported,
-    with extra steps."""
-    runs = _read("views", "Runs.jsx")
-    assert runs.count("<FleetFlow") == 1, "the fleet graph is drawn more than once"
-    assert "fleetView(" in runs, "Runs.jsx does not build the fleet at all"
-
-
 def test_the_terraform_step_no_longer_draws_its_own_fan_out():
     """It drew the only one there was; leaving it would put two of the same
     diagram on the page the moment the shared one appeared above it."""
@@ -289,17 +279,6 @@ def test_the_terraform_step_no_longer_draws_its_own_fan_out():
     body = body[:nxt.start() + 1] if nxt else body
     assert "viz-flow-box" not in body, \
         "TerraformViz still draws a flow box of its own"
-
-
-def test_the_fleet_is_built_from_every_stage_not_the_selected_one():
-    """fleetFrom over the whole sequence is the difference between a graph that
-    persists and the one that vanished."""
-    runs = _read("views", "Runs.jsx")
-    call = runs[runs.index("fleetView("):]
-    call = call[:call.index("\n", call.index(")"))]
-    assert "list" in call, call
-
-
 def test_the_logic_stays_testable_without_a_browser():
     """fleet.js must not grow a React import: these tests drive it with node, and
     the day it imports a component they stop being able to."""
@@ -309,21 +288,6 @@ def test_the_logic_stays_testable_without_a_browser():
     bad = re.findall(r"^\s*import\s", src, re.M)
     assert not bad, f"fleet.js has grown an import; it has to stay pure: {bad}"
     assert "from 'react'" not in src, "fleet.js reaches for React"
-
-
-def test_the_shared_graph_sizes_to_its_machines():
-    """.flow-resize is a fixed 300px window, which is 170px of nothing under four
-    machines -- and this is now the first thing on the pane for every step."""
-    css = _read("styles.css")
-    viz2 = _read("views", "RunViz.jsx")
-    # BOTH graphs in the one graph area fit what they draw: the fan-out and the
-    # selected step's detail. A fixed 300px window is dead space under four
-    # machines and a scrollbar inside a box inside a pane under a long play.
-    assert ".flow-fit{" in css, "no sizing rule for the graph boxes"
-    assert viz2.count('className="flow-resize flow-fit"') == 2, \
-        "a graph box is still padded out to a fixed height"
-
-
 def test_the_graph_scales_down_to_the_pane():
     """Reported as "on a small screen the slep visual isn't good, I can't see
     anything": the drawing is laid out 460 wide inside a scrolling box, so a
@@ -362,97 +326,137 @@ def test_a_stage_block_draws_no_graph():
     assert "viz-grid" in body, "and it lost its host cards with it"
 
 
-def test_the_detail_graph_is_rendered_beside_the_fleet():
+# ========================================================================
+# ONE GRAPHIC, STEPS AS COLUMNS.
+#
+# The fleet fan-out and the per-task matrix were two boxes stacked on each
+# other. Once the detail was made to follow the run rather than the selection,
+# they could be about two different steps at once -- a fan-out of Enroll above a
+# task matrix of Ansible -- with nothing on screen saying so:
+#
+#     "Why are there 2 graphics? And why does the bottom one start with the
+#      ansible run"
+#
+# and the upper box was a single pipeline item's graph, which had already been
+# ruled out ("The individual pipeline items don't need a graph").
+#
+# So: one grid. Rows are machines, columns are the run's steps in order, the
+# Ansible step spreads into one column per task, and selecting a step highlights
+# its columns instead of redrawing anything. Each cell still carries its own
+# step's word -- Terraform says created/building/planned, Enroll says
+# enrolled/failed/waiting -- because one neutral vocabulary means slightly the
+# wrong thing in all of them.
+# ========================================================================
+def test_every_step_of_the_run_is_a_column():
+    """The literal ask. Four steps in, four steps represented."""
+    got = _node("F.runGrid(SEQ, []).cols.map((c) => c.group)")
+    assert got[0] == "Terraform"
+    assert "Inventory" in got and "Ansible" in got and "Enroll" in got
+    # ...and in the run's order, not alphabetical or grouped by engine.
+    first = [g for i, g in enumerate(got) if i == 0 or got[i - 1] != g]
+    assert first == ["Terraform", "Inventory", "Ansible", "Enroll"], first
+
+
+def test_the_ansible_step_spreads_into_one_column_per_task():
+    n = _node("P.parseRun('ansible', ANSIBLE).tasks")
+    cols = _node("F.runGrid(SEQ, []).cols.filter((c) => c.kind === 'task').length")
+    assert cols == n and n > 1, (cols, n)
+    # and the column is named by the task, not by the step
+    names = _node("F.runGrid(SEQ, []).cols.filter((c) => c.kind === 'task').map((c) => c.label)")
+    assert names[0] and names[0] != "Ansible"
+
+
+def test_a_step_with_no_tasks_is_still_exactly_one_column():
+    """Terraform, Inventory and Enroll get one column each -- not none, and not
+    one per resource. A step that vanished until it reported would make the
+    graphic change width as the pipeline advanced."""
+    kinds = _node("F.runGrid(SEQ, []).cols.filter((c) => c.kind === 'stage').map((c) => c.group)")
+    assert sorted(kinds) == ["Enroll", "Inventory", "Terraform"], kinds
+
+
+def test_the_machines_come_from_the_whole_sequence_not_one_step():
+    """The original decision, still load-bearing: a machine Terraform created
+    must stay on the graphic while Ansible configures it, and be on it already
+    (waiting) before Ansible reaches it."""
+    whole = _node("F.runGrid(SEQ, []).fleet")
+    one = _node("F.runGrid([SEQ[3]], []).fleet")
+    assert len(whole) > len(one), (whole, one)
+    assert "aaa-extra" not in one and "aaa-extra" in _node("F.runGrid(SEQ, ['aaa-extra']).fleet")
+
+
+def test_every_machine_has_a_cell_for_every_column():
+    g = _node("(() => { const g = F.runGrid(SEQ, []);"
+              " return { c: g.cols.length, r: g.rows.map((r) => r.cells.length) } })()")
+    assert set(g["r"]) == {g["c"]}, g
+    assert len(g["r"]) == len(_node("F.runGrid(SEQ, []).fleet"))
+
+
+def test_each_cell_keeps_its_own_steps_word():
+    """Not one neutral vocabulary. Terraform's cell says what Terraform says."""
+    words = _node("F.runGrid(SEQ, []).rows[0].cells.map((c) => c.step + ':' + c.word)")
+    steps = {w.split(":")[0] for w in words}
+    assert {"Terraform", "Enroll"} <= steps, steps
+    tf = next(w for w in words if w.startswith("Terraform:"))
+    assert tf.split(":")[1] in ("created", "building", "planned", "error", "destroyed", "waiting"), tf
+    en = next(w for w in words if w.startswith("Enroll:"))
+    assert en.split(":")[1] in ("enrolled", "failed", "waiting", "not enrolled"), en
+
+
+def test_a_host_that_died_mid_play_does_not_show_hopeful_dots_after_it():
+    """Once a host fails, the tasks it never reached are "didn't run", not
+    pending. Thirty grey dots after a dead host reads as "still going"."""
+    setup = ("const M = { tasks: 4, taskList: [{name:'a'},{name:'b'},{name:'c'},{name:'d'}],"
+             " hostTasks: { h: ['ok','failed'] }, hosts: { h: { last: 'failed' } }, recap: 1 };\n")
+    assert _node("F.effectiveTasks(M, 'h', true)", setup) == ["ok", "failed", "notrun", "notrun"]
+    # and a run still in flight leaves the unreached ones pending, not notrun
+    setup2 = ("const M = { tasks: 3, hostTasks: { h: ['ok'] }, hosts: { h: { last: 'ok' } } };\n")
+    assert _node("F.effectiveTasks(M, 'h', false)", setup2) == ["ok", "pending", "pending"]
+
+
+def test_the_view_draws_the_grid_once_and_nothing_else():
+    """One box. The two it replaced must not still be rendered next to it."""
     runs = _read("views", "Runs.jsx")
-    assert runs.count("<StepDetailFlow") == 1, "the detail graph is not at the top"
-    assert runs.index("<FleetFlow") < runs.index("<StepDetailFlow"), \
-        "the fleet should come first; the step's detail hangs under it"
-
-
-def test_only_ansible_has_a_detail_graph():
-    """The enroll list and the inventory summary are content, not diagrams --
-    they stay in their own blocks, and nothing is drawn twice."""
+    assert runs.count("<RunGrid") == 1, runs.count("<RunGrid")
+    assert "<FleetFlow" not in runs and "<StepDetailFlow" not in runs
+    # and the dead components are gone from the module, not merely unused
     viz = _read("views", "RunViz.jsx")
-    i = viz.index("export function StepDetailFlow(")
-    body = viz[i:i + 1800]
-    assert "engine !== 'ansible'" in body, body[:300]
-    assert "return null" in body
+    assert "function FleetFlow(" not in viz
+    assert "function StepDetailFlow(" not in viz
+    assert "function HostReachFlow(" not in viz
 
 
-def test_the_zoom_moved_with_the_diagram_it_controls():
-    """Leaving the control in AnsibleViz and the diagram at the top would be a
-    percentage box that zooms something else."""
-    viz = _read("views", "RunViz.jsx")
-    i = viz.index("export function StepDetailFlow(")
-    body = viz[i:i + 1800]
-    assert "useState(1)" in body and "zoom-ctl" in viz[i:i + 4000], body[:300]
-    ans = viz[viz.index("function AnsibleViz("):]
-    nxt = re.search(r"\n(?:export )?function ", ans[1:])
-    ans = ans[:nxt.start() + 1] if nxt else ans
-    assert "setZoom" not in ans, "AnsibleViz still owns a zoom with nothing to zoom"
-
-
-# ------------------------------------------------------------------------
-# AND THEN THE TASK DOTS DISAPPEARED.
-#
-# Reported with a screenshot of the Enroll step selected and no per-task matrix
-# anywhere on the screen: "You didn't fix this. All steps need to be in the
-# graphic. It was there before."
-#
-# The fleet graph was correctly keyed to the SELECTION -- that is the whole
-# point of the feature above, each step in its own words. The task detail under
-# it was keyed to the selection too, by copying the same two props, and only
-# Ansible draws one. So selecting any of the other three steps rendered nothing:
-# not an empty box, not a message, nothing. The dots looked deleted.
-#
-# The tasks a play ran are a fact about the RUN, so detailStage() answers from
-# the sequence, not from the selection.
-# ------------------------------------------------------------------------
-def test_the_task_detail_survives_selecting_a_step_that_has_none():
-    """Enroll selected -- the exact screenshot. The Ansible stage still supplies
-    the matrix."""
-    got = _node("F.detailStage(SEQ, SEQ[3]).engine")
-    assert got == "ansible", got
-    for i, name in ((0, "terraform"), (1, "inventory"), (3, "enroll")):
-        assert _node(f"F.detailStage(SEQ, SEQ[{i}]).engine") == "ansible", name
-
-
-def test_selecting_the_ansible_step_still_shows_that_step():
-    """It must not quietly swap in a different stage's tasks when you HAVE
-    selected the one you want to look at."""
-    assert _node("F.detailStage(SEQ, SEQ[2]) === SEQ[2]") is True
-
-
-def test_the_latest_ansible_stage_wins():
-    """Two plays in one pipeline: the matrix shows where the hosts ended up, which
-    is the last one -- the same state the rest of the view is showing."""
-    setup = ("const A2 = {engine:'ansible', model:{...ans, tasks:[]}};\n"
-             "const TWO = [SEQ[0], SEQ[2], SEQ[1], A2, SEQ[3]];\n")
-    assert _node("F.detailStage(TWO, TWO[4]) === TWO[3]", setup) is True
-
-
-def test_a_run_with_no_ansible_step_draws_nothing():
-    """A terraform-only run genuinely has no tasks. An empty grid would be a
-    worse answer than no grid."""
-    assert _node("F.detailStage([SEQ[0], SEQ[1]], SEQ[0])") is None
-    assert _node("F.detailStage([], null)") is None
-    assert _node("F.detailStage(null, null)") is None
-
-
-def test_a_selected_ansible_step_with_nothing_parsed_yet_falls_back():
-    """A stage that is still starting has no model. Keying off it would blank the
-    matrix mid-run, which is exactly how this regression looked."""
-    setup = ("const PENDING = {engine:'ansible', model:null};\n"
-             "const MID = [SEQ[0], SEQ[2], PENDING];\n")
-    assert _node("F.detailStage(MID, MID[2]) === MID[1]", setup) is True
-
-
-def test_the_view_feeds_the_detail_from_the_run_not_the_selection():
-    """The component must read the run-derived stage. Passing fleet.engine /
-    fleet.model straight back in is the bug."""
+def test_the_grid_is_handed_the_whole_sequence_not_the_selected_step():
+    """If the view passed the selected stage, selecting Enroll would again draw
+    a graphic of Enroll alone -- the regression this replaces."""
     runs = _read("views", "Runs.jsx")
-    i = runs.index("<StepDetailFlow")
-    tag = runs[i:i + 240]
-    assert "detailEngine" in tag and "detailModel" in tag, tag
-    assert "fleet.engine" not in tag and "fleet.model" not in tag, tag
-    assert "detailStage(" in runs, "the view no longer uses the shared helper"
+    i = runs.index("<RunGrid")
+    tag = runs[i:i + 220]
+    assert "stages={fleet.stageList}" in tag, tag
+    assert "selectedStep=" in tag, tag
+
+
+def test_selecting_a_step_highlights_its_columns_rather_than_redrawing():
+    viz = _read("views", "RunViz.jsx")
+    i = viz.index("export function RunGrid(")
+    body = viz[i:]
+    assert "selectedStep" in body
+    # a highlight, not a filter: every column is still drawn
+    assert "cols.map(" in body
+    assert "fillOpacity" in body
+
+
+def test_the_grid_sizes_to_the_pane():
+    viz = _read("views", "RunViz.jsx")
+    i = viz.index("export function RunGrid(")
+    body = viz[i:]
+    assert "flow-resize flow-fit" in body
+    assert "fleet-svg" in body and "preserveAspectRatio" in body
+
+
+def test_the_zoom_belongs_to_the_grid_it_controls():
+    viz = _read("views", "RunViz.jsx")
+    i = viz.index("export function RunGrid(")
+    body = viz[i:]
+    assert "useState(1)" in body and "zoom-ctl" in body
+    # hooks before the early return, or React #310 unmounts the console
+    assert body.index("useState(1)") < body.index("return null")

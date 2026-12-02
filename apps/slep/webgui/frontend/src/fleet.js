@@ -230,25 +230,75 @@ export function fleetView(stages, selectedEngine, selectedModel, extra = []) {
 }
 
 
-// Which stage supplies the per-TASK detail (the host x task matrix under the
-// fleet graph).
-//
-// THIS IS A FACT ABOUT THE RUN, NOT ABOUT THE SELECTION. It used to be keyed to
-// the selected stage, so standing on Enroll -- or Terraform, or Inventory --
-// drew no task dots at all and the per-task picture disappeared from the screen:
-// "All steps need to be in the graphic. It was there before."
-//
-// Only Ansible has per-task detail, so: the selected stage when that IS an
-// Ansible stage, otherwise the LAST Ansible stage in the sequence (the latest
-// state of the hosts, which is what the rest of the view shows). null when the
-// run has no Ansible stage at all -- a terraform-only run genuinely has no tasks
-// and must draw nothing rather than an empty grid.
-export function detailStage(stages, sel) {
-  if (sel && sel.engine === 'ansible' && sel.model) return sel
-  const list = stages || []
-  for (let i = list.length - 1; i >= 0; i--) {
-    const s = list[i]
-    if (s && s.engine === 'ansible' && s.model) return s
+
+export const STEP_LABEL = {
+  terraform: 'Terraform', inventory: 'Inventory', ansible: 'Ansible', enroll: 'Enroll',
+}
+export const stepLabel = (engine) => STEP_LABEL[engine] || (engine || 'step')
+
+// A host's effective status per task: once it fails or goes unreachable (or the
+// play has ended) the tasks it never reached are "didn't run", not "pending".
+// Same rule the task matrix has always drawn -- a host that died at task 2 must
+// not show 30 hopeful grey dots after it.
+export function effectiveTasks(model, name, done) {
+  const n = Math.max(0, (model && model.tasks) || 0)
+  const seen = ((model && model.hostTasks) || {})[name] || []
+  const out = []
+  let stopped = false
+  for (let i = 0; i < n; i++) {
+    const st = seen[i]
+    if (st) {
+      if (st === 'failed' || st === 'unreachable') stopped = true
+      out.push(st)
+    } else {
+      out.push((stopped || done) ? 'notrun' : 'pending')
+    }
   }
-  return null
+  return out
+}
+
+export function runGrid(stages, extra = []) {
+  const list = stages || []
+  const fleet = fleetFrom(list, extra)
+  const cols = []
+  list.forEach((s, si) => {
+    const tasks = (s && s.engine === 'ansible' && s.model && s.model.tasks) || 0
+    if (tasks > 0) {
+      for (let i = 0; i < tasks; i++) {
+        cols.push({
+          kind: 'task', stageIndex: si, engine: 'ansible', group: stepLabel('ansible'),
+          label: (s.model.taskList && s.model.taskList[i] && s.model.taskList[i].name)
+            || ('task ' + (i + 1)),
+          task: i,
+        })
+      }
+    } else {
+      // A step with nothing parsed yet is still a column -- the run HAS that
+      // step, and leaving it out until it reports would make the graphic change
+      // width as the pipeline advances.
+      cols.push({
+        kind: 'stage', stageIndex: si, engine: s && s.engine,
+        group: stepLabel(s && s.engine), label: stepLabel(s && s.engine),
+      })
+    }
+  })
+  const rows = fleet.map((name) => ({
+    name,
+    cells: cols.map((c) => {
+      const s = list[c.stageIndex] || {}
+      if (c.kind === 'task') {
+        const st = effectiveTasks(s.model, name, !!(s.model && s.model.recap))[c.task] || 'pending'
+        return {
+          status: st, word: st === 'notrun' ? 'didn’t run' : st,
+          color: HOST_COLOR[st] || HOST_COLOR.pending, step: c.group, label: c.label,
+        }
+      }
+      const ns = nodeState(c.engine, s.model, name)
+      return {
+        status: ns.status, word: ns.word, color: ns.color, detail: ns.detail,
+        step: c.group, label: c.label,
+      }
+    }),
+  }))
+  return { fleet, cols, rows }
 }

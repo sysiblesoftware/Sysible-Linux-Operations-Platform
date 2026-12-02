@@ -1,8 +1,8 @@
 import React, { Fragment, useEffect, useMemo, useRef, useState } from 'react'
 import { api, tail, getTheme } from '../api.js'
 import { parseRun } from '../runParse.js'
-import RunViz, { PipelineFlow, stageTally, FleetFlow, StepDetailFlow } from './RunViz.jsx'
-import { fleetView, detailStage } from '../fleet.js'
+import RunViz, { PipelineFlow, stageTally, RunGrid } from './RunViz.jsx'
+import { stepLabel } from '../fleet.js'
 import { RunModal } from './Ide.jsx'
 import { Modal, Field, CopyButton } from '../ui.jsx'
 
@@ -390,16 +390,12 @@ export function RunLog({ runId, onBack, onOpenRun, backLabel = 'Runs' }) {
     })
     const sel = list.find((_, i) => (seq.length ? seq[i].id : runId) === runId)
       || { engine, model }
-    // The fan-out above follows the SELECTION; the task detail does not, because
-    // the tasks a play ran are a fact about the run. See detailStage().
-    const ans = detailStage(list, sel)
-    return { ...fleetView(list, sel.engine, sel.model, seedHosts),
-             engine: sel.engine, model: sel.model,
-             detailEngine: ans ? 'ansible' : sel.engine,
-             detailModel: ans ? ans.model : null }
+    // The grid is the WHOLE sequence; selecting a step highlights its columns
+    // rather than changing what is drawn, so this hands over the sequence and
+    // which step is selected, and nothing else. RunGrid derives the machines
+    // itself (runGrid -> fleetFrom), so there is one place that decides them.
+    return { stageList: list, selectedStep: stepLabel(sel.engine) }
   }, [seq, stages, runId, engine, model, seedHosts])
-  const fleetTitle = fleet.fleet.length
-    ? `${fleet.fleet.length} machine(s)` : ''
 
   return (
     <>
@@ -473,19 +469,16 @@ export function RunLog({ runId, onBack, onOpenRun, backLabel = 'Runs' }) {
               lays all stages side by side as ONE window (columns, Terraform → Enroll),
               so the entire run is visible at a glance rather than a long scroll. */}
           {seq.length <= 1 && <PipelineFlow seq={seq} runId={runId} onOpenRun={onOpenRun} />}
-          {/* ONE GRAPH FOR THE WHOLE RUN, above every stage.
-              The machine fan-out used to be drawn inside the Terraform step, so
-              the picture of the fleet existed only while Terraform was the step
-              you were looking at. Here the nodes are every machine the SEQUENCE
-              touches, so they stay put from the first step to the last, and what
-              changes when you select a stage is what each node says — in that
-              stage's own words. See fleet.js. */}
-          <FleetFlow nodes={fleet.nodes} legend={fleet.legend} title={fleetTitle} />
-          {/* ...and under it, whatever the SELECTED step draws — full width,
-              not a third of a column. Only Ansible has one; the rest render
-              nothing here and keep their numbers in their own block. */}
-          <StepDetailFlow engine={fleet.detailEngine} model={fleet.detailModel}
-                          status={status} seedHosts={fleet.fleet} />
+          {/* ONE GRAPHIC FOR THE WHOLE RUN: machines down the side, the run's
+              STEPS across the top, the Ansible step spread into its tasks.
+              It was two boxes -- a fan-out of the selected step above a task
+              matrix of the Ansible step -- which could be about two different
+              steps at once with nothing saying so, and the upper one was a
+              single pipeline item's graph, which is the thing that was not
+              wanted. Selecting a step now highlights its COLUMNS instead of
+              redrawing the diagram. Each cell keeps its own step's word. */}
+          <RunGrid stages={fleet.stageList} seedHosts={seedHosts}
+                   selectedStep={fleet.selectedStep} status={status} />
           {seq.length > 1 ? (
             // Overview: all stages side by side. Click a stage to MAXIMIZE it — that
             // stage becomes the selected run (log follows) and fills the pane; the
