@@ -273,11 +273,13 @@ th{color:var(--muted);font-weight:600;font-size:12px}
 .zoom-ctl button{padding:2px 8px;min-width:30px}
 /* Resizable flow area: drag the bottom edge to grow/shrink; scrolls inside. */
 .flow-resize{resize:vertical;overflow:auto;min-height:180px;height:300px;max-height:78vh;border-radius:6px}
-/* The run-wide fleet graph sizes to its machines. The generic .flow-resize is a
-   fixed 300px window because an Ansible host grid can be long -- but four machines
-   in a 300px box is 170px of nothing, and this graph is now the first thing on the
-   pane for every step. Still draggable, just not padded out by default. */
-.fleet-flow{height:auto;min-height:0}
+/* A graph box that fits what it draws. .flow-resize is a fixed 300px window,
+   which under four machines is 170px of nothing and under a long play is a
+   scrollbar inside a box inside a pane. height:auto lets each drawing size
+   itself; max-height:78vh (inherited) still caps a hundred-host play, and
+   resize:vertical still lets it be dragged. Both graphs in the one graph area
+   use it. */
+.flow-fit{height:auto;min-height:0}
 /* The fleet drawing shrinks to the pane and never grows past its own
    460px layout width. height:auto is what keeps it from squashing: a
    width that shrinks while the height attribute stands still is a

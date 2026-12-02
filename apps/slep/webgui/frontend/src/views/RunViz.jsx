@@ -225,7 +225,6 @@ function AnsibleViz({ model, seedHosts, status, text }) {
   // unmounts the whole tree -- a blank console, not a blank diagram. The same
   // mistake below App()'s early returns is what took SLEP down after a publish;
   // this one had not fired yet only because a run has to end badly first.
-  const [zoom, setZoom] = useState(1)
   const nothingRan = !model.tasks && !model.recap && !Object.keys(model.hosts || {}).length
   if (ENDED.has(status) && nothingRan) {
     return <WhyItEnded status={status} text={text} what="any task ran" />
@@ -235,12 +234,58 @@ function AnsibleViz({ model, seedHosts, status, text }) {
   const names = Array.from(new Set([...(seedHosts || []), ...Object.keys(model.hosts)])).sort()
   const hosts = names.map((n) => ({ name: n, ...(model.hosts[n] || { ok: 0, changed: 0, failed: 0, skipped: 0, unreachable: 0, last: 'pending' }) }))
   const recap = model.recap
-  const nudge = (d) => setZoom((z) => Math.min(3, Math.max(0.5, Math.round((z + d) * 10) / 10)))
 
   return (
     <div className="viz">
-      {/* The flow "panel": a header with the task-progress dots + play/task
-          heading, over the server-reaches-hosts diagram. */}
+      <div className="viz-grid">
+        {hosts.map((h) => (
+          <div key={h.name} className="viz-host" style={{ borderLeft: `3px solid ${STATUS_COLOR[h.last] || STATUS_COLOR.pending}` }}>
+            <div className="row" style={{ justifyContent: 'space-between' }}>
+              <b className="mono" style={{ fontSize: 13 }}>{h.name}</b>
+              <span className="dot" style={{ background: STATUS_COLOR[h.last] || STATUS_COLOR.pending }} />
+            </div>
+            <div className="faint" style={{ fontSize: 11.5, marginTop: 4 }}>
+              ok {h.ok} · <span style={{ color: STATUS_COLOR.changed }}>changed {h.changed}</span>
+              {h.failed ? <> · <span style={{ color: STATUS_COLOR.failed }}>failed {h.failed}</span></> : null}
+              {h.unreachable ? <> · <span style={{ color: STATUS_COLOR.unreachable }}>unreachable</span></> : null}
+              {h.skipped ? ` · skipped ${h.skipped}` : ''}
+            </div>
+          </div>
+        ))}
+      </div>
+    </div>
+  )
+}
+
+// THE SELECTED STEP'S DETAIL GRAPH, drawn at the top with the fleet rather than
+// squeezed into that step's column.
+//
+// Reported against the screen the one-graph change produced: "why is the smaller
+// graphic the one with ALL the run steps? That should be at the top. The
+// individual pipeline items don't need a graph." Quite right -- the host x task
+// matrix is the richest picture in the whole console and it was rendering at
+// about a third of the width of the fan-out above it, inside a stage column,
+// while every other column carried a picture of its own.
+//
+// So there is ONE graph area: the fleet, then whatever the selected step draws,
+// both full width. Stage blocks keep their numbers, recaps and host cards and
+// draw nothing. Only Ansible has a detail graph; the others return null, which is
+// why the enroll list and the inventory summary stay where they are -- they are
+// content, not diagrams.
+export function StepDetailFlow({ engine, model, status, seedHosts }) {
+  // Hooks first, before any early return: a hook that runs on some renders and
+  // not others is React #310, which unmounts the whole tree -- a blank console,
+  // not a blank diagram. (The same mistake inside AnsibleViz is what the comment
+  // there is about.)
+  const [zoom, setZoom] = useState(1)
+  const nudge = (d) => setZoom((z) => Math.min(3, Math.max(0.5, Math.round((z + d) * 10) / 10)))
+  if (engine !== 'ansible' || !model) return null
+  const names = Array.from(new Set([...(seedHosts || []), ...Object.keys(model.hosts || {})])).sort()
+  const hosts = names.map((n) => ({ name: n, ...((model.hosts || {})[n] || { ok: 0, changed: 0, failed: 0, skipped: 0, unreachable: 0, last: 'pending' }) }))
+  if (!hosts.length && !model.tasks) return null
+  const recap = model.recap
+  return (
+    <div className="viz">
       <div className="viz-flow-box">
         <div className="flow-head">
           <div className="flow-title">
@@ -265,27 +310,11 @@ function AnsibleViz({ model, seedHosts, status, text }) {
           <span><i style={{ background: STATUS_COLOR.unreachable }} />unreachable</span>
           <span><i style={{ background: 'transparent', border: `2px solid ${STATUS_COLOR.notrun}` }} />didn’t run</span>
         </div>
-        <div className="flow-resize">
+        <div className="flow-resize flow-fit">
           <HostReachFlow hosts={hosts} tasks={model.tasks} hostTasks={model.hostTasks || {}} taskList={model.taskList || []} done={!!recap} zoom={zoom} />
         </div>
       </div>
 
-      <div className="viz-grid">
-        {hosts.map((h) => (
-          <div key={h.name} className="viz-host" style={{ borderLeft: `3px solid ${STATUS_COLOR[h.last] || STATUS_COLOR.pending}` }}>
-            <div className="row" style={{ justifyContent: 'space-between' }}>
-              <b className="mono" style={{ fontSize: 13 }}>{h.name}</b>
-              <span className="dot" style={{ background: STATUS_COLOR[h.last] || STATUS_COLOR.pending }} />
-            </div>
-            <div className="faint" style={{ fontSize: 11.5, marginTop: 4 }}>
-              ok {h.ok} · <span style={{ color: STATUS_COLOR.changed }}>changed {h.changed}</span>
-              {h.failed ? <> · <span style={{ color: STATUS_COLOR.failed }}>failed {h.failed}</span></> : null}
-              {h.unreachable ? <> · <span style={{ color: STATUS_COLOR.unreachable }}>unreachable</span></> : null}
-              {h.skipped ? ` · skipped ${h.skipped}` : ''}
-            </div>
-          </div>
-        ))}
-      </div>
     </div>
   )
 }
@@ -560,7 +589,7 @@ export function FleetFlow({ nodes, legend, title }) {
           <span key={l.key}><i style={{ background: l.color }} />{l.label}</span>
         ))}
       </div>
-      <div className="flow-resize fleet-flow">
+      <div className="flow-resize flow-fit">
         <div style={{ overflow: 'auto', height: '100%' }}>
           {/* SCALES DOWN TO THE PANE, never up. The drawing is laid out at 460
               wide; `max-width:100%` with `height:auto` (see .fleet-svg) lets the

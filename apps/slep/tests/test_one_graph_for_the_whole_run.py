@@ -315,8 +315,13 @@ def test_the_shared_graph_sizes_to_its_machines():
     """.flow-resize is a fixed 300px window, which is 170px of nothing under four
     machines -- and this is now the first thing on the pane for every step."""
     css = _read("styles.css")
-    assert ".fleet-flow" in css, "the shared graph has no sizing rule of its own"
-    assert "<div className=\"flow-resize fleet-flow\">" in _read("views", "RunViz.jsx")
+    viz2 = _read("views", "RunViz.jsx")
+    # BOTH graphs in the one graph area fit what they draw: the fan-out and the
+    # selected step's detail. A fixed 300px window is dead space under four
+    # machines and a scrollbar inside a box inside a pane under a long play.
+    assert ".flow-fit{" in css, "no sizing rule for the graph boxes"
+    assert viz2.count('className="flow-resize flow-fit"') == 2, \
+        "a graph box is still padded out to a fixed height"
 
 
 def test_the_graph_scales_down_to_the_pane():
@@ -336,3 +341,52 @@ def test_the_graph_scales_down_to_the_pane():
     assert "max-width:100%" in rule, rule
     assert "height:auto" in rule, \
         "a width that shrinks while height stands still is a distorted graph"
+
+
+# ---- the detail graph is at the top too, not inside a column ----------------
+def test_a_stage_block_draws_no_graph():
+    """Reported against the one-graph screen: "why is the smaller graphic the one
+    with ALL the run steps? That should be at the top. The individual pipeline
+    items don't need a graph."
+
+    The host x task matrix is the richest picture in the console and it was
+    rendering at about a third of the width of the fan-out above it, inside the
+    Ansible column. AnsibleViz keeps its host cards and draws nothing.
+    """
+    viz = _read("views", "RunViz.jsx")
+    body = viz[viz.index("function AnsibleViz("):]
+    nxt = re.search(r"\n(?:export )?function ", body[1:])
+    body = body[:nxt.start() + 1] if nxt else body
+    assert "viz-flow-box" not in body, "AnsibleViz still draws a graph of its own"
+    assert "HostReachFlow" not in body, "AnsibleViz still draws the matrix inline"
+    assert "viz-grid" in body, "and it lost its host cards with it"
+
+
+def test_the_detail_graph_is_rendered_beside_the_fleet():
+    runs = _read("views", "Runs.jsx")
+    assert runs.count("<StepDetailFlow") == 1, "the detail graph is not at the top"
+    assert runs.index("<FleetFlow") < runs.index("<StepDetailFlow"), \
+        "the fleet should come first; the step's detail hangs under it"
+
+
+def test_only_ansible_has_a_detail_graph():
+    """The enroll list and the inventory summary are content, not diagrams --
+    they stay in their own blocks, and nothing is drawn twice."""
+    viz = _read("views", "RunViz.jsx")
+    i = viz.index("export function StepDetailFlow(")
+    body = viz[i:i + 1800]
+    assert "engine !== 'ansible'" in body, body[:300]
+    assert "return null" in body
+
+
+def test_the_zoom_moved_with_the_diagram_it_controls():
+    """Leaving the control in AnsibleViz and the diagram at the top would be a
+    percentage box that zooms something else."""
+    viz = _read("views", "RunViz.jsx")
+    i = viz.index("export function StepDetailFlow(")
+    body = viz[i:i + 1800]
+    assert "useState(1)" in body and "zoom-ctl" in viz[i:i + 4000], body[:300]
+    ans = viz[viz.index("function AnsibleViz("):]
+    nxt = re.search(r"\n(?:export )?function ", ans[1:])
+    ans = ans[:nxt.start() + 1] if nxt else ans
+    assert "setZoom" not in ans, "AnsibleViz still owns a zoom with nothing to zoom"
