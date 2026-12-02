@@ -101,7 +101,13 @@ def init_db() -> None:
             CREATE TABLE IF NOT EXISTS credentials (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 name TEXT NOT NULL,
-                kind TEXT NOT NULL DEFAULT 'ssh',   -- ssh | ssh_password | cloud | vault
+                -- ssh: private key. ssh_password: password (also used for become).
+                -- cloud: KEY=VALUE lines merged into a Terraform run's environment.
+                -- There is NO 'vault' kind: it was listed here for years, is never
+                -- written, offered or read, and naming it here invites the exact
+                -- mix-up that cost a run -- a credential is not a Variable Vault
+                -- secret, and only the vault is readable as {{ vault.<name> }}.
+                kind TEXT NOT NULL DEFAULT 'ssh',   -- ssh | ssh_password | cloud
                 username TEXT DEFAULT '',
                 secret TEXT DEFAULT '',             -- private key / password / token (server-side only)
                 become_secret TEXT DEFAULT '',      -- sudo/become password, ENCRYPTED at rest
