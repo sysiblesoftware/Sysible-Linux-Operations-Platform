@@ -258,6 +258,29 @@ def status(request: Request, refresh: bool = False) -> dict:
         for owner in apps.keys():
             m = managed[owner]
             if m["root"] is None:
+                if apps.is_vendored(owner):
+                    # NOT MISSING: built from the platform's own tree. It has no
+                    # checkout of its own BY DESIGN -- SLOP's checkout IS its
+                    # source, so SLOP's commit is its commit, there is nothing
+                    # separate to pull, and it cannot be behind on its own.
+                    #
+                    # Reported from a host with all nine services Running:
+                    #
+                    #   Up to date at 34fec3a
+                    #   not installed on this host: Sysible Controller, Sysible
+                    #   Linux Engineering Platform, Sysible Connect
+                    #
+                    # directly above that row's own cards saying each of the
+                    # three was Running, up 35 minutes, healthy. The one-row
+                    # refactor moved the DISPLAY to a single row and left this
+                    # scan walking all four keys, where "no checkout of its own"
+                    # had meant "not installed" since the days when each product
+                    # had a row of its own to say it in.
+                    #
+                    # The row loop below already guards this with is_vendored --
+                    # and that guard is dead, because row_keys() returns ["slop"]
+                    # and the three never reach it.
+                    continue
                 # NOT silently skipped. Under the old four-row screen a product
                 # with no checkout had a row of its own that said "not
                 # installed"; folded into one row it simply stopped being

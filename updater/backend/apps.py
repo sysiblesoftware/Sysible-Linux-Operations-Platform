@@ -118,11 +118,13 @@ def integrated() -> bool:
     """Whether this host runs the one-checkout layout.
 
     Set by `install.sh --integrated`, which writes it to the compose .env so it
-    survives every later recreate. Deliberately NOT inferred from apps/ being
-    present: that directory arrives with a git pull, and a pull must not change
-    what this screen says is running. A host that has not migrated would have
-    three rows start claiming to be "built with the platform" while three
-    standalone stacks went on serving every request.
+    survives every later recreate.
+
+    THIS IS NOT WHAT DECIDES WHETHER AN APP IS BUILT FROM THE PLATFORM'S TREE --
+    is_vendored() is, from the layout, and its docstring says why. The flag is
+    absent on every host installed with the server installer, so anything gated
+    on it alone is dead there. It remains the installer's own record of the
+    choice, and wiring.py still honours it when planning compose profiles.
     """
     return (os.environ.get("SYSIBLE_INTEGRATED") or "").strip().lower() in (
         "1", "true", "yes", "on")
@@ -131,22 +133,42 @@ def integrated() -> bool:
 def is_vendored(key: str) -> bool:
     """Whether this product is built from the platform's tree rather than its own.
 
-    Three things, all of them required:
+    Two things, both required:
 
-      * the host opted in (above), so a pull cannot flip it;
       * apps/<key> is in the platform's checkout, so there is something to build;
       * there is NO separate checkout of it.
 
-    That last one is what makes a migration survivable. On a host part-way
-    through -- apps/controller present, /opt/sysible-src/sysible-controller
-    still there and still running -- the separate checkout is the thing actually
-    serving requests, so it keeps its own row and its own update button until
-    someone removes it. A product does not quietly lose its update because a
-    directory appeared somewhere else.
+    The second is what makes a migration survivable. On a host part-way through
+    -- apps/controller present, /opt/sysible-src/sysible-controller still there
+    and still running -- the separate checkout is the thing actually serving
+    requests, so it keeps its own row and its own update button until someone
+    removes it. A product does not quietly lose its update because a directory
+    appeared somewhere else.
+
+    IT USED TO REQUIRE integrated() AS WELL, and that is the bug behind a screen
+    reported from a host with all nine services Running:
+
+        Up to date at 34fec3a
+        not installed on this host: Sysible Controller, Sysible Linux
+        Engineering Platform, Sysible Connect
+
+    directly above that row's own cards saying all three were up and healthy.
+    SYSIBLE_INTEGRATED is written by `install.sh --integrated` and a host
+    installed with the SERVER installer never gets it, so on those hosts this
+    returned False for apps whose source was plainly sitting in apps/ -- and
+    "no checkout of its own" was then read as "not installed".
+
+    layout_is_integrated() below was added for exactly that reason and says so
+    in its own docstring ("anything gated on the flag alone is therefore dead on
+    those hosts"), but it was deliberately kept away from THIS function, which
+    is the one that decides what the screen says is installed. So the host had
+    two answers to one question and the screen was wired to the wrong one.
+
+    The flag is not needed here: "a pull must not flip the layout" is already
+    carried by the second clause. A pull can create apps/; it cannot delete
+    /opt/sysible-src/sysible-controller.
     """
-    return (integrated()
-            and vendored(key) is not None
-            and checkout_dir(key) is None)
+    return vendored(key) is not None and checkout_dir(key) is None
 
 
 # The three that are built from SLOP's own tree on an integrated host.
@@ -170,15 +192,12 @@ def layout_is_integrated() -> bool:
     never be read as integrated, and a host part-way through a migration keeps
     its standalone stack exactly as before.
 
-    Deliberately NOT used to replace integrated() wholesale: that would also move
-    is_vendored(), which decides what the screen says is installed and which
-    update button each app gets. This answers a narrower question for callers
-    that need it.
+    It no longer holds a second copy of that rule: is_vendored() now asks it per
+    key, and this is the same question over all three. One rule, two scopes --
+    they cannot answer differently any more, which is what let one screen say an
+    app was running and not installed at the same time.
     """
-    for key in VENDORED_KEYS:
-        if vendored(key) is None or checkout_dir(key) is not None:
-            return False
-    return True
+    return all(is_vendored(key) for key in VENDORED_KEYS)
 
 
 def keys() -> list[str]:
