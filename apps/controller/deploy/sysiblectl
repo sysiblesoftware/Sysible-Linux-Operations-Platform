@@ -1118,6 +1118,50 @@ _git_says_unreachable() {
   return 1
 }
 
+# HOW MUCH BUILD OUTPUT AN UPDATE SHOWS.
+#
+# `compose up --build` prints BuildKit's entire log -- about 150 lines for this
+# platform's nine services, nearly all of it the word CACHED. It buries the
+# progress block compose draws for the containers themselves, which is the part
+# that says what the command is actually DOING, and it buries the result under it
+# as well. Reported against a `restart`, which shows exactly that block:
+#
+#     [+] restart 0/9
+#      Container sysible-connect   Restarting   7.0s
+#      ...
+#
+#     "Why don't I get this style output when I restart, start, update etc.
+#      Instead of restarting it would say updating with a progress bar"
+#
+# --quiet-build drops BuildKit's log and keeps the progress block. The log is not
+# lost: a build that FAILS is repeated with it on, because a failure is the one
+# time those 150 lines are worth reading.
+#
+# PROBED, not assumed. An older compose handed a flag it does not know fails the
+# whole command, which would turn a cosmetic preference into an update that
+# cannot run. Asked once per process.
+#
+# Full output on demand:  SYSIBLE_BUILD_OUTPUT=full
+_QUIET_BUILD_SUPPORTED=""
+_quiet_build_args() {
+  case "${SYSIBLE_BUILD_OUTPUT:-}" in
+    full|verbose|all) return 0 ;;
+  esac
+  # No compose resolved yet, no probe to make, and a flag guessed at here would
+  # be a flag on a command line we have not seen.
+  (( ${#DC[@]} )) || return 0
+  if [[ -z "$_QUIET_BUILD_SUPPORTED" ]]; then
+    if "${DC[@]}" up --help 2>/dev/null | grep -q -- '--quiet-build'; then
+      _QUIET_BUILD_SUPPORTED=yes
+    else
+      _QUIET_BUILD_SUPPORTED=no
+    fi
+  fi
+  [[ "$_QUIET_BUILD_SUPPORTED" == "yes" ]] && printf '%s\n' "--quiet-build"
+  return 0
+}
+
+
 p_update() {
   local p="$1"
   # --force-recreate, because the check at the end of this function tells the
@@ -1256,7 +1300,7 @@ p_update() {
       _warn "  not touched either way."
     fi
   fi
-  _hdr "Rebuilding + recreating via compose ($CFG)"
+  _hdr "Updating containers via compose ($CFG)"
   # CHECK IT. This exit status was discarded, and the cost was not theoretical: on
   # a host that had lost DNS, every `docker build` died at its FROM line, and the
   # command carried straight on to restart the gateway — so a failed update took
@@ -1265,7 +1309,15 @@ p_update() {
   # Read by the compose file as a build arg, so every image carries the commit
   # it was built from and every console can show it.
   local rev; rev="$(_p_rev "${WD:-$(dirname "$CFG")}")"
-  if ! SYSIBLE_SLOP_REV="$rev" _compose up -d --build "${up_extra[@]+"${up_extra[@]}"}"; then
+  local _qb=(); mapfile -t _qb < <(_quiet_build_args)
+  if ! SYSIBLE_SLOP_REV="$rev" _compose up -d --build "${_qb[@]+"${_qb[@]}"}" "${up_extra[@]+"${up_extra[@]}"}"; then
+    # THE ONE TIME THE BUILD LOG IS WORTH 150 LINES. It was dropped on the way
+    # past, so it is produced now, deliberately, for the failure that needs it --
+    # "see the output above" is useless advice when there is no output above.
+    if (( ${#_qb[@]} )); then
+      _warn "  the build failed — repeating it with the full log:"
+      SYSIBLE_SLOP_REV="$rev" _compose build || true
+    fi
     _err "$(_p_pretty "$p"): the build/recreate FAILED — see the output above."
     _warn "  Nothing was changed on the running system; it is still serving what it was."
     return 1
@@ -2345,8 +2397,18 @@ p_rebuild() {
     _ok "  every image is already in the local store — starting without a rebuild."
     _warn "  (to rebuild from source anyway: ${0##*/} $p update)"
   fi
+  # Only when there is a build to quieten: the no-build path above starts from
+  # images already in the store and prints nothing to bury anything.
+  local _qb=()
+  (( ${#_bld[@]} )) && mapfile -t _qb < <(_quiet_build_args)
   if ! ( cd "$(dirname "$cfg")"; SYSIBLE_SLOP_REV="$rev" \
-         "${DC[@]}" -f "$cfg" "${_ia[@]}" "${envargs[@]}" up -d "${_bld[@]+"${_bld[@]}"}" ); then
+         "${DC[@]}" -f "$cfg" "${_ia[@]}" "${envargs[@]}" up -d \
+         "${_bld[@]+"${_bld[@]}"}" "${_qb[@]+"${_qb[@]}"}" ); then
+    if (( ${#_qb[@]} )); then
+      _warn "  the build failed — repeating it with the full log:"
+      ( cd "$(dirname "$cfg")"; SYSIBLE_SLOP_REV="$rev" \
+        "${DC[@]}" -f "$cfg" "${_ia[@]}" "${envargs[@]}" build ) || true
+    fi
     _err "$(_p_pretty "$p"): compose failed to build or start it (see the output above)."
     return 1
   fi
