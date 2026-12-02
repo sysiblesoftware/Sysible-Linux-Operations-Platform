@@ -82,7 +82,12 @@ function InventoryDetail({ inv, onBack, onChanged }) {
       <div className="card col">
       <div className="row">
         <b>{inv.name}</b><span className="pill">{inv.source}</span><span className="muted">{hosts.length} host(s)</span>
-        {inv.environment && <span className="pill" title="Environment">🖿 {inv.environment}</span>}
+        {/* U+25A3, Geometric Shapes (Unicode 1.1), like the stage icons. This was
+            U+1F5BF BLACK FOLDER -- Misc Symbols and Pictographs, Unicode 7.0, and
+            carried by almost no UI font, so it drew as a tofu box next to the
+            environment name: "Malformed glyph here". Second time a late-Unicode
+            pictograph has shipped; the first was U+23FB on the Ansible stage. */}
+        {inv.environment && <span className="pill" title="Environment">▣ {inv.environment}</span>}
         {inv.bastion && <span className="pill" title="Runs tunnel through this SSH jump host">⤳ {inv.bastion}</span>}
         <div className="spacer" />
         <button className="ghost sm" title="Environment & jump host" onClick={() => setModal('bastion')}>Settings</button>
