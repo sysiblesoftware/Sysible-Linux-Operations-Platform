@@ -686,6 +686,27 @@ def list_administrators():
     return _request("GET", "/admin/administrators").get("administrators", [])
 
 
+# ---- service accounts: named, revocable API identities ---------------------
+def list_service_accounts():
+    return _request("GET", "/admin/service-accounts").get("accounts", [])
+
+
+def create_service_account(name: str, description: str = ""):
+    """Returns the whole payload, INCLUDING the one-time key. The caller has to
+    hand that key straight to the operator: nothing can read it back."""
+    return _request("POST", "/admin/service-accounts",
+                    json={"name": name, "description": description})
+
+
+def set_service_account_disabled(sid: int, disabled: bool):
+    return _request("POST", f"/admin/service-accounts/{int(sid)}/disabled",
+                    json={"disabled": bool(disabled)})
+
+
+def delete_service_account(sid: int):
+    return _request("DELETE", f"/admin/service-accounts/{int(sid)}")
+
+
 def add_administrator(username: str, password: str, actor: str = "", role: str = "sysadmin"):
     return _request(
         "POST", "/admin/administrators",

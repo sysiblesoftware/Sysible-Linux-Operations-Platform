@@ -300,8 +300,14 @@ def require_api_key_or_gateway(request: Request):
     shared-secret path proves the request transited the gateway (the same trust boundary
     the console SSO exchange uses); superuser-gated routes keep their own admin-token
     check on top, so this only opens the api-key floor, never the role floor."""
-    from backend.auth import valid_api_key
-    if valid_api_key(request.headers.get("x-api-key")):
+    # api_caller, not valid_api_key: it accepts the machine key OR a named
+    # service account. Checking only the machine key here would accept a service
+    # account on every route gated by require_api_key and 401 it on the fleet and
+    # remote-transport routes gated by this one -- a credential that works on
+    # some of the API is worse than one that works on none of it, because the
+    # failure looks like a bug in the caller.
+    from backend.auth import api_caller
+    if api_caller(request.headers.get("x-api-key")):
         return
     if _gateway_secret_ok(request):
         return
@@ -465,6 +471,78 @@ def verify_agent(host_id: str, agent_secret: str):
 
     if not agent_secret_matches(host_id, agent_secret):
         raise HTTPException(status_code=401, detail="Invalid agent secret")
+
+
+# =========================================================
+# SERVICE ACCOUNTS (superuser-only)
+# =========================================================
+# Named, individually revocable API identities. They replace reaching for the one
+# machine key in /opt/sysible/api_key.txt for every integration: that key has no
+# name, no owner and no individual revocation, so the audit log could only ever
+# say "an API key" and taking one integration's access away meant rotating the
+# credential for all of them.
+#
+# SCOPE IS THE API-KEY FLOOR, DELIBERATELY NOT THE ROLE FLOOR. A service account
+# satisfies require_api_key; it does NOT satisfy require_superuser, whose comment
+# spells out why that separation exists. Handing automation the superuser role is
+# a decision with real consequences and it is not made implicitly here.
+#
+# Managing them is itself superuser work -- minting an API credential is granting
+# access -- so these routes carry both gates, like every other admin route.
+@app.get("/admin/service-accounts",
+         dependencies=[Depends(require_api_key), Depends(require_superuser)])
+def list_service_accounts_route():
+    from backend.db import list_service_accounts
+    return {"accounts": list_service_accounts()}
+
+
+@app.post("/admin/service-accounts",
+          dependencies=[Depends(require_api_key), Depends(require_superuser)])
+def create_service_account_route(body: dict = Body(...),
+                                 actor: str = Depends(acting_admin_name)):
+    """Mint one. THE KEY IS IN THIS RESPONSE AND NOWHERE ELSE -- only its hash is
+    stored, and no endpoint can read it back. Said plainly in the payload so the
+    console can say it to the operator before they close the dialog."""
+    from backend.db import create_service_account, log_activity
+    try:
+        account, key = create_service_account(
+            (body or {}).get("name"), (body or {}).get("description", ""), actor)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    log_activity(actor, "", f"created service account '{account['name']}'",
+                 source="service-accounts")
+    return {"account": account, "key": key,
+            "note": "This key is shown once. Store it now — it cannot be retrieved."}
+
+
+@app.post("/admin/service-accounts/{sid}/disabled",
+          dependencies=[Depends(require_api_key), Depends(require_superuser)])
+def set_service_account_disabled_route(sid: int, body: dict = Body(...),
+                                       actor: str = Depends(acting_admin_name)):
+    """Pause or resume one. Disabling takes effect on the NEXT request, because
+    resolve_service_account refuses a disabled row rather than filtering later."""
+    from backend.db import get_service_account, set_service_account_disabled, log_activity
+    acct = get_service_account(sid)
+    if not acct:
+        raise HTTPException(status_code=404, detail="No such service account.")
+    disabled = bool((body or {}).get("disabled"))
+    set_service_account_disabled(sid, disabled)
+    log_activity(actor, "", f"{'disabled' if disabled else 'enabled'} service "
+                            f"account '{acct['name']}'", source="service-accounts")
+    return {"status": "ok", "disabled": disabled}
+
+
+@app.delete("/admin/service-accounts/{sid}",
+            dependencies=[Depends(require_api_key), Depends(require_superuser)])
+def delete_service_account_route(sid: int, actor: str = Depends(acting_admin_name)):
+    from backend.db import get_service_account, delete_service_account, log_activity
+    acct = get_service_account(sid)
+    if not acct:
+        raise HTTPException(status_code=404, detail="No such service account.")
+    delete_service_account(sid)
+    log_activity(actor, "", f"deleted service account '{acct['name']}'",
+                 source="service-accounts")
+    return {"status": "deleted"}
 
 
 # =========================================================

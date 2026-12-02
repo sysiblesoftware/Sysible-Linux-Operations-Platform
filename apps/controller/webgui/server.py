@@ -3627,6 +3627,46 @@ def list_admins(request: Request, user: str = Depends(require_login)):
     return _wrap(lambda: _as_admin(request, lambda: {"administrators": api.list_administrators()}))
 
 
+# ---- service accounts: named, revocable API identities ---------------------
+# Superuser-gated on the controller, so these pass the admin token through the
+# same _as_admin path the administrator roster uses. Minting an API credential is
+# granting access; a sysadmin must not be able to do it or to read the list.
+@app.get("/api/service-accounts")
+def list_service_accounts(request: Request, user: str = Depends(require_login)):
+    return _wrap(lambda: _as_admin(request, lambda: {"accounts": api.list_service_accounts()}))
+
+
+class ServiceAccountCreate(BaseModel):
+    name: str
+    description: str = ""
+
+
+@app.post("/api/service-accounts")
+def create_service_account(body: ServiceAccountCreate, request: Request,
+                           user: str = Depends(require_login_changed)):
+    """The response carries the one-time key. It is NOT logged here and not
+    stored: the console shows it once and the operator copies it or loses it."""
+    return _wrap(lambda: _as_admin(request, lambda: api.create_service_account(
+        body.name, body.description)))
+
+
+class ServiceAccountDisabled(BaseModel):
+    disabled: bool
+
+
+@app.post("/api/service-accounts/{sid}/disabled")
+def set_service_account_disabled(sid: int, body: ServiceAccountDisabled, request: Request,
+                                 user: str = Depends(require_login_changed)):
+    return _wrap(lambda: _as_admin(request, lambda: api.set_service_account_disabled(
+        sid, body.disabled)))
+
+
+@app.delete("/api/service-accounts/{sid}")
+def delete_service_account(sid: int, request: Request,
+                           user: str = Depends(require_login_changed)):
+    return _wrap(lambda: _as_admin(request, lambda: api.delete_service_account(sid)))
+
+
 class AdminCreate(BaseModel):
     username: str
     password: str
