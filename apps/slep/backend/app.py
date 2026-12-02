@@ -2524,7 +2524,34 @@ def _dispatch_run(project, kind, target, inventory_id, credential_id, extra_vars
     if kind == "terraform" and tf_tool:
         terraform_runner.stash_tool(run_id, tf_tool)
     db.log_audit("run_launched", actor, f"#{run_id} {kind} '{target}' on {project['name']}")
-    threading.Thread(target=_runner_for(kind), args=(run_id,), daemon=True).start()
+
+    _runner = _runner_for(kind)
+
+    def _one():
+        try:
+            _runner(run_id)
+        finally:
+            # The single-run half of the sequence worker's sweep. A runner that
+            # raises instead of recording a failed run used to leave this row
+            # "running" with nothing running it -- and one such row refuses every
+            # later launch on the project.
+            try:
+                _r = db.get_run(run_id)
+                if _r and _r.get("status") in db.ACTIVE_RUN_STATES:
+                    db.set_run_status(run_id, "failed", exit_code=2,
+                                      finished=int(time.time()))
+                    with db.run_log_path(run_id).open("a") as _log:
+                        _log.write("\n== the thread executing this run stopped without "
+                                   "finishing it.\n"
+                                   "== Recorded as failed rather than left in flight, "
+                                   "which would block this project.\n")
+            except Exception:  # noqa: BLE001 - the status matters more than the note
+                pass
+            _forget_runs([run_id])
+
+    # Claimed before the thread starts, never after.
+    _remember_runs([run_id])
+    threading.Thread(target=_one, daemon=True).start()
     return run_id
 
 
@@ -2603,6 +2630,96 @@ def _finish_runs_orphaned_by_a_restart():
             pass
 
 
+# RUN IDS THIS PROCESS IS ACTUALLY EXECUTING, or has a thread about to execute.
+#
+# The backend is one uvicorn process with no --workers, so every run genuinely in
+# flight was started by THIS process and is in here. A row the database still
+# calls queued or running that is NOT in here belongs to nothing: a request that
+# failed part-way through creating a sequence, a worker thread that died, a
+# restart.
+#
+# _finish_runs_orphaned_by_a_restart() asks this at startup. Asking it again at
+# the moment it matters -- when a run is being refused -- is what stops a project
+# sitting blocked until somebody thinks to restart SLEP. Reported twice: "I
+# clicked stop on this run and it didn't work", and then a project refusing every
+# launch because of "Run #1 (terraform apply) ... a sequence that is still in
+# flight" when no sequence was in flight and never had been.
+_LIVE_RUNS: set[int] = set()
+_LIVE_LOCK = threading.Lock()
+
+# How old an unknown row must be before it is called abandoned. A run joins
+# _LIVE_RUNS microseconds after its row is written, but not in the same
+# transaction, so a brand-new row from a concurrent request can look unknown for
+# an instant. A minute removes that race without locking around it, and costs
+# nothing: a block this clears has by definition lasted longer than a minute.
+_ABANDONED_AFTER_SECONDS = 60
+
+
+def _remember_runs(ids) -> None:
+    with _LIVE_LOCK:
+        _LIVE_RUNS.update(int(i) for i in ids)
+
+
+def _forget_runs(ids) -> None:
+    with _LIVE_LOCK:
+        _LIVE_RUNS.difference_update(int(i) for i in ids)
+
+
+def _is_abandoned(run) -> bool:
+    """In flight according to the database, executed by nothing."""
+    try:
+        rid = int(run["id"])
+    except (KeyError, TypeError, ValueError):
+        return False
+    with _LIVE_LOCK:
+        if rid in _LIVE_RUNS:
+            return False
+    created = int(run.get("created") or 0)
+    if not created:
+        # No timestamp, no age, no verdict. A row that cannot be dated is never
+        # called abandoned -- the cost of being wrong here is finishing somebody
+        # else's live run.
+        return False
+    return (int(time.time()) - created) >= _ABANDONED_AFTER_SECONDS
+
+
+def _finish_abandoned(run) -> None:
+    """Record a run nothing is executing as failed, and say so in its log.
+
+    The whole group, because a sequence's steps stand or fall together: leaving
+    four queued siblings behind would block the project just as effectively.
+    """
+    gid = str(run.get("group_id") or "")
+    try:
+        members = db.runs_in_group(gid) if gid else [run]
+    except Exception:  # noqa: BLE001
+        members = [run]
+    done = []
+    for m in members or [run]:
+        if (m or {}).get("status") not in db.ACTIVE_RUN_STATES:
+            continue
+        try:
+            db.set_run_status(m["id"], "failed", exit_code=137, finished=int(time.time()))
+            done.append(m["id"])
+        except Exception:  # noqa: BLE001
+            continue
+        try:
+            with db.run_log_path(m["id"]).open("a") as log:
+                log.write("\n== abandoned: nothing was executing this run.\n"
+                          "== The sequence it belongs to never started, or the thread "
+                          "driving it is gone.\n"
+                          "== Recorded as failed so it stops blocking this project. "
+                          "Re-run it when you are ready.\n")
+        except Exception:  # noqa: BLE001
+            pass
+    if done:
+        try:
+            db.log_audit("runs_abandoned", "system",
+                         "nothing was executing: " + ", ".join(f"#{i}" for i in done[:20]))
+        except Exception:  # noqa: BLE001
+            pass
+
+
 def _assert_no_active_run(project_id: int) -> None:
     """One run at a time per project.
 
@@ -2623,6 +2740,16 @@ def _assert_no_active_run(project_id: int) -> None:
     one.
     """
     act = db.active_run_for_project(project_id)
+    # A row nothing is executing is not a reason to refuse anything. Cleared
+    # here rather than only at startup, because until this existed the only way
+    # out of a half-created sequence was to restart SLEP -- and the operator had
+    # no way to know that was what it needed. Bounded, so a database that keeps
+    # handing back active rows cannot spin.
+    _passes = 0
+    while act and _passes < 16 and _is_abandoned(act):
+        _passes += 1
+        _finish_abandoned(act)
+        act = db.active_run_for_project(project_id)
     if not act:
         return
     what = " ".join(x for x in (act.get("kind"), act.get("target")) if x).strip()
@@ -2656,6 +2783,25 @@ def _dispatch_pipeline(project, steps, actor, stop_on_failure=True):
     group_id = secrets.token_hex(8)
     prepared = []
     _porg = project.get("org_id")
+    # EVERY STEP IS CHECKED BEFORE ANY ROW IS WRITTEN.
+    #
+    # These checks raise HTTPException, and the worker thread is started at the
+    # END of this function -- so a sequence that failed validation on step 3 left
+    # rows for steps 1 and 2 sitting in the database as `queued`, with nothing
+    # anywhere that would ever execute them. The request returned an error and
+    # the operator saw a refusal, which looks like nothing happened.
+    #
+    # It is not nothing: active_run_for_project() counts a queued row, so from
+    # that moment every launch on the project was refused with
+    #
+    #   Run #1 (terraform apply) is a queued step of a sequence that is still in
+    #   flight on this project.
+    #
+    # about a sequence that had never begun and never would -- and the advice it
+    # gave ("wait for the sequence to finish, or stop it under Runs") could not
+    # work either. Validate first, write second: a refused pipeline now leaves
+    # the project exactly as it found it.
+    plan = []
     for s in steps:
         kind = s.get("kind")
         # A template step is EXPANDED here, into exactly the row the step would be
@@ -2676,6 +2822,10 @@ def _dispatch_pipeline(project, steps, actor, stop_on_failure=True):
         _assert_runnable_playbook(project, kind, str(s.get("target") or "").strip())
         target = str(s.get("target") or "").strip() or (
             "from VMs" if kind == "inventory" else "→ Controller" if kind == "enroll" else "")
+        plan.append((s, kind, target))
+
+    # ...and only now the rows, every one of which will be executed.
+    for s, kind, target in plan:
         rid = db.create_run(
             project["id"], kind, target,
             inventory_id=s.get("inventory_id"), credential_id=s.get("credential_id"),
@@ -2698,6 +2848,31 @@ def _dispatch_pipeline(project, steps, actor, stop_on_failure=True):
         prepared.append((rid, kind, _cid, _env))
 
     def worker():
+        try:
+            _worker_body()
+        finally:
+            # WHATEVER HAPPENED, NOTHING IS LEFT IN FLIGHT. A step that raises --
+            # a runner throwing rather than returning a failed run, a database
+            # error, anything unforeseen -- used to take the thread with it and
+            # leave every later step `queued` with no executor, which blocks the
+            # project permanently and reads exactly like the half-created
+            # sequence above.
+            for _rid, _k, _c, _e in prepared:
+                try:
+                    _r = db.get_run(_rid)
+                    if _r and _r.get("status") in db.ACTIVE_RUN_STATES:
+                        db.set_run_status(_rid, "failed", exit_code=2,
+                                          finished=int(time.time()))
+                        with db.run_log_path(_rid).open("a") as _log:
+                            _log.write("\n== the sequence this step belongs to stopped "
+                                       "without running it.\n"
+                                       "== Recorded as failed rather than left queued, "
+                                       "which would block this project.\n")
+                except Exception:  # noqa: BLE001 - the sweep must finish
+                    pass
+            _forget_runs([_rid for _rid, _k, _c, _e in prepared])
+
+    def _worker_body():
         for i, (rid, kind, cid, env) in enumerate(prepared):
             if kind == "inventory":
                 iid = _run_inventory_step(rid, project)
@@ -2720,6 +2895,9 @@ def _dispatch_pipeline(project, steps, actor, stop_on_failure=True):
                 break
 
     db.log_audit("pipeline_launched", actor, f"{len(prepared)} steps on {project['name']}")
+    # Claimed BEFORE the thread starts, so the window in which these rows exist
+    # and look like nobody's is never open.
+    _remember_runs([rid for rid, _k, _c, _e in prepared])
     threading.Thread(target=worker, daemon=True).start()
     return [rid for rid, _, _, _ in prepared], group_id
 
