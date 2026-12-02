@@ -2726,6 +2726,51 @@ def main():
             # every five seconds, which is how the one line that mattered
             # became the hardest thing in the journal to find.
             sys.exit(1)
+        except OSError as e:
+            # ONE CLAUSE FOR BOTH, because requests.exceptions.RequestException
+            # IS an OSError and Python takes the first matching except. Written
+            # as two clauses with the OSError one first, `raise` in it propagated
+            # straight out of main() instead of falling through to the next --
+            # which is not how except clauses work, and turned every unreachable
+            # controller back into the traceback loop this exists to end. This
+            # file's own tests caught it.
+            #
+            # HTTPError is handled above, before either case: it has a verdict
+            # and an exit code of its own.
+            if isinstance(e, requests.exceptions.RequestException):
+                # NOT REACHING THE CONTROLLER AT ALL -- the common one. Refused,
+                # unroutable, unresolvable, timed out, or a certificate this
+                # agent would not accept. None of these are an HTTP answer, so
+                # they used to leave main() as a traceback; with Restart=always
+                # that is a traceback every few seconds, for ever, and the
+                # journal becomes unreadable exactly when it is all there is.
+                print(f"[agent] could not reach the controller at {CONTROLLER}: "
+                      f"{_why_unreachable(e)}. Trying again shortly.",
+                      file=sys.stderr)
+            elif "certificate bundle" in str(e) or _CA_CERT_FILE in str(e):
+                # A MISSING PIN, which is not even a RequestException. The agent
+                # fails closed: with no cert at _CA_CERT_FILE it points
+                # SESSION.verify at that path anyway, and requests'
+                # HTTPAdapter.cert_verify raises a BARE OSError from outside the
+                # try that would have turned it into a ConnectionError. Nothing
+                # caught it at all.
+                #
+                # Reported as four VMs crash-looping on four distributions:
+                #   Active: activating (auto-restart) (Result: exit-code)
+                #   Process: ... agent.py (code=exited, status=1/FAILURE)
+                print(f"[agent] the pinned controller certificate is missing at "
+                      f"{_CA_CERT_FILE}, so this agent cannot verify the controller "
+                      f"and will not connect without it. The enrollment bundle is "
+                      f"supposed to install it: re-download the bundle from the "
+                      f"Controller and run ./run_agent.sh again, or copy the "
+                      f"controller's certs/server.crt there yourself.",
+                      file=sys.stderr)
+            else:
+                print(f"[agent] could not start enrollment: {e}", file=sys.stderr)
+            # Exit 1, never 78: every one of these can fix itself -- a controller
+            # still starting, a route that comes up, a certificate delivered --
+            # and under Restart=always the restart IS the retry.
+            sys.exit(1)
 
     loop(state)
 

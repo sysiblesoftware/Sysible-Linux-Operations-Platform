@@ -335,11 +335,22 @@ def _run_script(include_cert: bool) -> str:
         f"cp -f ./server.crt {_CERT_INSTALL_PATH}\n"
         f"chmod 644 {_CERT_INSTALL_PATH}\n\n"
         if include_cert
-        else "# NOTE: no TLS cert was bundled (controller has none yet at build\n"
-             "# time) - the agent will warn and fall back to default cert\n"
-             "# verification, which will likely fail against a self-signed\n"
-             "# controller. Re-download once the controller has a cert, or set\n"
-             "# SYSIBLE_CA_CERT yourself once you've copied one over.\n\n"
+        # NO CERT, NO INSTALL. This used to be a comment saying the agent "will
+        # warn and fall back to default cert verification" -- which stopped being
+        # true when pinning was made fail-closed: the agent now points verify at
+        # the missing path on purpose and refuses to connect at all. So the
+        # script installed a service that could never work, exited 0, and the
+        # caller reported a successful install. Four VMs, four dead agents, one
+        # tick each.
+        #
+        # Exit non-zero instead, with the reason. SLEP shows an install failure
+        # verbatim, so "installed" stops being printed over something that is not.
+        else 'echo "ERROR: this bundle carries no controller TLS certificate." >&2\n'
+             'echo "The controller had none when the bundle was built, and the agent" >&2\n'
+             'echo "refuses to connect without a pinned certificate - so installing it" >&2\n'
+             'echo "now would leave a service that can never register." >&2\n'
+             'echo "Give the controller a certificate, then download a fresh bundle." >&2\n'
+             "exit 1\n\n"
     )
 
     return f"""#!/bin/bash
