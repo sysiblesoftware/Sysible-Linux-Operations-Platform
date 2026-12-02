@@ -517,3 +517,88 @@ def test_the_empty_grid_still_has_a_body_to_draw_in():
     i = viz.index("export function RunGrid(")
     body = viz[i:i + 3000]
     assert "(n || 1)" in body, "bodyH collapses when there are no rows"
+
+
+# ------------------------------------------------------------------------
+# "WHAT'S WITH THE DISCOLORATION? ... the terraform and other grey dots need
+#  some kind of label or something. Right now I don't know what that grey means."
+#
+# Two faults in one screenshot, one of them a plain wrong answer.
+#
+# THE GREY WAS A LIE. nodeState falls back to "waiting" whenever a step's log does
+# not mention a machine. That is right while the step runs and wrong the instant
+# it ends -- and a `terraform apply` that changed nothing ("Applied +0 ~0 -0", the
+# VMs already matched the declaration) names NO resources, so every machine came
+# out grey under a legend reading "not yet", for a step whose own tile said
+# Success. The step had finished and touched nothing, which is a normal outcome
+# and a different fact from "not started".
+#
+# THE DISCOLOURATION was the selected-step highlight: a translucent slab across
+# the whole plot at 0.07 opacity, which over the themed background reads as the
+# graphic having discoloured, and which dimmed the angled labels drawn inside it.
+# ------------------------------------------------------------------------
+def test_a_finished_step_that_changed_nothing_does_not_say_waiting():
+    """The exact reported case: terraform apply, success, zero resource changes."""
+    setup = ("const DONE = [{engine:'terraform', model:{resources:[]}, status:'success'}];\n")
+    cell = _node("F.runGrid(DONE, ['vm-a']).rows[0].cells[0]", setup)
+    assert cell["status"] == "nochange", cell
+    assert cell["word"] == "no change", cell
+    assert "without changing this machine" in cell["detail"], cell
+
+
+def test_a_step_that_has_not_ended_still_says_waiting():
+    """The fallback is still right while a step is running or queued -- that is
+    the state the word was always for."""
+    for st in ("", "queued", "running"):
+        setup = f"const S = [{{engine:'terraform', model:{{resources:[]}}, status:'{st}'}}];\n"
+        cell = _node("F.runGrid(S, ['vm-a']).rows[0].cells[0]", setup)
+        assert cell["status"] == "waiting", (st, cell)
+
+
+def test_every_ended_status_counts_as_ended():
+    """A failed or canceled step has also stopped: leaving those as "waiting"
+    would keep the wrong word for the two cases where it matters most."""
+    for st in ("success", "failed", "canceled", "cancelled", "error"):
+        setup = f"const S = [{{engine:'terraform', model:{{resources:[]}}, status:'{st}'}}];\n"
+        assert _node("F.runGrid(S, ['vm-a']).rows[0].cells[0].status", setup) == "nochange", st
+
+
+def test_no_change_is_not_the_same_colour_as_not_yet():
+    """THE WHOLE POINT. A new state drawn in the pending grey is no fix at all --
+    it is the same indistinguishable dot with a different name behind it."""
+    nochange = _node("F.HOST_COLOR.nochange")
+    assert nochange != _node("F.HOST_COLOR.pending")
+    assert nochange != _node("F.HOST_COLOR.skipped")
+    # It is a success, so it carries the ok colour, drawn as a ring.
+    assert nochange == _node("F.HOST_COLOR.ok")
+    assert _node("[...F.HOLLOW]") == ["nochange", "notrun"]
+
+
+def test_the_legend_names_every_state_the_grid_can_draw():
+    """A dot whose colour is not in the legend is the complaint this answers."""
+    viz = _read("views", "RunViz.jsx")
+    i = viz.index("export function RunGrid(")
+    legend = viz[i:viz.index("flow-resize", i)]
+    for word in ("done", "changed", "failed", "unreachable", "not yet", "no change"):
+        assert word in legend, word
+    # The apostrophe is an HTML entity in the source (&rsquo;), not the glyph.
+    assert "didn&rsquo;t run" in legend or "didn\u2019t run" in legend
+
+
+def test_the_selected_step_is_marked_by_a_rule_not_a_wash():
+    """A translucent slab over the plot reads as discolouration and dims the
+    labels inside it."""
+    viz = _read("views", "RunViz.jsx")
+    i = viz.index("export function RunGrid(")
+    body = viz[i:]
+    # The highlight rect must not be a big translucent area any more.
+    # `.*?` with re.S, NOT [^/]*: the rect contains "dotGap / 2", so a class that
+    # excludes "/" stops inside the attribute list and matches nothing. Fourth
+    # time this exact shape has bitten in one day -- stop excluding characters
+    # that legitimately appear in what you are matching.
+    m = re.search(r"\{on && \(\s*<rect(.*?)/>", body, re.S)
+    assert m, "the selected-step marker is gone"
+    rect = m.group(1)
+    assert "fillOpacity" not in rect, rect
+    assert "height={2" in rect or "height={3" in rect, rect
+    assert "H - groupH" not in rect, "the marker still spans the whole plot"

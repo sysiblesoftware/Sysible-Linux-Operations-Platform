@@ -2,7 +2,7 @@ import { CopyButton } from '../ui.jsx'
 import React, { useState, useMemo } from 'react'
 import {
   TF_COLOR, compKind, machinesOf, machineLabel, isDestroy as isTeardown,
-  runGrid,
+  runGrid, HOLLOW,
 } from '../fleet.js'
 
 // AAP-style run visualizations. Each takes the parsed model from runParse.js and
@@ -460,6 +460,7 @@ export function RunGrid({ stages, seedHosts = [], selectedStep = '', status = ''
           <span><i style={{ background: STATUS_COLOR.failed }} />failed</span>
           <span><i style={{ background: STATUS_COLOR.unreachable }} />unreachable</span>
           <span><i style={{ background: '#7d8ca3' }} />not yet</span>
+          <span><i style={{ background: 'transparent', border: `2px solid ${STATUS_COLOR.ok}` }} />no change</span>
           <span><i style={{ background: 'transparent', border: `2px solid ${STATUS_COLOR.notrun}` }} />didn&rsquo;t run</span>
           <span className="faint">&mdash; hover a dot for the step&rsquo;s own word</span>
         </div>
@@ -477,9 +478,14 @@ export function RunGrid({ stages, seedHosts = [], selectedStep = '', status = ''
                       <line x1={x0 - dotGap / 2} y1={groupH - 4} x2={x0 - dotGap / 2} y2={H - 8}
                             stroke="var(--line-strong)" strokeOpacity="0.55" strokeWidth="1" />
                     )}
+                    {/* A RULE, NOT A WASH. The selected step is marked by a bright
+                        bar over its columns -- which reads as deliberate at any
+                        zoom and over any background -- instead of a translucent
+                        slab across the whole plot, which looked like the graphic
+                        had discoloured and dimmed the labels drawn inside it. */}
                     {on && (
-                      <rect x={x0 - dotGap / 2} y={groupH - 4} width={(x1 - x0) + dotGap}
-                            height={H - groupH} fill="var(--accent)" fillOpacity="0.07" />
+                      <rect x={x0 - dotGap / 2} y={groupH - 3} width={(x1 - x0) + dotGap}
+                            height={2.5} rx={1.25} fill="var(--accent)" />
                     )}
                     {/* Only a step that SPANS columns gets a band label. A
                         one-column step is named by its own angled label, and
@@ -541,9 +547,9 @@ export function RunGrid({ stages, seedHosts = [], selectedStep = '', status = ''
                     })}
                     {r.cells.map((cell, j) => (
                       <circle key={'c' + j} cx={colX(j)} cy={y} r={dotR}
-                              fill={cell.status === 'notrun' ? 'transparent' : cell.color}
-                              stroke={cell.status === 'notrun' ? STATUS_COLOR.notrun : 'none'}
-                              strokeWidth={cell.status === 'notrun' ? 2 : 0}>
+                              fill={HOLLOW.has(cell.status) ? 'transparent' : cell.color}
+                              stroke={HOLLOW.has(cell.status) ? cell.color : 'none'}
+                              strokeWidth={HOLLOW.has(cell.status) ? 2 : 0}>
                         <title>{cell.step} · {cell.label}: {cell.word}{cell.detail ? ' (' + cell.detail + ')' : ''}</title>
                       </circle>
                     ))}

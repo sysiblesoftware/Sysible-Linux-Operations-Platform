@@ -385,8 +385,12 @@ export function RunLog({ runId, onBack, onOpenRun, backLabel = 'Runs' }) {
   const fleet = useMemo(() => {
     const list = (seq.length ? seq : [{ id: runId, kind: engine }]).map((s) => {
       const st = stages[s.id]
-      return st ? { engine: st.engine, model: parseRun(st.engine, st.text) }
-        : (s.id === runId ? { engine, model } : { engine: s.kind, model: null })
+      // status comes along: runGrid needs to know whether a step has ENDED to
+      // tell "not reached yet" from "finished and changed nothing".
+      const sstatus = s.status || (s.id === runId ? status : '')
+      return st ? { engine: st.engine, model: parseRun(st.engine, st.text), status: sstatus }
+        : (s.id === runId ? { engine, model, status: sstatus }
+          : { engine: s.kind, model: null, status: sstatus })
     })
     const sel = list.find((_, i) => (seq.length ? seq[i].id : runId) === runId)
       || { engine, model }

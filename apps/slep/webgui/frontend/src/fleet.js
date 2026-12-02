@@ -29,7 +29,17 @@ export const TF_COLOR = {
 export const HOST_COLOR = {
   ok: 'var(--ok,#63c869)', changed: 'var(--warn,#e0a83b)', failed: 'var(--err,#e5534b)',
   unreachable: '#c678dd', skipped: '#7d8ca3', pending: '#7d8ca3', notrun: '#8b7fd0',
+  // "no change" is a SUCCESS -- the step finished and this machine already
+  // matched -- so it takes the ok colour, drawn hollow. It must not reuse the
+  // pending grey: that is the exact confusion being fixed, and a new state in
+  // the same colour as the old one is no fix at all.
+  nochange: 'var(--ok,#63c869)',
 }
+
+// States drawn as a ring rather than a filled dot: nothing HAPPENED to this
+// machine at this step. The colour then says why -- green because that was fine,
+// purple because the step never reached it.
+export const HOLLOW = new Set(['nochange', 'notrun'])
 
 // Friendly component label from a resource address.
 export function compKind(addr) {
@@ -257,6 +267,10 @@ export function effectiveTasks(model, name, done) {
   return out
 }
 
+// A step that has stopped, whatever the outcome. Used to tell "this machine has
+// not been reached yet" from "this step is over and did not touch it".
+export const ENDED_STEP = new Set(['success', 'failed', 'canceled', 'cancelled', 'error'])
+
 export function runGrid(stages, extra = []) {
   const list = stages || []
   const fleet = fleetFrom(list, extra)
@@ -294,6 +308,27 @@ export function runGrid(stages, extra = []) {
         }
       }
       const ns = nodeState(c.engine, s.model, name)
+      // "WAITING" ON A STEP THAT HAS FINISHED IS THE WRONG WORD.
+      //
+      // nodeState falls back to waiting whenever a step's log does not mention
+      // this machine, which is right while the step is running and wrong the
+      // moment it ends. A `terraform apply` that changed nothing -- "Applied +0
+      // ~0 -0", the VMs already matched the declaration -- names no resources at
+      // all, so every machine came out grey and the legend called that "not
+      // yet", for a step whose own tile said Success. Reported as "the terraform
+      // and other grey dots need some kind of label... I don't know what that
+      // grey means".
+      //
+      // It means the step finished without touching this machine, which is a
+      // normal, healthy outcome and a different fact from "not started". It gets
+      // its own state and its own word.
+      if (ns.status === 'waiting' && ENDED_STEP.has(s.status)) {
+        return {
+          status: 'nochange', word: 'no change', color: HOST_COLOR.nochange,
+          detail: 'this step finished without changing this machine',
+          step: c.group, label: c.label,
+        }
+      }
       return {
         status: ns.status, word: ns.word, color: ns.color, detail: ns.detail,
         step: c.group, label: c.label,
