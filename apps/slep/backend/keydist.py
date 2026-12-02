@@ -21,7 +21,9 @@ exactly like an engine-install or run log.
 """
 from __future__ import annotations
 
+import ast
 import os
+import re
 import shutil
 import subprocess
 import threading
@@ -363,6 +365,117 @@ def _key_proxy(bastion: str) -> str:
     # as the misleading "tunnel closed before login").
     return ("ssh " + " ".join(_HOSTKEY)
             + f" -o ConnectTimeout=15 -o BatchMode=yes -i '{mk}' -W %h:%p {bastion}")
+
+
+# --------------------------------------------------------- ansible readiness
+#
+# "Test this host" used to run `echo SLEP_CONN_OK` and nothing else, so it proved
+# SSH and only SSH. A host could pass it and then fail every playbook on its very
+# first task. That is what happened, and the report came back as a wall of
+# ansible output ending in "The following modules failed to execute:
+# ansible.legacy.setup" -- whose real cause was four levels down in module_stdout:
+#
+#     from __future__ import annotations
+#     SyntaxError: future feature annotations is not defined
+#
+# i.e. the interpreter Ansible picked was older than 3.7 and could not even PARSE
+# the module. Saying "reachable" about that host was wrong.
+#
+# The list below is Ansible's own INTERPRETER_PYTHON_FALLBACK: it tries each in
+# order and takes the first that exists, which is why the reported host moved from
+# /usr/bin/python3 (3.6) to /usr/bin/python3.12 the moment python312 was installed
+# -- nothing had to be pointed at it. So the check has to walk the SAME list in
+# the SAME order, or it reports an interpreter Ansible would not have chosen.
+_FALLBACK_DEFAULT = ["python3.14", "python3.13", "python3.12", "python3.11",
+                     "python3.10", "python3.9", "/usr/bin/python3", "python3"]
+
+_SAFE_CAND = re.compile(r"[A-Za-z0-9_./-]+")
+
+
+def interpreter_candidates() -> list:
+    """What Ansible would try, newest first — read from the INSTALLED ansible-core.
+
+    Asked rather than assumed, because the list is version-specific: ansible-core
+    2.16 went down to python3.6, 2.21 stops at python3.9. A hardcoded copy would
+    quietly disagree with the ansible actually running the playbooks.
+    """
+    try:
+        r = subprocess.run(["ansible-config", "dump"], capture_output=True,
+                           text=True, timeout=30)
+        m = re.search(r"^INTERPRETER_PYTHON_FALLBACK\([^)]*\)\s*=\s*(\[[^\n]*\])$",
+                      r.stdout, re.M)
+        if m:
+            got = ast.literal_eval(m.group(1))
+            cands = [c for c in got if isinstance(c, str) and _SAFE_CAND.fullmatch(c)]
+            if cands:
+                return cands
+    except (OSError, subprocess.SubprocessError, ValueError, SyntaxError):
+        pass
+    return list(_FALLBACK_DEFAULT)
+
+
+def supported_floor(candidates) -> tuple:
+    """The oldest Python ansible-core will accept on a managed node.
+
+    Derived from the fallback list rather than a table of core versions: the
+    versioned entries in that list ARE the supported target range (2.21 lists
+    3.14..3.9 and documents 3.9-3.14; 2.16 listed 3.12..3.6 and supported
+    3.6-3.12). One source, and it comes from the installed core.
+    """
+    vs = []
+    for c in candidates or ():
+        m = re.fullmatch(r"(?:.*/)?python(\d+)\.(\d+)", str(c))
+        if m:
+            vs.append((int(m.group(1)), int(m.group(2))))
+    return min(vs) if vs else (3, 9)
+
+
+def _probe_script(candidates) -> str:
+    """A /bin/sh one-liner that reports the interpreter Ansible would discover.
+
+    Prints `SLEP_PY <path> <major.minor>`, or `SLEP_PY none none`. Runs on the
+    TARGET, so it assumes nothing but a POSIX shell -- the whole point is that the
+    host may have no usable Python at all.
+    """
+    safe = " ".join(c for c in candidates if _SAFE_CAND.fullmatch(str(c)))
+    return (
+        "echo SLEP_CONN_OK; "
+        f"for p in {safe}; do "
+        '  q=$(command -v "$p" 2>/dev/null) || continue; '
+        '  v=$("$q" -c "import sys;print(\'%d.%d\' % sys.version_info[:2])" 2>/dev/null) || continue; '
+        '  [ -n "$v" ] && { echo "SLEP_PY $q $v"; exit 0; }; '
+        "done; "
+        "echo 'SLEP_PY none none'")
+
+
+def read_probe(stdout: str):
+    """(path, (major, minor)) from a probe's output, or (None, None).
+
+    A host with no interpreter reports `none`, which is NOT the same as a probe
+    that never ran -- both come back here as (None, None) but the caller knows
+    which it had from SLEP_CONN_OK.
+    """
+    m = re.search(r"^SLEP_PY (\S+) (\S+)$", stdout or "", re.M)
+    if not m or m.group(1) == "none":
+        return None, None
+    v = re.fullmatch(r"(\d+)\.(\d+)", m.group(2))
+    return m.group(1), ((int(v.group(1)), int(v.group(2))) if v else None)
+
+
+def python_verdict(path, version, floor):
+    """('ok'|'old'|'none'|'unknown', sentence) for one host's interpreter."""
+    vs = ".".join(str(x) for x in floor)
+    if path is None:
+        return "none", ("no Python interpreter Ansible would use — every task will "
+                        f"fail at Gathering Facts; install python{vs} or newer")
+    if version is None:
+        return "unknown", f"Python at {path}, version unreadable"
+    if version < floor:
+        got = ".".join(str(x) for x in version)
+        return "old", (f"Python {got} at {path} is BELOW ansible-core's floor of "
+                       f"{vs} — tasks will fail at Gathering Facts; install "
+                       f"python{vs} or newer")
+    return "ok", f"Python {'.'.join(str(x) for x in version)} at {path}"
 
 
 def _pw_cmd(sshpass: str, bastion: str, target: str, remote: str) -> list[str]:
@@ -795,7 +908,7 @@ def start_test(inventory_id: int, host_names, credential_id):
 
 def _run_test(key: str, inventory_id: int, only: set, credential_id, bastion: str):
     log = _log_path(key)
-    reachable, unreachable = [], []
+    reachable, unreachable, notready = [], [], []
     cleanup = lambda: None
     with log.open("w", buffering=1) as f:
         def emit(m):
@@ -815,25 +928,48 @@ def _run_test(key: str, inventory_id: int, only: set, credential_id, bastion: st
             emit("")
             env = dict(os.environ, **env_extra)
             sshpass = shutil.which("sshpass")
+            # One round trip answers both questions: can we get in, and can Ansible
+            # run once we are in. Separating them would double the SSH cost of a
+            # test whose whole job is to be cheap enough to run before every job.
+            cands = interpreter_candidates()
+            floor = supported_floor(cands)
+            probe = _probe_script(cands)
+            emit(f"-- Ansible needs Python {'.'.join(str(x) for x in floor)} or newer "
+                 "on a managed host; checking what it would discover --")
+            emit("")
+            notready = []
             for h in hosts:
                 user = conn_user or (h.get("variables") or {}).get("ansible_user") or ""
                 target = (f"{user}@" if user else "") + h["address"]
                 hop = hop_for(bastion, h["address"])   # direct when the target IS the jump host
                 if kind == "password":
-                    cmd = _pw_cmd(sshpass, hop, target, "echo SLEP_CONN_OK")
+                    cmd = _pw_cmd(sshpass, hop, target, probe)
                 else:
-                    cmd = _key_cmd(hop, keyfile, target, "echo SLEP_CONN_OK")
+                    cmd = _key_cmd(hop, keyfile, target, probe)
                 try:
                     r = subprocess.run(cmd, capture_output=True, text=True, timeout=30, env=env)
                 except subprocess.TimeoutExpired:
                     emit(f"   ✗ {h['name']} ({target}) — timed out"); unreachable.append(h["name"]); continue
                 if r.returncode == 0 and "SLEP_CONN_OK" in r.stdout:
-                    emit(f"   ✓ {h['name']} ({target}) — reachable"); reachable.append(h["name"])
+                    reachable.append(h["name"])
+                    verdict, said = python_verdict(*read_probe(r.stdout), floor)
+                    if verdict == "ok":
+                        emit(f"   ✓ {h['name']} ({target}) — reachable; {said}")
+                    else:
+                        # Reachable is not ready. Counted apart so the summary cannot
+                        # call a host that will fail every task a success.
+                        emit(f"   ⚠ {h['name']} ({target}) — reachable, but {said}")
+                        notready.append(h["name"])
                 else:
                     emit(f"   ✗ {h['name']} ({target}) — {_err_line(r, has_bastion=bool(hop))}")
                     unreachable.append(h["name"])
             emit("")
-            emit(f"== {len(reachable)} reachable, {len(unreachable)} unreachable ==")
+            emit(f"== {len(reachable)} reachable, {len(unreachable)} unreachable"
+                 + (f", {len(notready)} NOT READY for Ansible" if notready else "")
+                 + " ==")
+            if notready:
+                emit(f"   {', '.join(notready)} answer SSH but Ansible cannot run on "
+                     "them — a job against this inventory will fail at Gathering Facts.")
             if unreachable and not reachable:
                 if bastion:
                     emit("Tip: if the jump host reached the targets but the tunnel closed, it can't route "
@@ -850,4 +986,5 @@ def _run_test(key: str, inventory_id: int, only: set, credential_id, bastion: st
             except OSError:
                 pass
             with _lock:
-                _state[key] = {"status": "done", "ok": len(reachable), "failed": len(unreachable)}
+                _state[key] = {"status": "done", "ok": len(reachable),
+                               "failed": len(unreachable), "notready": len(notready)}
