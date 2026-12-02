@@ -1,0 +1,319 @@
+"""One graph for the whole run, in each step's own words.
+
+REPORTED against the run visualizer, with a screenshot of the Terraform step's
+machine fan-out -- four machines branching off a server icon, two building, two
+planned:
+
+    "This graph should be applied to all steps in the pipeline and be unified"
+
+It existed for exactly as long as Terraform was the step you were looking at. The
+moment the sequence moved on to building an inventory, configuring the machines
+and enrolling them, the four machines vanished and each later step drew something
+of its own in its own shape -- a text line, a host grid, a row list.
+
+So the fleet is computed from the WHOLE sequence and drawn once: the nodes stay
+put from the first step to the last, and what changes as you select a step is what
+each node SAYS. Asked which vocabulary to use, the operator chose each step's own
+-- Terraform goes on saying created/building/planned, Ansible goes on saying
+ok/changed/failed/unreachable -- so the legend follows the step rather than
+flattening into one neutral set that would mean slightly the wrong thing in both.
+
+The logic is a pure module with no imports (webgui/frontend/src/fleet.js) so it
+can be tested without a browser. This project has no JavaScript test runner and
+adding one to test a graph is the wrong trade, so these drive it with node, over
+real parser output rather than hand-built models.
+
+Run: pytest tests/test_one_graph_for_the_whole_run.py
+"""
+import json
+import os
+import re
+import shutil
+import subprocess
+
+import pytest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SRC = os.path.join(os.path.dirname(HERE), "webgui", "frontend", "src")
+FLEET = os.path.join(SRC, "fleet.js")
+PARSE = os.path.join(SRC, "runParse.js")
+
+pytestmark = pytest.mark.skipif(shutil.which("node") is None,
+                                reason="node is not installed")
+
+# Shaped exactly like terraform's own output, because the point is to exercise the
+# real parser: two machines, one mid-build with a slow volume, one not started.
+# Shaped exactly like terraform's own output, because the point is to exercise the
+# real parser. FOUR machines, two of them mid-build and two not started -- and the
+# later steps below know only two of them. That asymmetry is load-bearing: with a
+# fleet every step already knew in full, "build the fleet from the whole sequence"
+# and "build it from the selected step" produce the same list, and a test over it
+# proves nothing. (It did: the mutation survived.)
+TF_APPLY = """
+Terraform will perform the following actions:
+
+  # libvirt_domain.vm_arch[0] will be created
+  + resource "libvirt_domain" "vm_arch" {
+      + name = "arch-1"
+    }
+
+  # libvirt_volume.disk_arch[0] will be created
+  + resource "libvirt_volume" "disk_arch" {
+      + name = "arch-1.qcow2"
+    }
+
+  # libvirt_domain.vm_rocky[0] will be created
+  + resource "libvirt_domain" "vm_rocky" {
+      + name = "rocky-1"
+    }
+
+  # libvirt_domain.vm_suse[0] will be created
+  + resource "libvirt_domain" "vm_suse" {
+      + name = "suse-1"
+    }
+
+  # libvirt_domain.vm_ubuntu[0] will be created
+  + resource "libvirt_domain" "vm_ubuntu" {
+      + name = "ubuntu-1"
+    }
+
+Plan: 5 to add, 0 to change, 0 to destroy.
+libvirt_volume.disk_arch[0]: Creating...
+libvirt_volume.disk_arch[0]: Still creating... [1m0s elapsed]
+libvirt_domain.vm_rocky[0]: Creating...
+libvirt_domain.vm_rocky[0]: Still creating... [1m0s elapsed]
+"""
+
+TF_DESTROY = """
+  # libvirt_domain.vm_arch[0] will be destroyed
+  - resource "libvirt_domain" "vm_arch" {
+      - name = "arch-1"
+    }
+Plan: 0 to add, 0 to change, 1 to destroy.
+libvirt_domain.vm_arch[0]: Destroying...
+libvirt_domain.vm_arch[0]: Destruction complete after 2s
+"""
+
+# Two of Terraform's four, plus a host Terraform never made (an inventory can name
+# machines this project did not create). "aaa-extra" sorts BEFORE every Terraform
+# name on purpose: first-seen order has to survive, and sorting the fleet
+# alphabetically would move it to the front. Without a name like that, Terraform's
+# own order is already alphabetical-by-group and a sort is invisible. (It was.)
+ANSIBLE = """
+PLAY [all] *********************************************************************
+
+TASK [Gathering Facts] *********************************************************
+ok: [arch-1]
+ok: [aaa-extra]
+
+TASK [Install nginx] ***********************************************************
+changed: [arch-1]
+fatal: [rocky-1]: FAILED! => {"msg": "no package"}
+"""
+
+ENROLL = """
+== SLEP run #29 · enroll VMs into Controller ==
+✓ arch-1 192.168.1.10 — registered
+✗ rocky-1 192.168.1.11 — agent did not come up
+Enrolled 1/2 into https://controller.example.
+== finished: exit code 0 ==
+"""
+
+INVENTORY_OK = 'Built inventory "infra-1" (#4) with 2 host(s).\n'
+
+
+def _node(expr, setup=""):
+    """Evaluate a JS expression against fleet.js + runParse.js, return its JSON."""
+    code = (
+        f"import * as F from {json.dumps(FLEET)};\n"
+        f"import * as P from {json.dumps(PARSE)};\n"
+        f"const TF_APPLY = {json.dumps(TF_APPLY)};\n"
+        f"const TF_DESTROY = {json.dumps(TF_DESTROY)};\n"
+        f"const ANSIBLE = {json.dumps(ANSIBLE)};\n"
+        f"const ENROLL = {json.dumps(ENROLL)};\n"
+        f"const INVENTORY_OK = {json.dumps(INVENTORY_OK)};\n"
+        "const tf = P.parseRun('terraform', TF_APPLY);\n"
+        "const tfd = P.parseRun('terraform', TF_DESTROY);\n"
+        "const ans = P.parseRun('ansible', ANSIBLE);\n"
+        "const enr = P.parseRun('enroll', ENROLL);\n"
+        "const inv = P.parseRun('inventory', INVENTORY_OK);\n"
+        "const SEQ = [{engine:'terraform', model:tf}, {engine:'inventory', model:inv},"
+        " {engine:'ansible', model:ans}, {engine:'enroll', model:enr}];\n"
+        f"{setup}\n"
+        f"process.stdout.write(JSON.stringify({expr}));\n"
+    )
+    r = subprocess.run(["node", "--input-type=module", "-e", code],
+                       capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0, r.stderr
+    return json.loads(r.stdout)
+
+
+# ---- the fleet is the whole sequence, not the selected step -----------------
+def test_the_fleet_is_every_machine_the_sequence_touches():
+    """Terraform's four AND the one only Ansible knows -- the union, not the
+    selected step's own list."""
+    assert _node("F.fleetFrom(SEQ)") == ["arch-1", "rocky-1", "suse-1", "ubuntu-1", "aaa-extra"]
+
+
+def test_terraforms_order_wins_not_the_alphabet():
+    """The machines come out in the order the sequence met them. Sorting by name
+    would reshuffle the graph between steps, which is the opposite of unified --
+    and would put "aaa-extra", which only Ansible knows, above the machines
+    Terraform built first."""
+    got = _node("F.fleetFrom(SEQ)")
+    assert got[0] == "arch-1", got
+    assert got[-1] == "aaa-extra", got
+    assert got != sorted(got), "the fleet came out alphabetical"
+
+
+def test_a_machine_is_still_on_the_graph_while_ansible_configures_it():
+    """THE REPORT. Selecting the Ansible step used to lose the fan-out entirely --
+    and suse-1/ubuntu-1, which Ansible's own log never mentions, have to be on it."""
+    nodes = _node("F.fleetView(SEQ, 'ansible', ans).nodes")
+    assert [n["name"] for n in nodes] == ["arch-1", "rocky-1", "suse-1", "ubuntu-1", "aaa-extra"]
+
+
+def test_every_step_draws_the_same_machines():
+    got = _node("SEQ.map((s) => F.fleetView(SEQ, s.engine, s.model).nodes.map((n) => n.name))")
+    assert got == [["arch-1", "rocky-1", "suse-1", "ubuntu-1", "aaa-extra"]] * 4, got
+
+
+def test_a_host_the_play_has_not_reached_is_pending_not_missing():
+    """suse-1 exists (Terraform planned it) and Ansible has said nothing about it.
+    That is "pending", not absent -- dropping it is how the graph used to shrink
+    as the run went on."""
+    nodes = {n["name"]: n for n in _node("F.fleetView(SEQ, 'ansible', ans).nodes")}
+    assert nodes["suse-1"]["status"] == "pending", nodes["suse-1"]
+    assert nodes["suse-1"]["word"] == "pending"
+
+
+# ---- each step keeps its own words ------------------------------------------
+def test_terraform_still_says_created_and_building():
+    nodes = {n["name"]: n for n in _node("F.fleetView(SEQ, 'terraform', tf).nodes")}
+    assert nodes["arch-1"]["word"] == "building", nodes["arch-1"]
+    assert "1m0s" in nodes["arch-1"]["detail"], nodes["arch-1"]
+    assert nodes["rocky-1"]["word"] == "building", nodes["rocky-1"]
+    assert nodes["suse-1"]["word"] == "planned", nodes["suse-1"]
+
+
+def test_a_teardown_says_destroyed_not_created():
+    n = _node("F.nodeState('terraform', tfd, 'arch-1')")
+    assert n["word"] == "destroyed", n
+    legend = _node("F.legendFor('terraform', tfd)")
+    assert [l["label"] for l in legend][:2] == ["destroyed", "destroying"], legend
+
+
+def test_ansible_still_says_ok_changed_and_failed():
+    nodes = {n["name"]: n for n in _node("F.fleetView(SEQ, 'ansible', ans).nodes")}
+    assert nodes["arch-1"]["word"] == "changed", nodes["arch-1"]
+    assert nodes["rocky-1"]["word"] == "failed", nodes["rocky-1"]
+    assert "1 ok" in nodes["arch-1"]["detail"], nodes["arch-1"]
+
+
+def test_enroll_says_enrolled_and_why_it_did_not():
+    nodes = {n["name"]: n for n in _node("F.fleetView(SEQ, 'enroll', enr).nodes")}
+    assert nodes["arch-1"]["word"] == "enrolled", nodes["arch-1"]
+    assert nodes["arch-1"]["detail"] == "192.168.1.10"
+    assert nodes["rocky-1"]["word"] == "failed"
+    assert "agent did not come up" in nodes["rocky-1"]["detail"]
+
+
+def test_the_legend_follows_the_step():
+    """The operator chose each step's own vocabulary over one neutral set, so the
+    legend has to change with the step -- and must never be Ansible's words over
+    Terraform's nodes."""
+    tf = [l["label"] for l in _node("F.legendFor('terraform', tf)")]
+    ans = [l["label"] for l in _node("F.legendFor('ansible', ans)")]
+    assert tf == ["created", "building", "planned", "error"], tf
+    assert "unreachable" in ans and "changed" in ans, ans
+    assert tf != ans
+
+
+def test_the_colours_are_the_ones_the_visualizer_already_used():
+    """A unified graph that recoloured every step would read as a redesign of
+    something that was not reported as wrong."""
+    assert _node("F.TF_COLOR.complete") == "var(--ok,#63c869)"
+    assert _node("F.HOST_COLOR.unreachable") == "#c678dd"
+
+
+# ---- the pieces it is built from --------------------------------------------
+def test_machines_keep_their_real_names():
+    assert _node("F.machinesOf(tf).map(F.machineLabel)") == ["arch-1", "rocky-1", "suse-1", "ubuntu-1"]
+
+
+def test_two_vm_groups_do_not_collapse_on_a_shared_index():
+    """vm_arch[0] and vm_rocky[0] are two machines, not one."""
+    assert len(_node("F.machinesOf(tf)")) == 4
+
+
+def test_shared_infrastructure_is_not_a_machine():
+    """A network or a base volume has no index, so it is not a node on the fleet."""
+    got = _node("F.machinesOf(P.parseRun('terraform', "
+                "'  # libvirt_network.net will be created\\n'))")
+    assert got == [], got
+
+
+def test_an_empty_sequence_is_an_empty_fleet():
+    assert _node("F.fleetFrom([])") == []
+    assert _node("F.fleetFrom(null)") == []
+
+
+def test_a_step_with_nothing_parsed_yet_says_waiting():
+    n = _node("F.nodeState('terraform', null, 'arch-1')")
+    assert n["status"] == "waiting", n
+
+
+# ---- wired once, and only once ----------------------------------------------
+def _read(*parts):
+    return open(os.path.join(SRC, *parts), encoding="utf-8").read()
+
+
+def test_the_graph_is_rendered_once_for_the_whole_run():
+    """ONE graph. Rendering it per stage would be the thing that was reported,
+    with extra steps."""
+    runs = _read("views", "Runs.jsx")
+    assert runs.count("<FleetFlow") == 1, "the fleet graph is drawn more than once"
+    assert "fleetView(" in runs, "Runs.jsx does not build the fleet at all"
+
+
+def test_the_terraform_step_no_longer_draws_its_own_fan_out():
+    """It drew the only one there was; leaving it would put two of the same
+    diagram on the page the moment the shared one appeared above it."""
+    viz = _read("views", "RunViz.jsx")
+    # To the next TOP-LEVEL function of any kind. Slicing on "\nfunction " alone
+    # ran to end-of-file, because TerraformViz is the last plain `function` and
+    # FleetFlow below it is an `export function` -- so the test read FleetFlow's
+    # own flow box as Terraform's and failed on the fix it was written to check.
+    body = viz[viz.index("function TerraformViz("):]
+    nxt = re.search(r"\n(?:export )?function ", body[1:])
+    body = body[:nxt.start() + 1] if nxt else body
+    assert "viz-flow-box" not in body, \
+        "TerraformViz still draws a flow box of its own"
+
+
+def test_the_fleet_is_built_from_every_stage_not_the_selected_one():
+    """fleetFrom over the whole sequence is the difference between a graph that
+    persists and the one that vanished."""
+    runs = _read("views", "Runs.jsx")
+    call = runs[runs.index("fleetView("):]
+    call = call[:call.index("\n", call.index(")"))]
+    assert "list" in call, call
+
+
+def test_the_logic_stays_testable_without_a_browser():
+    """fleet.js must not grow a React import: these tests drive it with node, and
+    the day it imports a component they stop being able to."""
+    src = _read("fleet.js")
+    # An import STATEMENT, not the word: the module's own header explains that it
+    # has no imports, and a substring test fails on its own documentation.
+    bad = re.findall(r"^\s*import\s", src, re.M)
+    assert not bad, f"fleet.js has grown an import; it has to stay pure: {bad}"
+    assert "from 'react'" not in src, "fleet.js reaches for React"
+
+
+def test_the_shared_graph_sizes_to_its_machines():
+    """.flow-resize is a fixed 300px window, which is 170px of nothing under four
+    machines -- and this is now the first thing on the pane for every step."""
+    css = _read("styles.css")
+    assert ".fleet-flow" in css, "the shared graph has no sizing rule of its own"
+    assert "<div className=\"flow-resize fleet-flow\">" in _read("views", "RunViz.jsx")

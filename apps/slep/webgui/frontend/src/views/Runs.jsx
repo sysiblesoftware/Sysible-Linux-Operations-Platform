@@ -1,7 +1,8 @@
-import React, { Fragment, useEffect, useRef, useState } from 'react'
+import React, { Fragment, useEffect, useMemo, useRef, useState } from 'react'
 import { api, tail, getTheme } from '../api.js'
 import { parseRun } from '../runParse.js'
-import RunViz, { PipelineFlow, stageTally } from './RunViz.jsx'
+import RunViz, { PipelineFlow, stageTally, FleetFlow } from './RunViz.jsx'
+import { fleetView } from '../fleet.js'
 import { RunModal } from './Ide.jsx'
 import { Modal, Field, CopyButton } from '../ui.jsx'
 
@@ -373,6 +374,27 @@ export function RunLog({ runId, onBack, onOpenRun, backLabel = 'Runs' }) {
     setRerun({ run, limit: failedHosts.join(','), startAt, tasks: (model.taskList || []).map((t) => t.name) })
   }
 
+  // THE FLEET, and what the selected stage says about it.
+  //
+  // Built from EVERY stage's log, not just the one on screen: a machine Terraform
+  // created has to stay on the graph while Ansible configures it, and has to be on
+  // the graph already (waiting) before Ansible reaches it. The selected stage then
+  // supplies each node's status and its own vocabulary. `seedHosts` carries the
+  // inventory's hosts, which is how a machine nothing has logged about yet still
+  // appears. All the decisions live in fleet.js, where they are tested.
+  const fleet = useMemo(() => {
+    const list = (seq.length ? seq : [{ id: runId, kind: engine }]).map((s) => {
+      const st = stages[s.id]
+      return st ? { engine: st.engine, model: parseRun(st.engine, st.text) }
+        : (s.id === runId ? { engine, model } : { engine: s.kind, model: null })
+    })
+    const sel = list.find((_, i) => (seq.length ? seq[i].id : runId) === runId)
+      || { engine, model }
+    return fleetView(list, sel.engine, sel.model, seedHosts)
+  }, [seq, stages, runId, engine, model, seedHosts])
+  const fleetTitle = fleet.fleet.length
+    ? `${fleet.fleet.length} machine(s)` : ''
+
   return (
     <>
       <div className="row" style={{ marginBottom: 10 }}>
@@ -445,6 +467,14 @@ export function RunLog({ runId, onBack, onOpenRun, backLabel = 'Runs' }) {
               lays all stages side by side as ONE window (columns, Terraform → Enroll),
               so the entire run is visible at a glance rather than a long scroll. */}
           {seq.length <= 1 && <PipelineFlow seq={seq} runId={runId} onOpenRun={onOpenRun} />}
+          {/* ONE GRAPH FOR THE WHOLE RUN, above every stage.
+              The machine fan-out used to be drawn inside the Terraform step, so
+              the picture of the fleet existed only while Terraform was the step
+              you were looking at. Here the nodes are every machine the SEQUENCE
+              touches, so they stay put from the first step to the last, and what
+              changes when you select a stage is what each node says — in that
+              stage's own words. See fleet.js. */}
+          <FleetFlow {...fleet} title={fleetTitle} />
           {seq.length > 1 ? (
             // Overview: all stages side by side. Click a stage to MAXIMIZE it — that
             // stage becomes the selected run (log follows) and fills the pane; the

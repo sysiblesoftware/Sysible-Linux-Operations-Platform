@@ -1,0 +1,230 @@
+// ONE GRAPH FOR THE WHOLE RUN.
+//
+// The machine fan-out used to live inside the Terraform step, so the picture of
+// the fleet existed for exactly as long as Terraform was the step you were
+// looking at. The moment the sequence moved on to building the inventory,
+// configuring the machines and enrolling them, the four machines vanished and
+// each later step drew something of its own in its own shape. Reported as:
+//
+//     "This graph should be applied to all steps in the pipeline and be unified"
+//
+// So the fleet is computed from the WHOLE sequence and drawn once. The nodes stay
+// put from the first step to the last; what changes as you select a step is what
+// each node SAYS -- and it says it in that step's own words, which is the other
+// half of the request: Terraform still says created/building/planned, Ansible
+// still says ok/changed/failed/unreachable. The legend follows the step.
+//
+// PURE AND REACT-FREE, deliberately. This project has no JavaScript test runner,
+// and adding one to test a graph is the wrong trade; a module with no imports can
+// be driven by node directly, which is what tests/test_one_graph_for_the_whole_run.py
+// does. Everything here is a function of (engine, model) with no state.
+
+// ------------------------------------------------------------------ shared
+// Colours. These are the values the visualizations already used, kept identical
+// so the change is in WHAT is drawn, not in how it looks.
+export const TF_COLOR = {
+  complete: 'var(--ok,#63c869)', 'in-progress': 'var(--warn,#e0a83b)',
+  planned: '#7d8ca3', error: 'var(--err,#e5534b)',
+}
+export const HOST_COLOR = {
+  ok: 'var(--ok,#63c869)', changed: 'var(--warn,#e0a83b)', failed: 'var(--err,#e5534b)',
+  unreachable: '#c678dd', skipped: '#7d8ca3', pending: '#7d8ca3', notrun: '#8b7fd0',
+}
+
+// Friendly component label from a resource address.
+export function compKind(addr) {
+  const type = (addr.split('.')[0] || '').toLowerCase()
+  if (type.includes('domain') || type.includes('instance') || type.includes('droplet') || (type.includes('virtual_machine') && !type.includes('interface'))) return 'machine'
+  if (type.includes('cloudinit') || type.includes('cloud_init')) return 'cloud-init'
+  if (type.includes('volume') || type.includes('disk')) return 'disk'
+  if (type.includes('network_interface') || type.includes('_nic')) return 'NIC'
+  if (type.includes('public_ip')) return 'public IP'
+  if (type.includes('network') || type.includes('subnet') || type.includes('vnet')) return 'network'
+  if (type.includes('resource_group')) return 'resource group'
+  return type.replace(/^[a-z]+_/, '').replace(/_/g, ' ')
+}
+
+export const aggStatus = (rs) => rs.some((r) => r.status === 'error') ? 'error'
+  : rs.every((r) => r.status === 'complete') ? 'complete'
+    : rs.some((r) => r.status === 'in-progress') ? 'in-progress' : 'planned'
+
+// --------------------------------------------------------------- terraform
+// Group a Terraform model's resources into machines. A resource address is
+// <type>.<role>[_<group>][N]; key by the optional GROUP slug + index so several VM
+// groups (vm_ubuntu[0] and vm_arch[0]) stay separate machines instead of
+// collapsing on the shared index [0]. The rest (base volumes, networks) is shared
+// infrastructure and is not a machine.
+export function machinesOf(model) {
+  const machines = {}
+  for (const [addr, r] of Object.entries((model && model.resources) || {})) {
+    const m = addr.match(/\.[a-z0-9]+(?:_([a-z0-9_-]+))?\[(\d+)\]\s*$/i)
+    if (!m) continue
+    const group = m[1] || '', idx = Number(m[2])
+    const k = group ? `${group}#${idx}` : String(idx)
+    ;(machines[k] || (machines[k] = { key: k, group, idx, comps: [] }))
+      .comps.push({ addr, kind: compKind(addr), ...r })
+  }
+  return Object.values(machines)
+    .sort((a, b) => (a.group || '').localeCompare(b.group || '') || a.idx - b.idx)
+    // Prefer the real VM name (the domain resource's `name = "…"`, e.g. prod-web-1)
+    // over a generic label; fall back to any named component, then group + index.
+    .map((m) => ({
+      ...m,
+      status: aggStatus(m.comps),
+      name: (m.comps.find((c) => c.kind === 'machine') || {}).name
+        || (m.comps.find((c) => c.name) || {}).name || '',
+    }))
+}
+
+export const machineLabel = (m) =>
+  m.name || (m.group ? `${m.group} #${m.idx + 1}` : `Machine ${m.idx + 1}`)
+
+// Is this Terraform run tearing down rather than building? Drives the wording so a
+// teardown reads destroyed/destroying instead of created/building.
+export function isDestroy(model) {
+  const acts = Object.values((model && model.resources) || {}).map((r) => r.action)
+  const plan = model && model.plan
+  return (acts.length > 0 && acts.includes('destroy') && !acts.includes('create') && !acts.includes('update'))
+    || (!!plan && plan.add === 0 && plan.change === 0 && plan.destroy > 0)
+}
+
+// ------------------------------------------------------------------- fleet
+// Every name this step knows about, in the order it knows them.
+export function namesOf(engine, model) {
+  if (!model) return []
+  if (engine === 'terraform') return machinesOf(model).map(machineLabel)
+  if (engine === 'enroll') return (model.hosts || []).map((h) => h.name).filter(Boolean)
+  if (engine === 'inventory') return []     // its log names no hosts, only a count
+  return Object.keys(model.hosts || {})
+}
+
+// THE FLEET: every machine the sequence touches, in sequence order.
+//
+// Union rather than "whatever the selected step knows", because that is the whole
+// point -- a machine Terraform created must still be on the graph while Ansible is
+// configuring it, and must already be on the graph (waiting) before Ansible has
+// reached it. First-seen order wins, so the machines come out in the order
+// Terraform built them rather than alphabetically by whichever step ran last.
+//
+// `stages` is [{engine, model}] in sequence order. `extra` is any names known from
+// outside the logs (the inventory seeded into an Ansible step), appended.
+export function fleetFrom(stages, extra = []) {
+  const seen = new Set(), out = []
+  for (const s of stages || []) {
+    for (const n of namesOf(s && s.engine, s && s.model)) {
+      if (n && !seen.has(n)) { seen.add(n); out.push(n) }
+    }
+  }
+  for (const n of extra || []) if (n && !seen.has(n)) { seen.add(n); out.push(n) }
+  return out
+}
+
+// ------------------------------------------------------- one node, one step
+// What this step says about this machine, in THIS STEP'S OWN WORDS.
+//
+// Returns {status, word, color, detail, busy}. `status` is the key the legend is
+// built from; `word` is what the node says; `detail` is the second line. A machine
+// this step has nothing to say about is "waiting", which is a real answer: the
+// step has not reached it yet.
+export function nodeState(engine, model, name) {
+  const waiting = { status: 'waiting', word: 'waiting', color: '#7d8ca3', detail: '', busy: false }
+  if (!model) return waiting
+
+  if (engine === 'terraform') {
+    const m = machinesOf(model).find((x) => machineLabel(x) === name)
+    if (!m) return waiting
+    const destroying = isDestroy(model)
+    const busy = m.comps.find((c) => c.status === 'in-progress')
+    const done = m.comps.filter((c) => c.status === 'complete').length
+    const word = m.status === 'complete' ? (destroying ? 'destroyed' : 'created')
+      : m.status === 'error' ? 'error'
+        : busy ? (destroying ? 'destroying' : 'building') : 'planned'
+    const detail = busy
+      ? `${busy.kind}${busy.elapsed ? ' · ' + busy.elapsed : ''} (${done}/${m.comps.length})`
+      : ''
+    return { status: m.status, word, color: TF_COLOR[m.status], detail, busy: m.status === 'in-progress' }
+  }
+
+  if (engine === 'enroll') {
+    const h = (model.hosts || []).find((x) => x.name === name)
+    if (!h) return model.done
+      ? { status: 'notrun', word: 'not enrolled', color: HOST_COLOR.notrun, detail: '', busy: false }
+      : waiting
+    return h.ok
+      ? { status: 'ok', word: 'enrolled', color: HOST_COLOR.ok, detail: h.ip || '', busy: false }
+      : { status: 'failed', word: 'failed', color: HOST_COLOR.failed, detail: h.detail || '', busy: false }
+  }
+
+  if (engine === 'inventory') {
+    const raw = String(model.raw || '')
+    if (/^\s*!!/m.test(raw)) return { status: 'failed', word: 'error', color: HOST_COLOR.failed, detail: '', busy: false }
+    if (/Built inventory/.test(raw)) return { status: 'ok', word: 'in inventory', color: HOST_COLOR.ok, detail: '', busy: false }
+    return { status: 'pending', word: 'reading…', color: HOST_COLOR.pending, detail: '', busy: true }
+  }
+
+  // Ansible. A host in the inventory that the play has not reached yet is
+  // pending -- NOT absent, which is why the graph is seeded from the fleet
+  // rather than from this model's own keys.
+  const h = (model.hosts || {})[name]
+  if (!h) return { status: 'pending', word: 'pending', color: HOST_COLOR.pending, detail: '', busy: false }
+  const status = h.last || 'pending'
+  const parts = []
+  for (const k of ['ok', 'changed', 'failed', 'unreachable', 'skipped']) {
+    if (h[k]) parts.push(`${h[k]} ${k}`)
+  }
+  return {
+    status, word: status, color: HOST_COLOR[status] || HOST_COLOR.pending,
+    detail: parts.join(' · '),
+    busy: status !== 'failed' && status !== 'unreachable' && !model.recap,
+  }
+}
+
+// ------------------------------------------------------------------ legend
+// The words THIS step uses, which is what the operator asked for: Terraform goes
+// on saying created/building/planned/error and Ansible goes on saying
+// ok/changed/failed/unreachable, rather than one neutral vocabulary that means
+// slightly the wrong thing in both.
+export function legendFor(engine, model) {
+  if (engine === 'terraform') {
+    const d = isDestroy(model)
+    return [
+      { key: 'complete', label: d ? 'destroyed' : 'created', color: TF_COLOR.complete },
+      { key: 'in-progress', label: d ? 'destroying' : 'building', color: TF_COLOR['in-progress'] },
+      { key: 'planned', label: 'planned', color: TF_COLOR.planned },
+      { key: 'error', label: 'error', color: TF_COLOR.error },
+    ]
+  }
+  if (engine === 'enroll') {
+    return [
+      { key: 'ok', label: 'enrolled', color: HOST_COLOR.ok },
+      { key: 'failed', label: 'failed', color: HOST_COLOR.failed },
+      { key: 'waiting', label: 'waiting', color: HOST_COLOR.pending },
+    ]
+  }
+  if (engine === 'inventory') {
+    return [
+      { key: 'ok', label: 'in inventory', color: HOST_COLOR.ok },
+      { key: 'failed', label: 'error', color: HOST_COLOR.failed },
+      { key: 'pending', label: 'reading', color: HOST_COLOR.pending },
+    ]
+  }
+  return [
+    { key: 'ok', label: 'ok', color: HOST_COLOR.ok },
+    { key: 'changed', label: 'changed', color: HOST_COLOR.changed },
+    { key: 'failed', label: 'failed', color: HOST_COLOR.failed },
+    { key: 'unreachable', label: 'unreachable', color: HOST_COLOR.unreachable },
+    { key: 'skipped', label: 'skipped', color: HOST_COLOR.skipped },
+    { key: 'pending', label: 'pending', color: HOST_COLOR.pending },
+  ]
+}
+
+// Everything the graph needs for one step: the nodes (whole fleet, this step's
+// words) and the legend to read them by.
+export function fleetView(stages, selectedEngine, selectedModel, extra = []) {
+  const fleet = fleetFrom(stages, extra)
+  return {
+    fleet,
+    nodes: fleet.map((name) => ({ name, ...nodeState(selectedEngine, selectedModel, name) })),
+    legend: legendFor(selectedEngine, selectedModel),
+  }
+}

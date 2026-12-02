@@ -1,5 +1,8 @@
 import { CopyButton } from '../ui.jsx'
 import React, { useState } from 'react'
+import {
+  TF_COLOR, compKind, machinesOf, machineLabel, isDestroy as isTeardown,
+} from '../fleet.js'
 
 // AAP-style run visualizations. Each takes the parsed model from runParse.js and
 // renders a live, at-a-glance picture of the run: which hosts the playbook is
@@ -424,60 +427,26 @@ function ServerIcon({ cx, cy }) {
 // a SLEP → machines flow up top, then a card per machine with its components' live
 // status + elapsed. Resources with no index (networks, resource groups) are shown
 // as shared infrastructure.
-const TF_STATUS_COLOR = { complete: 'var(--ok,#63c869)', 'in-progress': 'var(--warn,#e0a83b)', planned: '#7d8ca3', error: 'var(--err,#e5534b)' }
-
-// Friendly component label from a resource address.
-function compKind(addr) {
-  const type = (addr.split('.')[0] || '').toLowerCase()
-  if (type.includes('domain') || type.includes('instance') || type.includes('droplet') || (type.includes('virtual_machine') && !type.includes('interface'))) return 'machine'
-  if (type.includes('cloudinit') || type.includes('cloud_init')) return 'cloud-init'
-  if (type.includes('volume') || type.includes('disk')) return 'disk'
-  if (type.includes('network_interface') || type.includes('_nic')) return 'NIC'
-  if (type.includes('public_ip')) return 'public IP'
-  if (type.includes('network') || type.includes('subnet') || type.includes('vnet')) return 'network'
-  if (type.includes('resource_group')) return 'resource group'
-  return type.replace(/^[a-z]+_/, '').replace(/_/g, ' ')
-}
-const aggStatus = (rs) => rs.some((r) => r.status === 'error') ? 'error'
-  : rs.every((r) => r.status === 'complete') ? 'complete'
-    : rs.some((r) => r.status === 'in-progress') ? 'in-progress' : 'planned'
+// The colour table, the machine grouping and the component labels moved to
+// fleet.js when the fan-out became one graph for the whole run: the shared graph
+// needs them too, and there they are a pure module node can drive, which is how
+// they are tested (tests/test_one_graph_for_the_whole_run.py).
+const TF_STATUS_COLOR = TF_COLOR
 
 function TerraformViz({ model }) {
   const sum = model.applied || model.plan
   // Is this a destroy? (all-destroy actions, or a plan that only destroys.) Drives
   // the wording so a teardown reads "Destroying…/Destroyed/destroyed" — not "created".
-  const acts = Object.values(model.resources).map((r) => r.action)
-  const isDestroy = (acts.length > 0 && acts.includes('destroy') && !acts.includes('create') && !acts.includes('update'))
-    || (!!model.plan && model.plan.add === 0 && model.plan.change === 0 && model.plan.destroy > 0)
+  const isDestroy = isTeardown(model)
   const anyBusy = Object.values(model.resources).some((r) => r.status !== 'planned')
   const label = isDestroy
     ? (model.applied ? 'Destroyed' : model.errored ? 'Error' : model.plan ? (anyBusy ? 'Destroying…' : 'Planned') : 'Working…')
     : (model.applied ? 'Applied' : model.errored ? 'Error' : model.plan ? (anyBusy ? 'Applying…' : 'Planned') : 'Working…')
 
-  // Group resources into machines. A resource address is <type>.<role>[_<group>][N];
-  // key by the optional GROUP slug + index so multiple VM groups (vm_ubuntu[0] and
-  // vm_arch[0]) stay separate machines instead of collapsing on the shared index [0].
-  // The rest (base volumes, networks) is shared infrastructure.
-  const machines = {}, loose = []
-  for (const [addr, r] of Object.entries(model.resources)) {
-    const m = addr.match(/\.[a-z0-9]+(?:_([a-z0-9_-]+))?\[(\d+)\]\s*$/i)
-    if (m) {
-      const group = m[1] || '', idx = Number(m[2])
-      const k = group ? `${group}#${idx}` : String(idx)
-      ;(machines[k] || (machines[k] = { key: k, group, idx, comps: [] })).comps.push({ addr, kind: compKind(addr), ...r })
-    } else loose.push({ addr, kind: compKind(addr), ...r })
-  }
-  const mlist = Object.values(machines)
-    .sort((a, b) => (a.group || '').localeCompare(b.group || '') || a.idx - b.idx)
-    // Prefer the real VM name (the domain resource's `name = "…"`, e.g. prod-web-1)
-    // over a generic label; fall back to any named component, then group + index.
-    .map((m) => ({
-      ...m,
-      status: aggStatus(m.comps),
-      name: (m.comps.find((c) => c.kind === 'machine') || {}).name
-        || (m.comps.find((c) => c.name) || {}).name || '',
-    }))
-  const mlabel = (m) => m.name || (m.group ? `${m.group} #${m.idx + 1}` : `Machine ${m.idx + 1}`)
+  // The machines, grouped by fleet.js so the shared graph above and this grid
+  // below can never disagree about what a machine is or what it is called.
+  const mlist = machinesOf(model)
+  const mlabel = machineLabel
   const compOrder = { disk: 0, 'cloud-init': 1, NIC: 2, machine: 3 }
   const sortComps = (cs) => [...cs].sort((a, b) => (compOrder[a.kind] ?? 5) - (compOrder[b.kind] ?? 5))
 
@@ -500,18 +469,6 @@ function TerraformViz({ model }) {
         ? <div className="muted" style={{ padding: 8 }}>Planning… no resource changes detected yet.</div>
         : (
           <>
-            {mlist.length > 0 && (
-              <div className="viz-flow-box">
-                <div className="flow-legend faint">
-                  <span><i style={{ background: TF_STATUS_COLOR.complete }} />{isDestroy ? 'destroyed' : 'created'}</span>
-                  <span><i style={{ background: TF_STATUS_COLOR['in-progress'] }} />{isDestroy ? 'destroying' : 'building'}</span>
-                  <span><i style={{ background: TF_STATUS_COLOR.planned }} />planned</span>
-                  <span><i style={{ background: TF_STATUS_COLOR.error }} />error</span>
-                </div>
-                <div className="flow-resize"><MachineFlow machines={mlist} isDestroy={isDestroy} mlabel={mlabel} /></div>
-              </div>
-            )}
-
             <div className="viz-grid">
               {mlist.map((m) => {
                 const col = TF_STATUS_COLOR[m.status]
@@ -569,42 +526,65 @@ function TerraformViz({ model }) {
 // status (green created · amber building · dim planned · red error), with a live
 // elapsed on whatever's still building — the Terraform analogue of the Ansible
 // host-reach flow.
-function MachineFlow({ machines, isDestroy = false, mlabel = (m) => (m.group ? `${m.group} #${m.idx + 1}` : `Machine ${(m.idx || 0) + 1}`) }) {
-  const n = machines.length
+// ONE FAN-OUT FOR THE WHOLE RUN.
+//
+// Was MachineFlow, drawn inside the Terraform step and therefore gone the moment
+// the sequence moved on -- which is what was reported: "This graph should be
+// applied to all steps in the pipeline and be unified". The geometry is unchanged;
+// what changed is where the nodes come from. They are now the FLEET (every machine
+// the sequence touches, see fleet.js), so they stay put from the first step to the
+// last, and each node says what the SELECTED step says about it, in that step's own
+// words -- created/building/planned under Terraform, ok/changed/failed under
+// Ansible, enrolled under the enroll step. The legend changes with it.
+//
+// Nodes are {name, status, word, color, detail, busy} and come from
+// fleet.fleetView(); this component decides nothing, which is what lets the
+// decisions be tested without a browser.
+export function FleetFlow({ nodes, legend, title }) {
+  const n = (nodes || []).length
+  if (!n) return null
   const rowH = n > 12 ? 22 : 30
   const H = Math.max(90, n * rowH + 16)
   const cx = 40, cy = H / 2, ex = 150, nodeX = ex, nameX = ex + 16
   const step = n > 1 ? (H - 30) / (n - 1) : 0
   const rowY = (i) => (n > 1 ? 15 + i * step : cy)
   const W = 460
+  // "Not started here yet" is drawn faint, so a step in flight reads as a front
+  // moving down the fleet rather than as a wall of identical nodes.
+  const IDLE = new Set(['planned', 'waiting', 'pending'])
   return (
-    <div style={{ overflow: 'auto', height: '100%' }}>
-      <svg className="viz-flow" width={W} height={H} viewBox={`0 0 ${W} ${H}`}>
-        {machines.map((m, i) => {
-          const y = rowY(i)
-          const col = TF_STATUS_COLOR[m.status]
-          const active = m.status !== 'planned'
-          const busy = m.comps.find((c) => c.status === 'in-progress')
-          const done = m.comps.filter((c) => c.status === 'complete').length
-          return (
-            <g key={m.key}>
-              <path d={`M ${cx + 15} ${cy} C ${(cx + ex) / 2} ${cy}, ${(cx + ex) / 2} ${y}, ${nodeX - 8} ${y}`}
-                fill="none" stroke={col} strokeWidth={active ? 1.9 : 1} strokeOpacity={active ? 0.85 : 0.25} />
-              {m.status === 'in-progress'
-                ? <circle cx={nodeX} cy={y} r={5.5} fill="none" stroke={col} strokeWidth="2" className="pulse" />
-                : <circle cx={nodeX} cy={y} r={5} fill={col} fillOpacity={active ? 1 : 0.3} />}
-              <text x={nameX} y={y - 2} fontSize="12" fill="var(--text)" className="mono">{mlabel(m)}</text>
-              <text x={nameX} y={y + 11} fontSize="10.5" fill="var(--muted)">
-                {m.status === 'complete' ? (isDestroy ? 'destroyed' : 'created')
-                  : m.status === 'error' ? 'error'
-                    : busy ? `${isDestroy ? 'destroying' : 'building'} ${busy.kind}${busy.elapsed ? ' · ' + busy.elapsed : ''} (${done}/${m.comps.length})`
-                      : 'planned'}
-              </text>
-            </g>
-          )
-        })}
-        <ServerIcon cx={cx} cy={cy} />
-      </svg>
+    <div className="viz-flow-box">
+      <div className="flow-legend faint">
+        {title && <span style={{ fontWeight: 600, marginRight: 4 }}>{title}</span>}
+        {(legend || []).map((l) => (
+          <span key={l.key}><i style={{ background: l.color }} />{l.label}</span>
+        ))}
+      </div>
+      <div className="flow-resize fleet-flow">
+        <div style={{ overflow: 'auto', height: '100%' }}>
+          <svg className="viz-flow" width={W} height={H} viewBox={`0 0 ${W} ${H}`}>
+            {nodes.map((m, i) => {
+              const y = rowY(i)
+              const col = m.color
+              const active = !IDLE.has(m.status)
+              return (
+                <g key={m.name}>
+                  <path d={`M ${cx + 15} ${cy} C ${(cx + ex) / 2} ${cy}, ${(cx + ex) / 2} ${y}, ${nodeX - 8} ${y}`}
+                    fill="none" stroke={col} strokeWidth={active ? 1.9 : 1} strokeOpacity={active ? 0.85 : 0.25} />
+                  {m.busy
+                    ? <circle cx={nodeX} cy={y} r={5.5} fill="none" stroke={col} strokeWidth="2" className="pulse" />
+                    : <circle cx={nodeX} cy={y} r={5} fill={col} fillOpacity={active ? 1 : 0.3} />}
+                  <text x={nameX} y={y - 2} fontSize="12" fill="var(--text)" className="mono">{m.name}</text>
+                  <text x={nameX} y={y + 11} fontSize="10.5" fill="var(--muted)">
+                    {m.word}{m.detail ? ` · ${m.detail}` : ''}
+                  </text>
+                </g>
+              )
+            })}
+            <ServerIcon cx={cx} cy={cy} />
+          </svg>
+        </div>
+      </div>
     </div>
   )
 }
