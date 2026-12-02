@@ -90,6 +90,91 @@ _pm_install() {  # _pm_install <pkg>...
   fi
 }
 
+# WHICH DOCKER REPOSITORY THIS DISTRIBUTION TAKES.
+#
+# Docker publishes a per-distribution .repo file and nothing else resolves on an
+# RPM host: `docker.io` is a Debian/Ubuntu package name, and `docker-ce` only
+# exists once Docker's own repository is configured. Sysible's ISOs configure it
+# (via sysible-release), so a Sysible host never noticed -- but a stock Rocky,
+# Alma or CentOS Stream box had no docker package under any of the names tried
+# above and stopped dead at this step.
+#
+# Returns the path segment Docker publishes under, or 1 when there is none.
+# Amazon Linux deliberately returns 1: Docker publishes no amzn repository, and
+# `dnf install docker` is Amazon's own supported package (tried separately).
+_docker_repo_family() {
+  # The path is overridable so this can be TESTED. Distribution detection is
+  # exactly the kind of code that rots in silence -- a new ID_LIKE, a rename --
+  # and a function that can only read the real /etc/os-release can only ever be
+  # checked on the distribution you happen to be standing on.
+  _osrel="${SYSIBLE_OS_RELEASE:-/etc/os-release}"
+  _osid=""; _oslike=""
+  if [ -r "$_osrel" ]; then
+    _osid="$( . "$_osrel" 2>/dev/null; printf '%s' "${ID:-}" )"
+    _oslike="$( . "$_osrel" 2>/dev/null; printf '%s' "${ID_LIKE:-}" )"
+  fi
+  case "$_osid" in
+    fedora)                                 printf 'fedora\n'; return 0 ;;
+    rhel|redhat)                            printf 'rhel\n';   return 0 ;;
+    centos|rocky|almalinux|ol|oracle)        printf 'centos\n'; return 0 ;;
+    amzn)                                   return 1 ;;
+  esac
+  case " $_oslike " in
+    *fedora*)        printf 'fedora\n'; return 0 ;;
+    *rhel*|*centos*) printf 'centos\n'; return 0 ;;
+  esac
+  return 1
+}
+
+# Add Docker's official repository on an RPM host. This is Docker's documented
+# procedure for RHEL-family distributions -- a vendor repo fetched over HTTPS and
+# signed by Docker's key -- NOT a script piped into a root shell, which is why it
+# is safe to do automatically where get.docker.com is not.
+_add_docker_repo_rpm() {
+  _fam="$(_docker_repo_family)" || return 1
+  _url="https://download.docker.com/linux/$_fam/docker-ce.repo"
+  say "  adding Docker's official repository for $_fam ($_url)"
+  if command -v dnf >/dev/null 2>&1; then
+    dnf install -y dnf-plugins-core >/dev/null 2>&1 || true
+    # dnf5 (Fedora 41+) renamed the subcommand and dropped --add-repo; try both.
+    dnf config-manager --add-repo "$_url" >/dev/null 2>&1 \
+      || dnf config-manager addrepo --from-repofile="$_url" >/dev/null 2>&1 \
+      || return 1
+  elif command -v yum >/dev/null 2>&1; then
+    yum install -y yum-utils >/dev/null 2>&1 || true
+    yum-config-manager --add-repo "$_url" >/dev/null 2>&1 || return 1
+  else
+    return 1
+  fi
+  return 0
+}
+
+# What to tell an operator whose distribution we could not install Docker on.
+# The generic docs URL is correct everywhere and actionable nowhere: on an RPM
+# host the useful answer is the three commands below, and on Arch or Alpine it is
+# a package name. Printed instead of the URL alone.
+_docker_install_hint() {
+  if command -v dnf >/dev/null 2>&1 || command -v yum >/dev/null 2>&1; then
+    _fam="$(_docker_repo_family || printf 'centos')"
+    _mgr=dnf; command -v dnf >/dev/null 2>&1 || _mgr=yum
+    printf '%s\n' "This distribution ships no 'docker' package, and Docker's own repository
+  could not be added automatically. Docker's documented procedure here is:
+
+      sudo $_mgr -y install ${_mgr}-plugins-core
+      sudo $_mgr config-manager --add-repo https://download.docker.com/linux/$_fam/docker-ce.repo
+      sudo $_mgr -y install docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+      sudo systemctl enable --now docker
+
+  Then re-run this installer."
+  elif command -v pacman >/dev/null 2>&1; then
+    printf '%s\n' "On Arch: sudo pacman -S docker docker-compose && sudo systemctl enable --now docker, then re-run this installer."
+  elif command -v apk >/dev/null 2>&1; then
+    printf '%s\n' "On Alpine: sudo apk add docker docker-cli-compose && sudo rc-update add docker, then re-run this installer."
+  else
+    printf '%s\n' "Install Docker Engine + the compose plugin (https://docs.docker.com/engine/install/) and re-run this installer."
+  fi
+}
+
 # git is needed to clone the apps — install it if it's missing.
 if ! command -v git >/dev/null 2>&1; then
   say "== git not found — installing it =="
@@ -118,6 +203,17 @@ if ! command -v docker >/dev/null 2>&1; then
   _pm_install docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin 2>/dev/null \
     || _pm_install docker.io docker-compose-v2 2>/dev/null \
     || _pm_install docker.io docker-compose 2>/dev/null || true
+  # 1b) An RPM host has none of those names until Docker's repository is
+  #     configured, so configure it and try again. Also a plain `docker`, which is
+  #     the package name on Arch, Alpine and Amazon Linux.
+  if ! command -v docker >/dev/null 2>&1; then
+    if _add_docker_repo_rpm; then
+      _pm_install docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin 2>/dev/null || true
+    fi
+  fi
+  if ! command -v docker >/dev/null 2>&1; then
+    _pm_install docker docker-compose 2>/dev/null || _pm_install docker 2>/dev/null || true
+  fi
   # 2) Only if apt couldn't provide docker at all, the vendor convenience script —
   #    but that pipes remote code straight into a ROOT shell with no chance to
   #    inspect it, so it is NOT run automatically. Require an explicit operator
@@ -131,13 +227,17 @@ if ! command -v docker >/dev/null 2>&1; then
       else _pm_install curl >/dev/null 2>&1 && { curl -fsSL https://get.docker.com | sh || true; }
       fi
     else
-      say "  no docker package available via apt. The get.docker.com convenience"
-      say "  script (curl | sh as root) is NOT run automatically. Re-run with"
-      say "  SYSIBLE_ALLOW_DOCKER_CONVENIENCE_SCRIPT=1 to allow it, or install Docker"
-      say "  manually (https://docs.docker.com/engine/install/) and re-run."
+      say "  no docker package available from this host's package manager. The"
+      say "  get.docker.com convenience script (curl | sh as root) is NOT run"
+      say "  automatically. Re-run with SYSIBLE_ALLOW_DOCKER_CONVENIENCE_SCRIPT=1 to"
+      say "  allow it, or:"
+      say ""
+      say "  $(_docker_install_hint)"
     fi
   fi
-  command -v docker >/dev/null 2>&1 || die "Docker could not be installed automatically. Install Docker Engine + the compose plugin (https://docs.docker.com/engine/install/) and re-run."
+  command -v docker >/dev/null 2>&1 || die "Docker could not be installed automatically.
+
+  $(_docker_install_hint)"
   # Enable + start the daemon so the rest of the install can use it immediately.
   systemctl enable --now docker 2>/dev/null || service docker start 2>/dev/null || true
   say "  Docker installed: $(docker --version 2>/dev/null || echo present)"

@@ -377,16 +377,37 @@ def test_sysiblectl_adds_nothing_where_there_is_no_overlay(tmp_path):
         f"a product with no integrated overlay got profile args: {r.stdout!r}")
 
 
-def test_the_updater_only_sees_a_vendored_app_when_the_host_opted_in(monkeypatch, tmp_path):
-    """Same rule on the reporting side. apps/ arriving with a pull must not make
-    Administration start saying three products are "built with the platform"
-    while three standalone stacks go on serving every request."""
-    apps = _apps_module(monkeypatch, REPO, tmp_path / "empty", integrated=False)
-    assert not any(apps.is_vendored(k) for k in apps.ALLOWLIST), \
-        "a pull alone flipped the updater's view of the host"
-    apps = _apps_module(monkeypatch, REPO, tmp_path / "empty", integrated=True)
-    assert all(apps.is_vendored(k) for k in ("controller", "slep", "connect")), \
-        "the host opted in and the updater still does not see the apps"
+def test_a_standalone_checkout_is_never_flipped_by_a_pull(monkeypatch, tmp_path):
+    """THE PROPERTY, asserted on the state it is about.
+
+    This used to gate on the SYSIBLE_INTEGRATED flag: with the flag off, nothing
+    was vendored. That made it pass on a state where its own stated concern --
+    "three standalone stacks go on serving every request" -- does not arise,
+    because with SRC_DIR empty there are no standalone stacks at all, and it made
+    is_vendored() return False on every host installed with the SERVER installer,
+    which never writes that flag. The result was a console saying "not installed
+    on this host: Controller, SLEP, Connect" directly above its own cards
+    reporting all three Running and healthy.
+
+    What must hold is not the flag but the layout: a product with a checkout of
+    its OWN is the thing serving requests, and keeps its own identity whatever
+    appears under apps/. A pull can create apps/; it cannot delete
+    /opt/sysible-src/sysible-controller.
+    """
+    # A standalone checkout present: never vendored, flag either way.
+    for flag in (False, True):
+        src = tmp_path / f"split{int(flag)}"
+        (src / "sysible-controller" / ".git").mkdir(parents=True, exist_ok=True)
+        apps = _apps_module(monkeypatch, REPO, src, integrated=flag)
+        assert not apps.is_vendored("controller"), \
+            "a standalone checkout was flipped to vendored"
+
+    # None of its own, and apps/<key> in the platform's tree: vendored, flag
+    # either way -- the server installer never writes the flag.
+    for flag in (False, True):
+        apps = _apps_module(monkeypatch, REPO, tmp_path / "empty", integrated=flag)
+        assert all(apps.is_vendored(k) for k in ("controller", "slep", "connect")), \
+            "an app built from the platform's own tree reads as not installed"
 
 
 # ---- publishing back out --------------------------------------------------

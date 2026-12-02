@@ -126,16 +126,33 @@ def test_it_passes_when_every_container_is_the_build_just_made():
     assert "All 2 built container(s)" in out, out
 
 
-def test_it_catches_the_tag_moving_without_the_container():
-    """THE one that hid. The image is new, the tag points at it, and the
-    container was never recreated -- so nothing is running what was built."""
+def test_the_tag_moving_alone_is_not_a_failure():
+    """REVERSED, with evidence. This asserted that a moved tag over an unmoved
+    container is a failure -- "nothing is running what was built".
+
+    It is not, because BuildKit re-exports the image on EVERY build and mints a
+    new manifest digest even when every layer was a cache hit. Measured on a live
+    host: two consecutive updates of an unchanged checkout exported
+    sysible-baseline as 9a6c98bc... and then 2db421ca..., with the container
+    untouched in between. So this condition held after every single update, and
+    the check reported eight containers as stale while all eight were serving the
+    commit that had just been built.
+
+    Worse, it was the first arm of an if/elif, so it shadowed the commit
+    comparison that would have said so.
+
+    The commit stamp is the test now: a container stamped with the commit this
+    update built IS running what was built, whatever the tag has done since. The
+    id difference is still printed, as a DETAIL of a commit failure, where it
+    separates "compose never moved the container" from "the image itself was
+    built from older source".
+    """
     out = _run(
         [("c1", "sysible-controller", "sha256:OLD", "sysible-controller:latest", "abc123")],
         want="abc123",
         tag_ids={"sysible-controller:latest": "sha256:NEW"})
-    assert "rc=1" in out, out
-    assert "never moved onto it" in out, out
-    assert "sysible-controller" in out
+    assert "rc=0" in out, out
+    assert "never moved onto it" not in out, out
 
 
 def test_it_catches_a_container_built_from_another_commit():
@@ -144,7 +161,9 @@ def test_it_catches_a_container_built_from_another_commit():
         want="abc123",
         tag_ids={"sysible-slep:latest": "sha256:aaa"})
     assert "rc=1" in out, out
-    assert "built from oldrev, expected abc123" in out, out
+    # The wording changed with the comparison; the property did not.
+    assert "oldrev" in out and "abc123" in out, out
+    assert "serving code from" in out or "built from" in out, out
 
 
 def test_it_does_not_judge_images_this_platform_did_not_build():
@@ -192,12 +211,25 @@ def test_the_remedy_it_names_is_a_command_that_exists():
 
     A diagnosis that names a command is only as good as the command."""
     src = CTL.read_text()
-    msg = src[src.index("Force it onto the new images"):]
-    flag = msg[msg.index("update"):msg.index('"', msg.index("update"))].strip()
-    assert "--force-recreate" in flag, flag
-    # and the flag is parsed, and reaches compose
+    # The remedy MOVED: `update` recreates a container that is behind by itself
+    # now, so reaching this message means recreating did not help and the image
+    # itself carries the older commit -- for which the command is `rebuild`.
+    # Sending the operator round the --force-recreate loop again would be the
+    # advice that wastes the trip, which is the same fault this test was written
+    # for, pointed the other way.
+    assert "Force it onto the new images" not in src, \
+        "the old remedy is back, and `update` already does it"
+    i = src.index("Rebuild from scratch")
+    named = src[i:i + 400]
+    verb = re.search(r'\$\(basename "\$0"\) (\w+)', named)
+    assert verb, named
+    assert re.search(rf'^\s*{verb.group(1)}\)', src, re.M) \
+        or f'p_{verb.group(1)}()' in src, \
+        f"the message names `{verb.group(1)}`, which sysiblectl does not accept"
+    # --force-recreate is still ACCEPTED, because the check's own recovery and an
+    # operator's hand-run both rely on it.
     assert re.search(r'"\$_ua" == "--force-recreate"', src), \
-        "update does not parse --force-recreate, so the remedy is ignored"
+        "update no longer parses --force-recreate"
     assert re.search(r"force_recreate \)\) && up_extra\+=\(--force-recreate\)|"
                      r"\(\( force_recreate \)\) && up_extra\+=\(--force-recreate\)", src), \
         "the flag is parsed but never passed to compose"
