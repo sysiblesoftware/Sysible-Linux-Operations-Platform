@@ -2956,6 +2956,16 @@ def _run_enroll_step(run_id: int, project, actor: str, controller_id=None, envir
             return False
         for h in out["results"]:
             emit(f"{'✓' if h['ok'] else '✗'} {h['name']} {h['ip']} — {h['detail']}")
+            # What the host itself said, under the host it is about. The one-line
+            # verdict is already in the detail above; these are the lines it was
+            # read from, because a verdict with no evidence under it is the thing
+            # an operator cannot check.
+            d = h.get("diag") or {}
+            for k in ("unit", "controller", "reach"):
+                if d.get(k):
+                    emit(f"    {k}: {d[k]}")
+            for line in (d.get("journal") or [])[-8:]:
+                emit(f"    | {line}")
         emit(f"\nEnrolled {out['enrolled']}/{out['total']} into {out['controller']}.")
         # Print both numbers when they differ, so "installed" can never be read as
         # "enrolled" again. The per-host lines above already say which is which.
@@ -6219,7 +6229,8 @@ def _enroll_infra_hosts(project_id: int, controller_id=None):
             ctrl["base_url"], ctrl["api_key"], nm, ip, huser, meta.get("environment", ""),
             cert_pem=c))
         ok_n += 1 if ok else 0
-        results.append({"name": nm, "ip": ip, "ok": ok, "detail": detail})
+        results.append({"name": nm, "ip": ip, "ok": ok, "detail": detail,
+                        "user": huser})
     return {"results": results, "enrolled": ok_n, "total": len(hosts), "controller": ctrl["name"]}
 
 
@@ -6256,7 +6267,23 @@ _ENROLL_CONFIRM_SECONDS = 120
 _ENROLL_POLL_SECONDS = 5
 
 
-def _confirm_enrolled(ctrl: dict, results: list) -> str:
+def _ask_why_not_enrolled(bastion: str, keyfile: str, r: dict) -> dict:
+    """Run the agent probe on one host. Never raises: a probe that cannot run is
+    an empty answer, and an empty answer leaves the old advice in place rather
+    than replacing it with a worse one."""
+    try:
+        cmd = keydist.agent_diagnose_cmd(bastion, f"{r.get('user') or 'root'}@{r['ip']}",
+                                         keyfile)
+        if not cmd:
+            return {}
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=45)
+        return keydist.read_diagnosis(out.stdout or "")
+    except Exception:  # noqa: BLE001 - a failed probe must not fail the enrolment
+        return {}
+
+
+def _confirm_enrolled(ctrl: dict, results: list, bastion: str = "",
+                      keyfile: str = "") -> str:
     """Mark a host enrolled only once the Controller lists its agent.
 
     INSTALLING THE AGENT IS NOT ENROLLING IT. The install step only proves that
@@ -6328,11 +6355,21 @@ def _confirm_enrolled(ctrl: dict, results: list) -> str:
         else:
             r["ok"] = False
             r["enrolled"] = False
+            # ASK THE HOST. SLEP installed the bundle over SSH seconds ago and
+            # still has the key and the jump host, so "check systemctl status on
+            # the host" is advice it can take itself -- once, on the host that
+            # failed, instead of leaving four of them to a manual session each.
+            why, diag = "", {}
+            if keyfile and r.get("ip"):
+                diag = _ask_why_not_enrolled(bastion, keyfile, r)
+                why = keydist.diagnosis_sentence(diag)
+            r["diag"] = diag
             r["detail"] = (
                 f"agent installed, but {ctrl['name']} still does not list it after "
                 f"{_ENROLL_CONFIRM_SECONDS}s"
                 + (f" - the Controller's agent list could not be read: {last_err}"
                    if last_err else
+                   f" - {why}" if why else
                    " - check `systemctl status sysible-agent` and its journal on the host")
             )
     return last_err
@@ -6405,7 +6442,7 @@ def _enroll_infra_agents(project_id: int, controller_id=None, environment=None):
         results.append({"name": nm, "ip": ip, "ok": ok, "detail": detail})
     # Everything above only proves the installer ran. Ask the Controller what it
     # actually has before calling any of it enrolment.
-    _confirm_enrolled(ctrl, results)
+    _confirm_enrolled(ctrl, results, bastion=bastion, keyfile=mk)
     return {"results": results,
             "enrolled": sum(1 for r in results if r.get("ok")),
             "installed": ok_n,

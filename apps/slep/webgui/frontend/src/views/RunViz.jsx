@@ -562,7 +562,15 @@ export function FleetFlow({ nodes, legend, title }) {
       </div>
       <div className="flow-resize fleet-flow">
         <div style={{ overflow: 'auto', height: '100%' }}>
-          <svg className="viz-flow" width={W} height={H} viewBox={`0 0 ${W} ${H}`}>
+          {/* SCALES DOWN TO THE PANE, never up. The drawing is laid out at 460
+              wide; `max-width:100%` with `height:auto` (see .fleet-svg) lets the
+              browser shrink it to whatever the pane gives it, so a narrow pane
+              shows the whole fleet smaller instead of a 460px drawing behind a
+              horizontal scrollbar — which was the "on a small screen I can't see
+              anything" report. It never grows past 460: scaling a 12px label up
+              to 23px on a wide pane would be the opposite problem. */}
+          <svg className="viz-flow fleet-svg" width={W} height={H}
+               viewBox={`0 0 ${W} ${H}`} preserveAspectRatio="xMinYMid meet">
             {nodes.map((m, i) => {
               const y = rowY(i)
               const col = m.color

@@ -493,6 +493,115 @@ AGENT_INSTALL_REMOTE = (
 )
 
 
+# WHY DIDN'T IT ENROL? Asked on the host, not of the operator.
+#
+# "agent installed, but the Controller still does not list it after 120s - check
+# `systemctl status sysible-agent` and its journal on the host" was true, and it
+# was also the end of SLEP's help: four hosts, one sentence each, and a manual
+# SSH session per host to find out which of the three possible faults it was.
+# Reported as 0/4 enrolled with the guess "the web portal isn't turning on maybe
+# or the agent bundle isn't" -- which is exactly the question this answers.
+#
+# SLEP already has the key and the jump host; it installed the bundle over this
+# same channel seconds earlier. So when a host does not register, it asks that
+# host three things, which separate the three faults:
+#
+#   unit=       the service is not running at all (install or interpreter fault)
+#   controller= it is running and aimed somewhere it cannot reach, or -- the one
+#               worth catching -- at the bundle's 127.0.0.1 default, which on a
+#               VM is the VM
+#   reach=      the address is right and nothing answers on it (routing, a
+#               firewall, the Controller not listening on that interface)
+#
+# `sudo -n`, never a bare sudo: a prompt here would hang the run for every host.
+# `set +e` throughout, because a failing probe is a FINDING and must not stop the
+# ones after it.
+AGENT_DIAGNOSE_REMOTE = (
+    'set +e; echo SLEP_DIAG_BEGIN; '
+    'echo "unit=$(systemctl is-active sysible-agent 2>&1 | head -1)"; '
+    'echo "enabled=$(systemctl is-enabled sysible-agent 2>&1 | head -1)"; '
+    'U=$(sudo -n sed -n "s/^SYSIBLE_CONTROLLER=//p" /opt/sysible-agent/sysible_agent.env '
+    '2>/dev/null | head -1); echo "controller=$U"; '
+    'if [ -n "$U" ]; then '
+    '  if command -v curl >/dev/null 2>&1; then '
+    '    echo "reach=$(curl -sS -k -m 8 -o /dev/null -w %{http_code} "$U" 2>&1 | tr "\n" " ")"; '
+    '  elif command -v wget >/dev/null 2>&1; then '
+    '    echo "reach=$(wget -q -T 8 -O /dev/null "$U" 2>&1; echo rc=$?)"; '
+    '  else echo "reach=(no curl or wget on this host)"; fi; '
+    'fi; '
+    'echo "--- last journal lines ---"; '
+    'sudo -n journalctl -u sysible-agent --no-pager -n 12 2>&1 | tail -12; '
+    'echo SLEP_DIAG_END'
+)
+
+
+def agent_diagnose_cmd(bastion: str, target: str, keyfile: str):
+    """argv to ask `target` why its agent has not registered. Same channel the
+    bundle was installed over, so it needs nothing the install did not."""
+    if not keyfile:
+        return None
+    return _key_cmd(bastion, keyfile, target, AGENT_DIAGNOSE_REMOTE)
+
+
+def read_diagnosis(stdout: str) -> dict:
+    """Pull {unit, enabled, controller, reach, journal} out of a probe's output.
+
+    Returns {} when the markers are absent -- an SSH failure, or a shell that died
+    before it started -- so the caller says nothing rather than reporting fields it
+    never read.
+    """
+    text = stdout or ""
+    if "SLEP_DIAG_BEGIN" not in text:
+        return {}
+    body = text.split("SLEP_DIAG_BEGIN", 1)[1].split("SLEP_DIAG_END", 1)[0]
+    out, journal, in_journal = {}, [], False
+    for line in body.splitlines():
+        s = line.strip()
+        if s.startswith("--- last journal"):
+            in_journal = True
+            continue
+        if in_journal:
+            if s:
+                journal.append(s)
+            continue
+        for k in ("unit", "enabled", "controller", "reach"):
+            if s.startswith(k + "="):
+                out[k] = s[len(k) + 1:].strip()
+                break
+    if journal:
+        out["journal"] = journal[-12:]
+    return out
+
+
+def diagnosis_sentence(d: dict) -> str:
+    """One line naming the fault, or '' when the probe said nothing conclusive.
+
+    Ordered by what has to be true first: a service that is not running cannot
+    have been pointed anywhere, and an address nothing answers on is not the
+    service's fault.
+    """
+    if not d:
+        return ""
+    unit = (d.get("unit") or "").strip()
+    url = (d.get("controller") or "").strip()
+    reach = (d.get("reach") or "").strip()
+    if unit and unit != "active":
+        return (f"the sysible-agent service is {unit} on this host — it was installed "
+                f"but is not running, so nothing has tried to register")
+    if not url:
+        return ("the agent has no Controller address in "
+                "/opt/sysible-agent/sysible_agent.env — the bundle did not carry one")
+    if url.startswith("https://127.0.0.1") or url.startswith("http://127.0.0.1") \
+            or "localhost" in url:
+        return (f"the agent is pointed at {url}, which on this VM is the VM itself — "
+                f"the Controller's configured address did not reach the bundle")
+    if reach and not reach.strip().split(" ")[0].isdigit():
+        return f"the agent cannot reach {url}: {reach}"
+    if reach.strip().startswith("000"):
+        return f"nothing answered at {url} from this host"
+    return ""
+
+
 def agent_install_cmd(bastion: str, target: str, keyfile: str):
     """argv to install SLEP's downloaded agent bundle on `target` (user@host), through
     `bastion` if set, using the given key. The base64 of the bundle zip is fed on the

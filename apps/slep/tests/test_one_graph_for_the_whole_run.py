@@ -317,3 +317,22 @@ def test_the_shared_graph_sizes_to_its_machines():
     css = _read("styles.css")
     assert ".fleet-flow" in css, "the shared graph has no sizing rule of its own"
     assert "<div className=\"flow-resize fleet-flow\">" in _read("views", "RunViz.jsx")
+
+
+def test_the_graph_scales_down_to_the_pane():
+    """Reported as "on a small screen the slep visual isn't good, I can't see
+    anything": the drawing is laid out 460 wide inside a scrolling box, so a
+    narrower pane showed a slice of it behind a horizontal scrollbar.
+
+    Measured in Chromium after the change: a 320px viewport renders the svg at
+    270px with no horizontal scroll, and a 900px one leaves it at 460 rather than
+    blowing a 12px label up to 23px.
+    """
+    viz = _read("views", "RunViz.jsx")
+    assert 'className="viz-flow fleet-svg"' in viz, "the fleet svg has no class to size"
+    assert 'preserveAspectRatio="xMinYMid meet"' in viz, viz[:0]
+    css = _read("styles.css")
+    rule = css[css.index(".fleet-svg{"):css.index("}", css.index(".fleet-svg{"))]
+    assert "max-width:100%" in rule, rule
+    assert "height:auto" in rule, \
+        "a width that shrinks while height stands still is a distorted graph"

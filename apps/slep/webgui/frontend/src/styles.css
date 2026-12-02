@@ -278,6 +278,11 @@ th{color:var(--muted);font-weight:600;font-size:12px}
    in a 300px box is 170px of nothing, and this graph is now the first thing on the
    pane for every step. Still draggable, just not padded out by default. */
 .fleet-flow{height:auto;min-height:0}
+/* The fleet drawing shrinks to the pane and never grows past its own
+   460px layout width. height:auto is what keeps it from squashing: a
+   width that shrinks while the height attribute stands still is a
+   distorted graph, not a smaller one. */
+.fleet-svg{max-width:100%;height:auto;display:block}
 /* Task-progress rail: one dot per task the play has run. */
 .task-rail{display:flex;flex-wrap:wrap;align-items:center;gap:7px}
 .task-dot{width:9px;height:9px;border-radius:50%;display:inline-block;background:var(--line-strong);cursor:default}
