@@ -85,8 +85,13 @@ def test_the_helper_still_fails_the_whole_script_on_a_failed_pull():
     two commands must not become the thing whose exit status is reported."""
     assert detached.SCRIPT_UPDATE.startswith("set -e;"), detached.SCRIPT_UPDATE
     assert "exec docker compose up -d --build" in detached.SCRIPT_UPDATE
-    # The exec is still last, so the helper's exit code is compose's.
-    assert detached.SCRIPT_UPDATE.rstrip().endswith("up -d --build")
+    # The exec is still LAST, so the helper's exit code is compose's. Asserted on
+    # the final command rather than on the literal tail: the build now carries a
+    # --quiet-build the script probes for, so the string no longer ENDS in
+    # "--build" while the property this guards -- that nothing runs after the
+    # exec, so its status is the helper's -- is unchanged.
+    last = detached.SCRIPT_UPDATE.rstrip().rstrip(";").rsplit("; ", 1)[-1].strip()
+    assert last.startswith("exec docker compose up -d --build"), last
 
 
 @pytest.mark.parametrize("action", sorted(detached.SCRIPT_ACTIONS))

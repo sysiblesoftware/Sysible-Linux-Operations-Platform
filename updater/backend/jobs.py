@@ -15,6 +15,7 @@ only variable is a directory chosen by apps.py from the allowlist.
 """
 from __future__ import annotations
 
+import contextlib
 import os
 import subprocess
 import threading
@@ -158,6 +159,75 @@ def _rev(root: Path) -> str:
     except Exception:
         return ""
     return out.stdout.strip() if out.returncode == 0 else ""
+
+
+# HOW MUCH BUILD OUTPUT THE CONSOLE SHOWS.
+#
+# `compose up --build` streams BuildKit's whole log into the job log -- about 150
+# lines for this platform's nine services, nearly all of them the word CACHED --
+# and the lines that say what is actually happening to the containers arrive at
+# the end, under all of it. Reported against the terminal first, and the console
+# is the same command writing to a different pane.
+#
+# --quiet-build drops BuildKit's log and keeps compose's own per-container lines.
+# PROBED, never assumed: this image's compose comes from Alpine's
+# docker-cli-compose and an older one handed a flag it does not know fails the
+# whole command -- which would turn tidier output into an update that cannot run.
+#
+# Full output on demand: SYSIBLE_BUILD_OUTPUT=full on the updater service.
+_QUIET_BUILD: bool | None = None
+
+
+def _quiet_build_args(cwd: Path) -> list[str]:
+    """['--quiet-build'] when this compose has it and nobody asked for the log."""
+    global _QUIET_BUILD
+    if (os.environ.get("SYSIBLE_BUILD_OUTPUT") or "").strip().lower() in (
+            "full", "verbose", "all"):
+        return []
+    if _QUIET_BUILD is None:
+        try:
+            out = subprocess.run(
+                _compose_mod.normalize(["docker", "compose", "up", "--help"]),
+                cwd=str(cwd), capture_output=True, text=True, timeout=30)
+            _QUIET_BUILD = "--quiet-build" in ((out.stdout or "") + (out.stderr or ""))
+        except Exception:  # noqa: BLE001 - an unanswerable probe is a "no"
+            _QUIET_BUILD = False
+    return ["--quiet-build"] if _QUIET_BUILD else []
+
+
+# A QUIET BUILD MUST NOT BE A SILENT ONE.
+#
+# In a terminal compose redraws a progress block, so an operator can see it
+# working. The console has no terminal: compose falls back to plain output, and
+# with the build log gone a real (uncached) build writes NOTHING for minutes.
+# A log that stops is how an update that is working gets reported as hung, which
+# would be a worse screen than the wall this replaces.
+#
+# So the phase announces itself on a clock while it is quiet. Nothing fires on a
+# cached build that finishes inside the interval.
+_BUILD_HEARTBEAT_SECONDS = float(os.environ.get("SYSIBLE_BUILD_HEARTBEAT", "20"))
+
+
+@contextlib.contextmanager
+def _heartbeat(label: str, every: float | None = None):
+    every = _BUILD_HEARTBEAT_SECONDS if every is None else every
+    stop = threading.Event()
+    started = time.time()
+
+    def tick():
+        while not stop.wait(every):
+            secs = int(time.time() - started)
+            _log(f"  ... still {label} ({secs // 60}m {secs % 60:02d}s elapsed)")
+
+    t = threading.Thread(target=tick, daemon=True, name="build-heartbeat")
+    if every > 0:
+        t.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        if every > 0:
+            t.join(timeout=2)
 
 
 def _run(argv: list[str], cwd: Path) -> int:
@@ -313,9 +383,18 @@ def _update_one(key: str, root: Path, compose: Path) -> tuple[bool, str]:
     # about to execute, so this way the job log records the exact revision that
     # was stamped instead of leaving it invisible.
     _log(mark("build"))
-    rc = _run(["env", f"SYSIBLE_SLOP_REV={_rev(root)}",
-               "docker", "compose", "up", "-d", "--build"], compose)
+    quiet = _quiet_build_args(compose)
+    with _heartbeat("building images"):
+        rc = _run(["env", f"SYSIBLE_SLOP_REV={_rev(root)}",
+                   "docker", "compose", "up", "-d", "--build", *quiet], compose)
     if rc != 0:
+        # THE ONE TIME THOSE 150 LINES ARE WORTH READING. They were dropped on
+        # the way past, so they are produced now, deliberately: "see the log" is
+        # useless advice when the log has nothing in it.
+        if quiet:
+            _log("! the build failed — repeating it with the full log:")
+            _run(["env", f"SYSIBLE_SLOP_REV={_rev(root)}",
+                  "docker", "compose", "build"], compose)
         return False, "docker compose up --build failed — see the log."
     return True, f"{key} updated and restarted."
 

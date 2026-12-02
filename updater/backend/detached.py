@@ -48,11 +48,40 @@ HELPER = "sysible-slop-selfupdate"
 # parser (jobs.step_of) reads the phase of either kind of job. The helper's log
 # is raw command output — there is no argv echo here to infer a phase from — and
 # this is the console's only way to say "pulling" rather than "running".
+# The --quiet-build on the build is PROBED BY THE SCRIPT ITSELF, which is the
+# only way it can be: this runs in a helper container whose compose comes from
+# Alpine's docker-cli-compose, and an older one handed a flag it does not know
+# fails the whole command -- turning a tidier log into an update that cannot run.
+# Still a constant: the probe is fixed text, and nothing here is derived from a
+# request. `case` and `if` are both exempt from `set -e`, so a compose without
+# the flag leaves Q empty and the build is exactly what it was. No braces, no
+# $( ), no backticks: the constants guard forbids all three and is right to --
+# the helper holds the Docker socket, and a command built by interpolation would
+# undo that in one line. "$SYSIBLE_BUILD_OUTPUT" needs none (there is no set -u
+# here, so an unset variable is simply empty) and is only ever matched, never run.
+#
+# A FAILED BUILD IS REPEATED WITH ITS LOG, which is why the exec is no longer the
+# only ending: with the log quietened, "the build failed" would otherwise reach
+# the console with nothing under it to read. On success the script exits 0 before
+# that, so nothing is built twice.
+#
+# The retry re-emits the BUILD marker rather than prose. Every echo in this
+# script has to be a phase the console's parser knows -- that is the only thing
+# connecting a shell string to jobs.step_of, and a test holds it -- and it is
+# also simply true: it is building again, so the console should go on saying so
+# instead of appearing stuck on a phase that finished.
 SCRIPT_UPDATE = ("set -e; "
                  "echo '>>> step: pull'; "
                  "git -c safe.directory='*' pull --ff-only; "
                  "echo '>>> step: build'; "
+                 "Q=''; "
+                 "case \"$SYSIBLE_BUILD_OUTPUT\" in full|verbose|all) ;; "
+                 "*) if docker compose up --help 2>/dev/null "
+                 "| grep -q -- --quiet-build; then Q=--quiet-build; fi ;; esac; "
+                 "if docker compose up -d --build $Q; then exit 0; fi; "
+                 "echo '>>> step: build'; "
                  "exec docker compose up -d --build")
+
 SCRIPT_ACTIONS = {
     "restart":  "echo '>>> step: act'; exec docker compose restart",
     "start":    "echo '>>> step: act'; exec docker compose start",
