@@ -5055,7 +5055,15 @@ if _FRONTEND_DIST.exists():
         if index.exists():
             prefix = _mount_prefix(request)
             if not prefix:
-                return FileResponse(index)
+                # no-store HERE TOO, not only on the proxied branch below. Every
+                # bundle is content-hashed, so after a rebuild the names in a
+                # cached index.html no longer exist and the page renders an empty
+                # #root -- a blank console. The proxied branch has carried
+                # no-store for a while; reached directly on :8800 this one did
+                # not, so the same update could blank one and not the other. That
+                # asymmetry is exactly what happened to SLEP, whose console had
+                # no such header on any path.
+                return FileResponse(index, headers={"Cache-Control": "no-store"})
             # <base> must precede the first relative URL in the head, and the
             # built index.html uses relative asset paths, so it goes straight
             # after <head>. With it, "./assets/x.js" resolves to
