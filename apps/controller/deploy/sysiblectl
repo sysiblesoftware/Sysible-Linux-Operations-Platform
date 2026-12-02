@@ -2334,6 +2334,26 @@ _apps_are_in_slop() {
   grep -qs '^SYSIBLE_INTEGRATED=1' "$slop/.env"
 }
 
+# Does naming ONE app really mean naming slop on this host?
+#
+# p_all has collapsed these verbs to slop for a while, so `update all` and
+# `restart all` do the right thing on an integrated host. A NAMED app did not go
+# through p_all and got no such redirect -- and on a host where the apps live
+# inside the SLOP project there is no per-app checkout to act on, so
+# `sysiblectl slep update` pulled nothing, built nothing and changed nothing.
+#
+# That is how an operator comes to say "I updated but these are still queued":
+# the update they ran was a no-op, reported as a product that is simply not
+# installed here, while the console went on running the code it already had. The
+# collapse belongs to the verb and the host, not to how the target was spelled.
+_slop_covers() {   # _slop_covers <cmd> <product> -> 0 when slop should be used instead
+  local cmd="$1" p="$2"
+  case "$p" in controller|slep|connect) ;; *) return 1 ;; esac
+  case "$cmd" in start|stop|restart|update|rebuild|status) ;; *) return 1 ;; esac
+  _apps_are_in_slop
+}
+
+
 # Run a command across every present product.
 p_all() {
   local cmd="$1"; shift || true
@@ -2826,7 +2846,18 @@ _dispatch() {
     return
   fi
 
-  if [[ "$target" == "all" ]]; then p_all "$cmd" "$@"; else "p_$cmd" "$target" "$@"; fi
+  if [[ "$target" == "all" ]]; then
+    p_all "$cmd" "$@"
+  else
+    # A named app on an integrated host means slop; see _slop_covers.
+    if _slop_covers "$cmd" "$target"; then
+      _warn "This host runs $target inside the SLOP project, so there is no $target"
+      _warn "  checkout of its own to $cmd. Doing '$cmd' on slop instead, which covers"
+      _warn "  the Controller, SLEP and Connect together."
+      target=slop
+    fi
+    "p_$cmd" "$target" "$@"
+  fi
 }
 
 main() {
