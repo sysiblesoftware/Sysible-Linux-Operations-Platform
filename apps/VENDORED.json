@@ -26,7 +26,7 @@
       "label": "Sysible Linux Engineering Platform",
       "repo": "https://github.com/sysiblesoftware/sysible-linux-engineering-platform",
       "branch": "main",
-      "commit": "7b9779c97ca1",
+      "commit": "c8d0d87fd835",
       "compose_service": "slep",
       "path_prefix": "/slep/"
     },
