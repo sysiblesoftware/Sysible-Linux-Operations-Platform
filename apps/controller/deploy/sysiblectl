@@ -325,9 +325,9 @@ _detect_compose() {
 # Discover the compose file + working dir for product $1. Prefers the running
 # container's compose labels; falls back to SYSIBLE_<P>_DIR/docker-compose.yml.
 # Sets globals CONTAINER, CFG, WD. Returns 1 if the product can't be driven.
-CONTAINER=''; CFG=''; WD=''
+CONTAINER=''; CFG=''; WD=''; CFG_FILES=()
 _discover() {
-  local p="$1"; CONTAINER="$(_p_container "$p")"; CFG=''; WD=''
+  local p="$1"; CONTAINER="$(_p_container "$p")"; CFG=''; WD=''; CFG_FILES=()
   if docker inspect "$CONTAINER" >/dev/null 2>&1; then
     CFG="$(docker inspect -f '{{ index .Config.Labels "com.docker.compose.project.config_files"}}' "$CONTAINER" 2>/dev/null || true)"
     WD="$(docker inspect  -f '{{ index .Config.Labels "com.docker.compose.project.working_dir"}}'  "$CONTAINER" 2>/dev/null || true)"
@@ -337,6 +337,32 @@ _discover() {
     for c in "$d/docker-compose.yml" "$d/deploy/docker-compose.yml"; do
       [[ -n "$d" && -f "$c" ]] && { WD="$(dirname "$c")"; CFG="$c"; break; }
     done
+  fi
+  # com.docker.compose.project.config_files is COMMA-SEPARATED once a project has
+  # more than one compose file, and compose wants one -f per file. Handing the
+  # whole label to a single -f asks it to open a path with a comma in the middle:
+  #
+  #   compose file "/opt/…/docker-compose.yml,/opt/…/docker-compose.integrated.yml"
+  #   is invalid: open /opt/…/docker-compose.yml,/opt/…/docker-compose.integrated.yml:
+  #   no such file or directory
+  #
+  # and EVERY compose command in the project fails that way -- update, restart,
+  # and `ps`, which is why `status all` showed no containers at all. This code has
+  # always read the label; it had simply never met a two-file project until the
+  # integrated overlay became one, so the overlay got the blame for a defect that
+  # was waiting here. Splitting the label is the fix; the overlay is fine.
+  #
+  # Only the LABEL is split. A path found on disk above is a single file, and a
+  # comma is legal in a filename, so splitting that would invent a second file.
+  CFG_FILES=()
+  if [[ "$CFG" == *,* ]]; then
+    local _f
+    while IFS= read -r -d ',' _f; do [[ -n "$_f" ]] && CFG_FILES+=("$_f"); done <<< "$CFG,"
+    # CFG keeps naming ONE file for everything that wants a directory or a
+    # revision from it; the array is what compose is actually given.
+    CFG="${CFG_FILES[0]}"
+  elif [[ -n "$CFG" ]]; then
+    CFG_FILES=("$CFG")
   fi
   [[ -n "$CFG" ]]
 }
@@ -489,7 +515,11 @@ _persist_overlay() {
 _compose() {
   _detect_compose
   local extra=(); mapfile -t extra < <(_integrated_args "$CFG")
-  ( cd "${WD:-.}" 2>/dev/null || true; "${DC[@]}" -f "$CFG" "${extra[@]}" "$@" )
+  # One -f per compose file. CFG_FILES is whatever _discover resolved -- a single
+  # file, or every file the project's config_files label named.
+  local fargs=() _cf
+  for _cf in "${CFG_FILES[@]:-$CFG}"; do fargs+=(-f "$_cf"); done
+  ( cd "${WD:-.}" 2>/dev/null || true; "${DC[@]}" "${fargs[@]}" "${extra[@]}" "$@" )
 }
 
 # Echo the compose file under a checkout dir (root or deploy/), or fail. Used by
@@ -1797,7 +1827,26 @@ p_status() {
   local p="$1"
   _hdr "$(_p_pretty "$p")"
   # A multi-service stack: list every service via compose; otherwise the one container.
-  if _discover "$p"; then _compose ps 2>/dev/null || true
+  # SHOW THE CONTAINERS, OR SAY WHY NOT. This was `_compose ps 2>/dev/null || true`,
+  # which prints the table when compose can read its files and prints NOTHING
+  # whatsoever when it cannot -- so `status all` on a host whose COMPOSE_FILE does
+  # not resolve was a status board with no containers on it and no hint that
+  # anything had failed. The same host's `restart all` said exactly what was wrong,
+  # loudly, because that path does not redirect stderr. Reported as "status all
+  # should show all of the containers": it was trying to, and the one line that
+  # would have explained the gap was being thrown away.
+  if _discover "$p"; then
+    local _ps_out _ps_rc
+    _ps_out="$(_compose ps 2>&1)"; _ps_rc=$?
+    if [[ $_ps_rc -eq 0 ]]; then
+      printf '%s\n' "$_ps_out"
+    else
+      _warn "  could not list this project's containers (compose exited $_ps_rc):"
+      printf '%s\n' "$_ps_out" | sed 's/^/    /' >&2
+      _warn "  Falling back to the containers Docker knows by name:"
+      docker ps -a --filter "name=sysible" \
+        --format 'table {{.Names}}\t{{.Status}}\t{{.Ports}}' 2>/dev/null || true
+    fi
   else docker ps -a --filter "name=^/$(_p_container "$p")$" --format 'table {{.Names}}\t{{.Status}}\t{{.Ports}}' 2>/dev/null | tail -n +1; fi
   _warn_half_recreated "$p" || true
   _health "$p" || true
