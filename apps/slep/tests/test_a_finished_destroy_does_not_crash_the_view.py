@@ -34,22 +34,13 @@ Run: pytest tests/test_a_finished_destroy_does_not_crash_the_view.py
 """
 import json
 import os
-import shutil
 import subprocess
 
 import pytest
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-APP = os.path.dirname(HERE)
-FE = os.path.join(APP, "webgui", "frontend")
-SRC = os.path.join(FE, "src")
-ESBUILD = os.path.join(FE, "node_modules", ".bin", "esbuild")
-REACT = os.path.join(FE, "node_modules", "react")
+from jsxrender import AVAILABLE, SKIP_REASON, SRC, render_jsx, src
 
-pytestmark = pytest.mark.skipif(
-    shutil.which("node") is None or not os.path.exists(ESBUILD)
-    or not os.path.exists(REACT),
-    reason="needs node plus the frontend's esbuild/react (npm install)")
+pytestmark = pytest.mark.skipif(not AVAILABLE, reason=SKIP_REASON)
 
 # A real finished destroy: one machine, plus a base image and a network that
 # belong to no machine. "Destroy complete!" is what makes the model `applied`,
@@ -117,8 +108,7 @@ arch-1                     : ok=2    changed=1    unreachable=0    failed=0
 
 def _render(engine, text, tmp_path):
     """Render the real view to static markup. Returns (html, error-or-None)."""
-    entry = tmp_path / "entry.jsx"
-    entry.write_text(
+    return render_jsx(
         "import { renderToStaticMarkup } from 'react-dom/server'\n"
         "import RunViz from %s\n"
         "import { parseRun } from %s\n"
@@ -126,24 +116,8 @@ def _render(engine, text, tmp_path):
         "const model = parseRun(engine, text)\n"
         "process.stdout.write(renderToStaticMarkup("
         "  <RunViz engine={engine} model={model} status=\"success\" text={text} />))\n"
-        % (json.dumps(os.path.join(SRC, "views", "RunViz.jsx")),
-           json.dumps(os.path.join(SRC, "runParse.js"))),
-        encoding="utf-8")
-    out = tmp_path / "out.cjs"
-    b = subprocess.run(
-        [ESBUILD, str(entry), "--bundle", "--platform=node", "--format=cjs",
-         "--jsx=automatic", "--external:react", "--external:react-dom",
-         "--external:react/jsx-runtime", "--external:react-dom/server",
-         "--outfile=" + str(out), "--log-level=error"],
-        capture_output=True, text=True, cwd=FE, timeout=180)
-    assert b.returncode == 0, f"esbuild failed: {b.stderr}"
-    # The bundle lives in pytest's tmp dir, so node resolves the EXTERNAL react
-    # from there, not from cwd -- NODE_PATH points it back at the frontend's own
-    # node_modules. (cwd does not help: CJS resolution walks up from the file.)
-    env = dict(os.environ, NODE_PATH=os.path.join(FE, "node_modules"))
-    r = subprocess.run(["node", str(out), engine, text], env=env,
-                       capture_output=True, text=True, cwd=FE, timeout=180)
-    return r.stdout, (None if r.returncode == 0 else r.stderr)
+        % (src("views", "RunViz.jsx"), src("runParse.js")),
+        tmp_path, argv=(engine, text))
 
 
 def test_a_finished_destroy_renders(tmp_path):
@@ -231,28 +205,14 @@ def test_the_view_imports_nothing_fleet_does_not_export():
 
 def _render_named(expr, tmp_path, imports="RunGrid, PipelineFlow"):
     """Render one of RunViz.jsx's other exports. Same harness, different root."""
-    entry = tmp_path / "named.jsx"
-    entry.write_text(
+    return render_jsx(
         "import { renderToStaticMarkup } from 'react-dom/server'\n"
         "import { %s } from %s\n"
         "import { parseRun } from %s\n"
         "const TF = process.argv[2], ANS = process.argv[3]\n"
         "process.stdout.write(renderToStaticMarkup(%s))\n"
-        % (imports, json.dumps(os.path.join(SRC, "views", "RunViz.jsx")),
-           json.dumps(os.path.join(SRC, "runParse.js")), expr),
-        encoding="utf-8")
-    out = tmp_path / "named.cjs"
-    b = subprocess.run(
-        [ESBUILD, str(entry), "--bundle", "--platform=node", "--format=cjs",
-         "--jsx=automatic", "--external:react", "--external:react-dom",
-         "--external:react/jsx-runtime", "--external:react-dom/server",
-         "--outfile=" + str(out), "--log-level=error"],
-        capture_output=True, text=True, cwd=FE, timeout=180)
-    assert b.returncode == 0, f"esbuild failed: {b.stderr}"
-    env = dict(os.environ, NODE_PATH=os.path.join(FE, "node_modules"))
-    r = subprocess.run(["node", str(out), DESTROY_SHARED, ANSIBLE], env=env,
-                       capture_output=True, text=True, cwd=FE, timeout=180)
-    return r.stdout, (None if r.returncode == 0 else r.stderr)
+        % (imports, src("views", "RunViz.jsx"), src("runParse.js"), expr),
+        tmp_path, argv=(DESTROY_SHARED, ANSIBLE), name="named")
 
 
 def test_the_run_grid_renders(tmp_path):

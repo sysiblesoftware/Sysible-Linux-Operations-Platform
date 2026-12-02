@@ -502,13 +502,26 @@ def test_the_graphic_is_not_withheld_just_because_the_fleet_is_empty():
 
 def test_an_empty_fleet_says_which_empty_it_is():
     """"waiting" while it runs and "no machines" once it has ended are different
-    facts, and an operator watching a launch needs to know which one they have."""
+    facts, and an operator watching a launch needs to know which one they have.
+
+    THIS TEST PASSED WHILE THAT WAS BROKEN. It used to assert the source contained
+    `ENDED.has(status)` and called that "it can tell the two apart" -- but ENDED is
+    the why-it-ended set, failed/canceled/error, with no 'success' in it. A run
+    that finished FINE fell through to "waiting for the first machine...", which is
+    what got reported. Asserting that an identifier appears says nothing about what
+    it contains.
+
+    It now names the right set, and the behaviour it was always claiming to cover
+    is checked by rendering, over every status, in
+    tests/test_the_empty_run_graphic_reads_on_both_themes.py.
+    """
     viz = _read("views", "RunViz.jsx")
     i = viz.index("export function RunGrid(")
     body = viz[i:]
     assert "waiting for the first machine" in body
     assert "no machines" in body
-    assert "ENDED.has(status)" in body, "it cannot tell the two apart without the status"
+    assert "ENDED_STEP.has(status)" in body, \
+        "it cannot tell the two apart without a set that includes success"
 
 
 def test_the_empty_grid_still_has_a_body_to_draw_in():

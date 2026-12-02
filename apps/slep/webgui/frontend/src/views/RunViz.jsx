@@ -2,7 +2,7 @@ import { CopyButton } from '../ui.jsx'
 import React, { useState, useMemo } from 'react'
 import {
   TF_COLOR, compKind, machinesOf, machineLabel, sharedOf, isDestroy as isTeardown,
-  runGrid, HOLLOW,
+  runGrid, HOLLOW, ENDED_STEP,
 } from '../fleet.js'
 
 // AAP-style run visualizations. Each takes the parsed model from runParse.js and
@@ -48,12 +48,17 @@ export default function RunViz({ engine, model, seedHosts, status, text }) {
 // that step's run, which swaps BOTH the detail viz and the log below to it — so the
 // log and steps track the stage you select. Renders nothing for a lone (non-pipeline)
 // run. `seq` is the group's runs [{id, kind, target, status}], from /pipelines/runs.
-// Geometric Shapes only (U+25xx, Unicode 1.1). The Ansible stage used
-// U+23FB POWER SYMBOL, which is Misc Technical and was added in Unicode 9.0 --
-// coverage for it is patchy, and on the reporter's machine it drew as tofu:
-// "Ansible has a malformed glyph on slep". The other three were already from
-// the near-universal block and rendered fine, which is what made it one odd
-// icon rather than four. U+25B6 reads as run/play, which is what the stage is.
+// The Ansible stage used U+23FB POWER SYMBOL, Misc Technical, Unicode 9.0 --
+// coverage is patchy and on the reporter's machine it drew as tofu: "Ansible has
+// a malformed glyph on slep". U+25B6 reads as run/play, which is what the stage
+// is, and comes from Geometric Shapes (U+25xx, Unicode 1.1), which every font
+// has.
+//
+// NOT ALL FOUR ARE FROM THAT BLOCK, despite what this comment used to claim:
+// inventory/ansible/enroll are U+25A4/25B6/25C8, but terraform is U+2B22 BLACK
+// HEXAGON -- Misc Symbols and Arrows, Unicode 5.1. Geometric Shapes has no
+// hexagon. Coverage for U+2B22 is good but not universal, and it has not been
+// reported as tofu, so it stands; if it ever is, the fix is the same move.
 const STAGE_ICON = { terraform: '⬢', inventory: '▤', ansible: '▶', enroll: '◈' }
 const STAGE_COLOR = {
   success: 'var(--ok,#63c869)', failed: 'var(--err,#e5534b)', canceled: '#7d8ca3',
@@ -511,7 +516,7 @@ export function RunGrid({ stages, seedHosts = [], selectedStep = '', status = ''
                           : 'var(--muted)'}
                         fontWeight={c.kind === 'stage' ? 600 : 400}
                         transform={`rotate(-40 ${colX(j)} ${headerH - 10})`}>{trunc(c.label)}
-                    <title>{c.group} · {c.label}</title>
+                    <title>{`${c.group} · ${c.label}`}</title>
                   </text>
                 </g>
               ))}
@@ -526,8 +531,20 @@ export function RunGrid({ stages, seedHosts = [], selectedStep = '', status = ''
                 ))}
               </g>
               {waiting && (
-                <text x={dotsX} y={headerH + 28} fontSize="12" fill="var(--text-faint)">
-                  {ENDED.has(status) ? 'no machines' : 'waiting for the first machine\u2026'}
+                // Sits WHERE THE FIRST MACHINE WOULD: x=ex is the machine node's own
+                // x and cy is the server icon's own y, so it reads as "the machines
+                // belong here" instead of floating above and right of everything.
+                //
+                // var(--muted) and a literal fallback, NOT var(--text-faint): that
+                // variable does not exist. An unknown var() with no fallback makes
+                // SVG fill revert to its INITIAL value, which is black -- legible on
+                // the light theme and all but invisible on the dark one, which is
+                // exactly how it was reported.
+                <text x={ex} y={cy} dominantBaseline="middle" fontSize="12"
+                      fill="var(--muted,#9aa7bd)">
+                  {ENDED_STEP.has(status)
+                    ? 'no machines in this run'
+                    : 'waiting for the first machine\u2026'}
                 </text>
               )}
               {rows.map((r, i) => {
@@ -551,7 +568,12 @@ export function RunGrid({ stages, seedHosts = [], selectedStep = '', status = ''
                               fill={HOLLOW.has(cell.status) ? 'transparent' : cell.color}
                               stroke={HOLLOW.has(cell.status) ? cell.color : 'none'}
                               strokeWidth={HOLLOW.has(cell.status) ? 2 : 0}>
-                        <title>{cell.step} · {cell.label}: {cell.word}{cell.detail ? ' (' + cell.detail + ')' : ''}</title>
+                        {/* One template string, not several children: React logs a
+                            dev warning for a multi-child <title> and asks for exactly
+                            this form. A real browser renders both forms correctly
+                            (checked, React 18.3.1), so the tooltip was never broken --
+                            this is to keep the dev console quiet. */}
+                        <title>{`${cell.step} · ${cell.label}: ${cell.word}` + (cell.detail ? ` (${cell.detail})` : '')}</title>
                       </circle>
                     ))}
                     <text x={nameX} y={y + 4} fontSize="12.5" fill="var(--text)"

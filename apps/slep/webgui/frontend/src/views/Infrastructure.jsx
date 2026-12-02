@@ -435,7 +435,7 @@ export function DiagnoseModal({ r, onClose }) {
       {res && (res.note ? <div className="muted" style={{ whiteSpace: 'pre-wrap' }}>{res.note}</div> : (
         <div className="col" style={{ gap: 10 }}>
           {(res.results || []).map((h) => (
-            <div key={h.name} style={{ border: '1px solid var(--border)', borderRadius: 8, padding: '8px 10px' }}>
+            <div key={h.name} style={{ border: '1px solid var(--line)', borderRadius: 8, padding: '8px 10px' }}>
               <div className="row" style={{ justifyContent: 'space-between' }}>
                 <b className="mono">{h.name}</b>
                 <span className="faint" style={{ fontSize: 11 }}>{h.state ? `domain: ${h.state}` : ''}</span>
@@ -1166,7 +1166,7 @@ function LibvirtConnect({ values, set }) {
           /etc/os-release ID/ID_LIKE chain, so Mint and Sysible Server are the same
           branch without being named. */}
       {mode === 'remote' && (
-        <div style={{ marginTop: 12, paddingTop: 10, borderTop: '1px solid var(--border)' }}>
+        <div style={{ marginTop: 12, paddingTop: 10, borderTop: '1px solid var(--line)' }}>
           <div className="faint" style={{ fontSize: 12, marginBottom: 6 }}>
             Host not a hypervisor yet, or VMs failing to start? These run over SSH on{' '}
             <span className="mono">{(user || 'root')}@{host || '…'}</span> and need the host password above for sudo.
