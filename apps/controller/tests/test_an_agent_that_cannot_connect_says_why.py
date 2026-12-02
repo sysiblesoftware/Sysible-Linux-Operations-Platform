@@ -194,3 +194,99 @@ def test_the_stale_promise_of_a_fallback_is_gone():
     from backend import agent_bundle
     script = agent_bundle._run_script(include_cert=False)
     assert "fall back to default cert" not in script, script[:400]
+
+
+# ---- the pin must authenticate the address the bundle carries ---------------
+def _cert(tmp_path, san):
+    """A real certificate, from openssl, with the SAN under test."""
+    crt = tmp_path / "c.crt"
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                    "-keyout", str(tmp_path / "k.pem"), "-out", str(crt),
+                    "-days", "1", "-subj", "/CN=sysible-controller",
+                    "-addext", "subjectAltName=" + san],
+                   capture_output=True, check=True)
+    return crt
+
+
+def test_a_container_shaped_cert_does_not_cover_the_host_address(tmp_path):
+    """THE REPORTED STATE, exactly:
+
+        agents will call: ['172.16.100.135'] on port 9000
+        cert bundled    : /data/certs/server.crt
+
+    where docker/entrypoint.sh built that SAN from localhost, 127.0.0.1, the
+    container hostname and the container's own bridge IP. The host's address is
+    none of those, and nothing compared the two.
+    """
+    from backend.agent_bundle import cert_uncovered_addresses
+    crt = _cert(tmp_path, "DNS:localhost,IP:127.0.0.1,IP:172.18.0.4")
+    assert cert_uncovered_addresses(crt, ["172.16.100.135"]) == ["172.16.100.135"]
+
+
+def test_an_address_the_cert_covers_is_not_reported(tmp_path):
+    from backend.agent_bundle import cert_uncovered_addresses
+    crt = _cert(tmp_path, "DNS:localhost,IP:127.0.0.1,IP:172.16.100.135")
+    assert cert_uncovered_addresses(crt, ["172.16.100.135", "127.0.0.1"]) == []
+
+
+def test_a_hostname_is_matched_against_the_dns_names(tmp_path):
+    from backend.agent_bundle import cert_uncovered_addresses
+    crt = _cert(tmp_path, "DNS:localhost,DNS:ctrl.corp.example")
+    assert cert_uncovered_addresses(crt, ["ctrl.corp.example"]) == []
+    assert cert_uncovered_addresses(crt, ["other.corp.example"]) == ["other.corp.example"]
+
+
+def test_a_wildcard_covers_its_subdomains(tmp_path):
+    from backend.agent_bundle import cert_uncovered_addresses
+    crt = _cert(tmp_path, "DNS:*.corp.example")
+    assert cert_uncovered_addresses(crt, ["ctrl.corp.example"]) == []
+
+
+def test_a_certificate_that_cannot_be_read_is_not_a_refusal(tmp_path):
+    """A check that cannot run must not become a refusal: that would turn an
+    unreadable file into "you cannot enrol anything", which is worse than the
+    problem it guards."""
+    from backend.agent_bundle import cert_uncovered_addresses
+    assert cert_uncovered_addresses(tmp_path / "missing.crt", ["1.2.3.4"]) == []
+    bad = tmp_path / "bad.crt"
+    bad.write_text("not a certificate")
+    assert cert_uncovered_addresses(bad, ["1.2.3.4"]) == []
+
+
+def test_the_route_refuses_a_bundle_its_pin_cannot_authenticate(
+        controller, tmp_path, monkeypatch):
+    """Through the route, not by reading it. The first version of this test only
+    asserted that the symbol appeared in the function body -- which it still does
+    in the import line, so replacing the call with `[]` passed. Mutation testing
+    said so."""
+    from conftest import key_headers
+    import backend.db as db
+    from backend import agent_bundle
+
+    crt = _cert(tmp_path, "DNS:localhost,IP:127.0.0.1,IP:172.18.0.4")
+    db.set_controller_config("", "172.16.100.135", "ip", 9000)
+    monkeypatch.setattr(agent_bundle, "_trust_cert_path", lambda: crt)
+    # bundle_addresses SELF-HEALS a private address that is not a live NIC here,
+    # so without this the route is asked about a detected test IP and the guard
+    # under test is never the thing being measured.
+    monkeypatch.setattr(agent_bundle, "bundle_addresses", lambda c: ["172.16.100.135"])
+    r = controller.get("/remote/agent-bundle", headers=key_headers())
+    assert r.status_code == 409, r.text
+    detail = r.json()["detail"]
+    assert "172.16.100.135" in detail, detail
+    assert "Regenerate" in detail, "the refusal does not say how to fix it"
+
+
+def test_the_route_still_mints_when_the_pin_covers_the_address(
+        controller, tmp_path, monkeypatch):
+    """The guard must not refuse a controller that is correctly configured."""
+    from conftest import key_headers
+    import backend.db as db
+    from backend import agent_bundle
+
+    crt = _cert(tmp_path, "DNS:localhost,IP:127.0.0.1,IP:172.16.100.135")
+    db.set_controller_config("", "172.16.100.135", "ip", 9000)
+    monkeypatch.setattr(agent_bundle, "_trust_cert_path", lambda: crt)
+    monkeypatch.setattr(agent_bundle, "bundle_addresses", lambda c: ["172.16.100.135"])
+    r = controller.get("/remote/agent-bundle", headers=key_headers())
+    assert r.status_code == 200, r.text

@@ -861,6 +861,62 @@ def _trust_cert_path():
     return None
 
 
+def cert_uncovered_addresses(cert_path, addresses) -> list:
+    """Which of `addresses` the certificate at `cert_path` does NOT authenticate.
+
+    THE CERT AND THE ADDRESS ARE DECIDED IN TWO DIFFERENT PLACES AND WERE NEVER
+    COMPARED. docker/entrypoint.sh mints the self-signed cert from what the
+    CONTAINER can see -- localhost, 127.0.0.1, its own hostname, its own
+    docker-bridge IPs -- while the address agents are told to call is whatever the
+    admin later saved in Controller Configuration, which is the HOST's address and
+    is never any of those.
+
+    So a bundle could bake in an address its own pinned certificate cannot
+    authenticate. Every agent then installed cleanly, failed the TLS name check,
+    and crash-looped. Reported as 0/4 enrolled with "agent installed, but the
+    Controller still does not list it", four times, on four distributions:
+
+        agents will call: ['172.16.100.135'] on port 9000
+        cert bundled    : /data/certs/server.crt     # SAN: localhost, 127.0.0.1,
+                                                    # the container's own IPs
+
+    self_address.heal() already knows this is the worst state to be in -- "a
+    config that advertises an address the cert does not cover is worse than the
+    stale address we started with, because every agent then fails the TLS name
+    check instead of merely dialling a dead host" -- but it only runs when an
+    address CHANGE is detected. A controller configured once, at install, never
+    passed through it.
+
+    Returns [] when everything is covered, and also when the certificate cannot be
+    read or parsed: a check that cannot run must not become a refusal.
+    """
+    try:
+        import ipaddress
+        from cryptography import x509 as _x509
+        raw = Path(cert_path).read_bytes()
+        cert = _x509.load_pem_x509_certificate(raw)
+        san = cert.extensions.get_extension_for_class(
+            _x509.SubjectAlternativeName).value
+        dns = {d.lower() for d in san.get_values_for_type(_x509.DNSName)}
+        ips = {str(i) for i in san.get_values_for_type(_x509.IPAddress)}
+    except Exception:  # noqa: BLE001 - unreadable, unparseable, or no SAN at all
+        return []
+    missing = []
+    for addr in addresses or []:
+        a = str(addr or "").strip()
+        if not a:
+            continue
+        try:
+            ipaddress.ip_address(a)
+            covered = a in ips
+        except ValueError:
+            covered = a.lower() in dns or any(
+                d.startswith("*.") and a.lower().endswith(d[1:]) for d in dns)
+        if not covered:
+            missing.append(a)
+    return missing
+
+
 def build_agent_bundle(controller_addresses, controller_port: int, token: str):
     """Returns (filename, zip_bytes). `controller_addresses` is either a
     single hostname/IP string (the normal "hostname"/"ip" address_mode)

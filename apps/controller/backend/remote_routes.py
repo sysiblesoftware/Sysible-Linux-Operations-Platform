@@ -910,7 +910,8 @@ def download_agent_bundle(environment: str = ""):
     real, existing environment (an unknown value is ignored → the host stays
     unassigned rather than spawning a phantom group off a typo)."""
     from backend.db import get_controller_config, list_environments
-    from backend.agent_bundle import mint_agent_bundle, bundle_addresses
+    from backend.agent_bundle import (mint_agent_bundle, bundle_addresses,
+                                      cert_uncovered_addresses, _trust_cert_path)
     config = get_controller_config()
     addresses = bundle_addresses(config)
     if not addresses:
@@ -918,6 +919,31 @@ def download_agent_bundle(environment: str = ""):
             status_code=409,
             detail="The controller has no configured address, so an agent bundle "
                    "can't be built. Set one in Controller Configuration first.")
+    # THE PIN MUST AUTHENTICATE THE ADDRESS THE BUNDLE BAKES IN.
+    #
+    # They are decided in two different places: the self-signed cert comes from
+    # docker/entrypoint.sh, which can only see localhost, the container hostname
+    # and the container's own docker-bridge IPs, and the address comes from
+    # Controller Configuration, which is the HOST's address and is never one of
+    # those. Nothing compared them, so a bundle could carry an address its own
+    # pinned certificate cannot authenticate -- and the agent, which pins by
+    # design, installs cleanly and then fails the TLS name check for ever.
+    #
+    # Reported as 0/4 enrolled, four times, on four distributions. Refused here,
+    # with the remedy, rather than discovered one crash-looping VM at a time.
+    _pin = _trust_cert_path()
+    _uncovered = cert_uncovered_addresses(_pin, addresses) if _pin else []
+    if _uncovered:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "The controller's TLS certificate does not cover "
+                + ", ".join(_uncovered)
+                + ", which is the address this bundle would tell the agent to "
+                "call. The agent verifies against that pinned certificate, so it "
+                "would install and then never register. Regenerate the "
+                "certificate for that address (Settings -> Regenerate "
+                "certificate) and enrol again."))
     env = (environment or "").strip()
     if env:
         known = {(e.get("name") if isinstance(e, dict) else e) for e in list_environments()}
