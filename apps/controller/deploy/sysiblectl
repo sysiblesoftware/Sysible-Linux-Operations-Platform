@@ -2838,6 +2838,269 @@ KNOWN_CMDS="start stop restart status logs update rebuild backup destroy"
 # was cut down. They map onto the verb that replaced them and say so once.
 DEPRECATED_CMDS="up build"
 
+# ------------------------------------------------------------------ certs
+# `certs` — does the controller's TLS certificate actually authenticate the
+# addresses the platform tells things to call, and do the two pinned copies of
+# it still match what the controller serves?
+#
+# WHY THIS EXISTS. The cert and the address are decided in two different places
+# and nothing reconciled them: docker/entrypoint.sh mints the self-signed cert
+# from what the CONTAINER can see (localhost, 127.0.0.1, its own hostname, its
+# own docker-bridge IPs), while the address agents are told to call comes from
+# Controller Configuration, which is the HOST's address and is never any of
+# those. Everything looks healthy -- the cert is valid, the console works
+# (it connects as `controller`, which IS covered), the agent bundle downloads --
+# and then every remote agent installs cleanly, fails the TLS name check against
+# the certificate it was told to pin, and crash-loops for ever. Observed as
+# "0/4 enrolled", four times, on four distributions, with nothing anywhere in
+# the product saying the word "certificate".
+#
+# Three pinned copies exist and all three can go stale independently:
+#   * the controller's own trust.crt, handed to every new agent bundle,
+#   * SLEP's per-connection copy, captured trust-on-first-use,
+#   * this host's own agent at /etc/sysible/controller.crt.
+# A self-signed rotation invalidates all of them BY DESIGN, so "regenerate" on
+# its own trades one broken state for another. --fix does the whole set.
+_AGENT_PIN="${SYSIBLE_AGENT_PIN:-/etc/sysible/controller.crt}"
+
+# SHA-256 fingerprint of a PEM on THIS host, in openssl's upper-case
+# colon-separated form -- the same spelling tls_manager._sha256_fingerprint
+# prints, so the two are directly comparable. Empty if it cannot be computed
+# (no openssl, unreadable file): a check that cannot run must not become a
+# finding, which is the same rule cert_uncovered_addresses follows.
+_cert_fp_file() {
+  local f="${1:-}"
+  [[ -r "$f" ]] || return 1
+  command -v openssl >/dev/null 2>&1 || return 1
+  openssl x509 -in "$f" -noout -fingerprint -sha256 2>/dev/null \
+    | sed 's/^.*=//' | tr -d ' :' | tr 'a-f' 'A-F' \
+    | sed 's/../&:/g; s/:$//'
+}
+
+# The controller's side of the audit, rendered by backend/cert_health.py so the
+# wording and the logic live in Python where a test can read them.
+_CERTS_PY='
+import sys
+sys.path.insert(0, "/app")
+from backend import cert_health
+print(cert_health.render())
+'
+
+_CERTS_FIX_PY='
+import sys
+sys.path.insert(0, "/app")
+from backend import cert_health
+r = cert_health.repair()
+print("fixed" if r.get("fixed") else "refused")
+print(r.get("detail", ""))
+print(" ".join(r.get("addresses", [])))
+print("1" if r.get("local_agent_retrusted") else "0")
+'
+
+# Re-pin SLEP: overwrite each stored copy of THIS controller's cert with the one
+# it now serves. Reads the PEM on stdin. Only rows whose pin no longer matches
+# are touched, so a SLEP pointed at some other controller is left alone.
+_SLEP_REPIN_PY='
+import sys
+sys.path.insert(0, "/app")
+from backend import db
+pem = sys.stdin.read()
+n = 0
+for c in db.list_controllers():
+    if (c.get("tls_cert") or "") and (c.get("tls_cert") or "") != pem:
+        db.set_controller_tls_cert(c["id"], pem)
+        n += 1
+        print("repinned %s (%s)" % (c.get("name"), c.get("base_url")))
+print("count %d" % n)
+'
+
+_SLEP_PINS_PY='
+import hashlib
+import sys
+sys.path.insert(0, "/app")
+from backend import db
+try:
+    from cryptography import x509
+    from cryptography.hazmat.primitives import serialization
+except Exception:
+    x509 = None
+for c in db.list_controllers():
+    pem = c.get("tls_cert") or ""
+    fp = ""
+    if pem and x509 is not None:
+        try:
+            leaf = x509.load_pem_x509_certificate(pem.encode())
+            raw = leaf.public_bytes(serialization.Encoding.DER)
+            d = hashlib.sha256(raw).hexdigest().upper()
+            fp = ":".join(d[i:i + 2] for i in range(0, len(d), 2))
+        except Exception:
+            fp = "unreadable"
+    print("%s\t%s\t%s" % (c.get("name") or "?", c.get("base_url") or "?", fp))
+'
+
+cmd_certs() {
+  local fix=0 a=""
+  for a in "$@"; do
+    case "$a" in
+      --fix) fix=1 ;;
+      -h|--help)
+        cat <<EOF
+$(basename "$0") certs [--fix]
+
+Check that the Controller's TLS certificate authenticates every address the
+platform publishes, and that the pinned copies of it -- the trust anchor new
+agent bundles carry, SLEP's connection, and this host's own agent -- still
+match the certificate the Controller serves.
+
+  --fix   Reissue the certificate so it covers every required address, then
+          re-pin all three copies and restart the Controller. Self-signed
+          certificates only; a CA-issued one is reported, never replaced.
+          REMOTE agents must be re-enrolled (or given the new trust bundle)
+          afterwards: a self-signed rotation invalidates every pin by design.
+EOF
+        return 0 ;;
+      *) _die "certs: unknown option '$a' (the only option is --fix)" ;;
+    esac
+  done
+
+  _need_docker
+  local ctlc; ctlc="$(_p_container controller)"
+  if ! docker inspect "$ctlc" >/dev/null 2>&1; then
+    _die "certs: no Controller container named '$ctlc' on this host, so there is no
+  certificate to check. Start it first: $(basename "$0") controller start"
+  fi
+  local state; state="$(docker inspect -f '{{.State.Status}}' "$ctlc" 2>/dev/null || echo unknown)"
+  if [[ "$state" != "running" ]]; then
+    _die "certs: the Controller container is '$state', not running. Its certificate
+  lives inside it, so it has to be up to be read: $(basename "$0") controller start"
+  fi
+
+  _hdr "Controller certificate"
+  local out=""
+  if ! out="$(docker exec "$ctlc" python -c "$_CERTS_PY" 2>&1)"; then
+    _err "certs: could not read the certificate inside '$ctlc':"
+    printf '%s\n' "$out" | sed 's/^/    /' >&2
+    exit 1
+  fi
+
+  local bad=0 fp="" fixline="" tag="" text=""
+  while IFS=$'\t' read -r tag text; do
+    case "$tag" in
+      OK)          _ok   "  $text" ;;
+      INFO)        printf '  %s\n' "$text" ;;
+      WARN)        _warn "  $text" ;;
+      BAD)         _err  "  $text" ;;
+      FIX)         fixline="$text" ;;
+      FINGERPRINT) fp="$text" ;;
+      COUNT)       bad="$text" ;;
+    esac
+  done <<< "$out"
+
+  # --- the two pins that live outside the controller -----------------------
+  local slep_stale=0
+  local slepc; slepc="$(_p_container slep)"
+  if docker inspect "$slepc" >/dev/null 2>&1 \
+     && [[ "$(docker inspect -f '{{.State.Status}}' "$slepc" 2>/dev/null)" == "running" ]]; then
+    _hdr "SLEP's pinned copy"
+    local pins="" pname="" purl="" pfp=""
+    if pins="$(docker exec "$slepc" python -c "$_SLEP_PINS_PY" 2>/dev/null)" && [[ -n "$pins" ]]; then
+      while IFS=$'\t' read -r pname purl pfp; do
+        [[ -n "$pname" ]] || continue
+        if [[ -z "$pfp" ]]; then
+          printf '  %s (%s): no pinned certificate — it verifies against the public CA store\n' "$pname" "$purl"
+        elif [[ "$pfp" == "$fp" ]]; then
+          _ok "  $pname ($purl): pin matches the certificate the Controller serves"
+        else
+          _err "  $pname ($purl): pinned a DIFFERENT certificate — SLEP cannot talk to
+    this Controller until it re-pins. Every import and every VM build through it fails."
+          slep_stale=1
+        fi
+      done <<< "$pins"
+    else
+      printf '  no Controller connection is configured in SLEP\n'
+    fi
+  fi
+
+  local agent_stale=0
+  if [[ -r "$_AGENT_PIN" ]]; then
+    _hdr "This host's own agent"
+    local afp=""; afp="$(_cert_fp_file "$_AGENT_PIN" || true)"
+    if [[ -z "$afp" ]]; then
+      printf '  %s exists but could not be read (openssl missing?) — not checked\n' "$_AGENT_PIN"
+    elif [[ "$afp" == "$fp" ]]; then
+      _ok "  pin matches the certificate the Controller serves"
+    else
+      _err "  pinned a DIFFERENT certificate — this host has dropped out of its own
+    fleet and its agent will crash-loop on the TLS name check."
+      agent_stale=1
+    fi
+  fi
+
+  # --- verdict --------------------------------------------------------------
+  echo
+  if [[ "${bad:-0}" == "0" && "$slep_stale" == "0" && "$agent_stale" == "0" ]]; then
+    _ok "Certificates are consistent across the platform."
+    return 0
+  fi
+  if [[ "$fix" == "0" ]]; then
+    _err "Certificate problems found."
+    [[ -n "$fixline" ]] && _warn "  $fixline"
+    _warn "  Fix all of it: $(basename "$0") certs --fix"
+    exit 1
+  fi
+
+  # --- fix ------------------------------------------------------------------
+  _hdr "Fixing"
+  local res="" verdict="" detail="" addrs="" retrusted=""
+  if ! res="$(docker exec "$ctlc" python -c "$_CERTS_FIX_PY" 2>&1)"; then
+    _err "certs: the repair failed inside '$ctlc':"
+    printf '%s\n' "$res" | sed 's/^/    /' >&2
+    exit 1
+  fi
+  verdict="$(printf '%s\n' "$res" | sed -n '1p')"
+  detail="$(printf '%s\n' "$res" | sed -n '2p')"
+  addrs="$(printf '%s\n' "$res" | sed -n '3p')"
+  retrusted="$(printf '%s\n' "$res" | sed -n '4p')"
+  if [[ "$verdict" != "fixed" ]]; then
+    _err "certs: ${detail:-the Controller refused to reissue its certificate}"
+    exit 1
+  fi
+  _ok "  reissued the Controller certificate for: $addrs"
+  [[ "$retrusted" == "1" ]] && _ok "  re-trusted this host's own agent"
+  _warn "  the Controller is restarting to serve it"
+
+  # Re-pin SLEP with the cert the Controller now serves. Without this, fixing
+  # the Controller BREAKS SLEP: its pin is now the old cert, and every call it
+  # makes fails verification. The regenerate button has always had this hole.
+  # Unconditional: the rotation just made every pin stale, including one that
+  # matched a moment ago. "Only if it was already wrong" would leave a working
+  # SLEP broken by the fix.
+  if docker inspect "$slepc" >/dev/null 2>&1; then
+    local pem=""
+    if pem="$(docker exec "$ctlc" python -c '
+import sys
+sys.path.insert(0, "/app")
+from backend import tls_manager
+sys.stdout.write(tls_manager.trust_bundle_bytes().decode())
+' 2>/dev/null)" && [[ -n "$pem" ]]; then
+      local rep=""
+      if rep="$(printf '%s' "$pem" | docker exec -i "$slepc" python -c "$_SLEP_REPIN_PY" 2>&1)"; then
+        printf '%s\n' "$rep" | sed -n 's/^repinned /  re-pinned SLEP: /p'
+        local n; n="$(printf '%s\n' "$rep" | sed -n 's/^count //p')"
+        [[ "${n:-0}" == "0" ]] && printf '  SLEP had nothing to re-pin\n'
+      else
+        _warn "  could not re-pin SLEP automatically — open its Controller"
+        _warn "    connection and reconnect it to capture the new certificate."
+      fi
+    fi
+  fi
+
+  echo
+  _ok "Done. Remote agents still need the new certificate:"
+  _warn "  re-run the agent bundle on each host (or push the refreshed trust bundle)."
+  _warn "  A self-signed rotation invalidates every pin — that is by design, not a bug."
+}
+
 usage() {
   local me; me="$(basename "$0")"
   cat <<EOF
@@ -2897,6 +3160,11 @@ ${BOLD}COMMANDS${RESET}
               and pending updates. Takes no product; pass --json for automation,
               or --network/--containers/--virtualization/--security for one area.
               This is 'sysible verify', which also still works under that name.
+  ${CYAN}certs${RESET}     Check the TLS certificate the Controller serves against every
+              address the platform publishes, and against the pinned copies of
+              it (new agent bundles, SLEP, this host's own agent). Add
+              ${BOLD}--fix${RESET} to reissue it and re-pin all three. Takes no product.
+              Run this first when hosts enrol and never register.
 
 ${BOLD}EXAMPLES — running things${RESET}
   $me start                         # bring up EVERY product
@@ -2919,6 +3187,10 @@ ${BOLD}EXAMPLES — status & logs${RESET}
   $me slep                          # short for: $me slep status
   $me controller logs               # follow Controller logs (last 200 lines)
   $me slop logs 1000                # follow gateway logs, last 1000 lines
+
+${BOLD}EXAMPLES — certificates${RESET}
+  $me certs                         # does the cert cover what agents are told to call?
+  $me certs --fix                   # reissue it + re-pin SLEP and the local agent
 
 ${BOLD}EXAMPLES — first run${RESET}
   sudo ./install.sh                 # (from the SLOP repo) the whole stack, easiest
@@ -3052,6 +3324,12 @@ main() {
   case "$a1" in
     ""|help|-h|--help) usage; return 0 ;;
     uninstall)         cmd_uninstall; return 0 ;;
+    certs|cert)
+      # Host-level, like `verify`: it audits the TLS identity shared by every
+      # product (Controller cert, SLEP's pin, this host's agent pin), so it
+      # takes no product name and never goes through target parsing.
+      shift || true
+      cmd_certs "$@"; return 0 ;;
     first-run|firstrun|first_run)
       # Everything after the verb is passed through to the installer (e.g. --integrated
       # is already implied; --help belongs to install.sh from here on).

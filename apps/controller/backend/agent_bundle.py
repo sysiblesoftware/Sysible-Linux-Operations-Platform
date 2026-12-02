@@ -917,6 +917,40 @@ def cert_uncovered_addresses(cert_path, addresses) -> list:
     return missing
 
 
+def required_cert_addresses(config: dict = None) -> list:
+    """Every name/IP the controller's TLS certificate MUST cover, in one place.
+
+    This union was written inline in the "Regenerate certificate" route, which
+    made it invisible to every other caller -- including any check that wants to
+    ask "is the cert right?" without rotating it. A checker that computed the set
+    a second time would be free to drift from the thing that actually issues the
+    cert, and then confidently clear a cert the next regenerate would change.
+    So the issuer and the checker now read the SAME function.
+
+    Three sources, saved value first:
+      * the admin's SAVED address, verbatim (resolve_controller_addresses) -- a
+        hostname or public/NAT IP must survive, so it leads,
+      * every live NIC IP -- the saved value goes stale on a new DHCP lease, and a
+        cert whose SAN omits the address the box actually answers on is exactly
+        why agents hit a name mismatch,
+      * SYSIBLE_TLS_HOSTS -- the INTERNAL service names (in a container the
+        console reaches the controller as https://controller:9000); dropping
+        those breaks every in-cluster call after a regen.
+    """
+    if config is None:
+        from backend.db import get_controller_config
+        config = get_controller_config()
+    addresses = list(resolve_controller_addresses(config))
+    for ip in detect_local_ips():
+        if ip not in addresses:
+            addresses.append(ip)
+    for h in (os.getenv("SYSIBLE_TLS_HOSTS") or "").split(","):
+        h = h.strip()
+        if h and h not in addresses:
+            addresses.append(h)
+    return addresses
+
+
 def build_agent_bundle(controller_addresses, controller_port: int, token: str):
     """Returns (filename, zip_bytes). `controller_addresses` is either a
     single hostname/IP string (the normal "hostname"/"ip" address_mode)

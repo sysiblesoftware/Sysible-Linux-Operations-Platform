@@ -10,7 +10,7 @@ import secrets
 import threading
 import time
 
-from backend.agent_bundle import mint_agent_bundle, detect_local_ips, resolve_controller_addresses, bundle_addresses
+from backend.agent_bundle import mint_agent_bundle, detect_local_ips, resolve_controller_addresses, bundle_addresses, required_cert_addresses
 from backend import self_address
 from backend.auth import require_api_key, require_superuser, require_activity_viewer, acting_admin_name
 from backend.db import (
@@ -3245,25 +3245,9 @@ def regenerate_self_signed_route():
             detail="A custom (PKI) certificate is installed — regenerating a self-signed "
                    "cert would replace it. Import an updated PKI cert instead.",
         )
-    # Cover BOTH the admin's saved address AND every current NIC IP. If the box's
-    # address changed (e.g. a new DHCP lease) the saved value is stale, and a cert
-    # whose SAN omits the live IP is exactly why agents hit a hostname mismatch —
-    # so clicking "Regenerate" appeared to "do nothing". Union (saved first) keeps
-    # any admin-set hostname/public IP while also covering where the box actually
-    # answers now, so the reissued cert matches the controller's real address.
-    addresses = list(resolve_controller_addresses(get_controller_config()))
-    for ip in detect_local_ips():
-        if ip not in addresses:
-            addresses.append(ip)
-    # Keep the INTERNAL service hostnames (SYSIBLE_TLS_HOSTS) in the SANs too, so a
-    # reissued cert still covers the names the BFF/agents connect by — in a container
-    # the console reaches the controller as https://controller:9000, and dropping
-    # 'controller'/'localhost' from the cert breaks every call after a regen. No-op
-    # when the var is unset (a normal host install).
-    for h in (os.getenv("SYSIBLE_TLS_HOSTS") or "").split(","):
-        h = h.strip()
-        if h and h not in addresses:
-            addresses.append(h)
+    # ONE definition of what the cert must cover, shared with `sysiblectl certs`,
+    # so the check and the regenerate can never disagree about the answer.
+    addresses = required_cert_addresses(get_controller_config())
     if not addresses:
         raise HTTPException(
             status_code=400,

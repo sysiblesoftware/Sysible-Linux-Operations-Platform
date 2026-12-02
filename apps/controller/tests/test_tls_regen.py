@@ -131,9 +131,14 @@ def test_regenerate_endpoint_covers_current_nic_when_saved_ip_is_stale(
     # omits the real address and "Regenerate" appears to do nothing. The route
     # must union the saved address with the CURRENT NIC IPs so the reissued cert
     # actually covers where the controller answers now.
-    import backend.app as app_module
+    # Patched on agent_bundle, not on backend.app: this union is now
+    # agent_bundle.required_cert_addresses(), shared with `sysiblectl certs` so
+    # the checker and the issuer cannot drift about what the cert must cover.
+    # backend.app still imports detect_local_ips for other routes, so patching
+    # it there silently stopped reaching this one.
+    import backend.agent_bundle as ab
     monkeypatch.setattr(tls_manager, "restart_backend", lambda *a, **k: None)
-    monkeypatch.setattr(app_module, "detect_local_ips", lambda: ["192.168.1.250"])
+    monkeypatch.setattr(ab, "detect_local_ips", lambda: ["192.168.1.250"])
     cert, _, _ = tmp_certs
     tls_manager.regenerate_self_signed(ips=["10.0.0.1"])
     db.set_controller_config("", "192.168.1.90", "ip", 9000)   # stale saved lease

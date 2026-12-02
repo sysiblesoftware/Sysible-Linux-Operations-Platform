@@ -1,0 +1,301 @@
+"""`sysiblectl certs [--fix]` — the operator-facing half of the cert audit.
+
+The audit itself is tested in
+test_a_certificate_that_cannot_authenticate_the_fleet_is_found.py; that is where
+the wording and the findings live. THIS file drives the real bash with a fake
+docker on PATH and asserts the things only the CLI can get wrong:
+
+  * it fails with a non-zero status when something is broken, so a cron or a
+    build step can depend on it instead of grepping output,
+  * it checks the two pins that live OUTSIDE the controller container (SLEP's,
+    and this host's own agent) and reports them separately,
+  * `--fix` RE-PINS SLEP after rotating the cert. This is the hole the
+    Regenerate button has always had: rotating a self-signed cert invalidates
+    every pin by design, so fixing the controller breaks SLEP unless the same
+    operation re-pins it. "Fixed one thing, broke another, reported success" is
+    the failure mode this whole feature exists to end,
+  * it refuses clearly when the container is absent or stopped, instead of
+    printing a docker error and a traceback.
+"""
+import os
+import re
+import subprocess
+import textwrap
+
+import pytest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+CTL = os.path.join(os.path.dirname(HERE), "deploy", "sysiblectl")
+
+# Canned controller-side output. The Python tests own what these lines SAY; the
+# shell only has to route them, so the fake emits the real shapes.
+CLEAN = (
+    "INFO\\tcertificate: self-signed, expires 2036-11-29 (3649 day(s) left)\n"
+    "INFO\\t  covers: controller, localhost, 127.0.0.1, 172.16.100.135\n"
+    "OK\\tthe certificate authenticates every address this controller publishes\n"
+    "FINGERPRINT\\tAA:BB\n"
+    "COUNT\\t0"
+)
+BROKEN = (
+    "INFO\\tcertificate: self-signed, expires 2036-11-29 (3649 day(s) left)\n"
+    "INFO\\t  covers: localhost, 127.0.0.1, 172.17.0.4\n"
+    "BAD\\tagent bundles tell hosts to call 172.16.100.135, which this certificate "
+    "does not cover -- every agent will install and then fail the TLS name check\n"
+    "FIX\\treissue the certificate for 172.16.100.135, controller, localhost\n"
+    "FINGERPRINT\\tAA:BB\n"
+    "COUNT\\t1"
+)
+
+FAKE_DOCKER = r"""#!/bin/sh
+printf '%s\n' "$*" >> "$FAKE_LOG"
+case "$1" in
+  inspect)
+    case "$*" in
+      *State.Status*)
+        case "$*" in
+          *slep*) printf '%s\n' "${FAKE_SLEP_STATE:-running}" ;;
+          *)      printf '%s\n' "${FAKE_CTL_STATE:-running}" ;;
+        esac
+        exit 0 ;;
+    esac
+    case "$*" in
+      *slep*) [ "${FAKE_NO_SLEP:-0}" = 1 ] && exit 1 ;;
+      *)      [ "${FAKE_NO_CTL:-0}"  = 1 ] && exit 1 ;;
+    esac
+    exit 0 ;;
+  exec)
+    case "$*" in
+      *cert_health.render*)
+        [ "${FAKE_READ_FAIL:-0}" = 1 ] && { echo 'ModuleNotFoundError: backend' >&2; exit 1; }
+        printf '%b\n' "$FAKE_REPORT"; exit 0 ;;
+      *cert_health.repair*)
+        [ "${FAKE_FIX_FAIL:-0}" = 1 ] && { echo 'Traceback: boom' >&2; exit 1; }
+        printf '%b\n' "${FAKE_FIX_OUT:-fixed\n\n172.16.100.135 controller localhost\n1}"
+        exit 0 ;;
+      *trust_bundle_bytes*)
+        printf '%s\n' "-----BEGIN CERTIFICATE-----"; printf '%s\n' "NEWPEM"
+        printf '%s\n' "-----END CERTIFICATE-----"; exit 0 ;;
+      *set_controller_tls_cert*)
+        cat >> "$FAKE_REPIN_STDIN"
+        [ "${FAKE_REPIN_FAIL:-0}" = 1 ] && { echo 'sqlite3.OperationalError' >&2; exit 1; }
+        printf '%b\n' "${FAKE_REPIN_OUT:-repinned This host (https://172.16.100.135:9000)\ncount 1}"
+        exit 0 ;;
+      *list_controllers*)
+        printf '%b\n' "$FAKE_PINS"; exit 0 ;;
+    esac
+    exit 0 ;;
+esac
+exit 0
+"""
+
+
+@pytest.fixture
+def sandbox(tmp_path):
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    p = bindir / "docker"
+    p.write_text(FAKE_DOCKER)
+    p.chmod(0o755)
+    src = open(CTL, encoding="utf-8").read()
+    lib = re.sub(r'^main "\$@"\s*$', "", src, flags=re.M)
+    libp = tmp_path / "ctl.lib.sh"
+    libp.write_text(lib)
+    return {"bin": str(bindir), "lib": str(libp), "log": str(tmp_path / "docker.log"),
+            "repin": str(tmp_path / "repin.stdin"), "tmp": tmp_path}
+
+
+def run(sandbox, args="", **env):
+    script = f'. "{sandbox["lib"]}"\ncmd_certs {args}\n'
+    e = {
+        # The fakes first, then the real tools bash needs (sed, tr, openssl).
+        "PATH": sandbox["bin"] + ":" + os.environ.get("PATH", "/usr/bin:/bin"),
+        "FAKE_LOG": sandbox["log"],
+        "FAKE_REPIN_STDIN": sandbox["repin"],
+        "FAKE_REPORT": CLEAN,
+        "FAKE_PINS": "",
+        "HOME": os.environ.get("HOME", "/root"),
+        # No agent pin on this host unless a test writes one.
+        "SYSIBLE_AGENT_PIN": str(sandbox["tmp"] / "no-such-pin"),
+    }
+    e.update({k: str(v) for k, v in env.items()})
+    r = subprocess.run(["bash", "-c", script], capture_output=True, text=True,
+                       env=e, timeout=120)
+    return r.returncode, r.stdout, r.stderr
+
+
+def calls(sandbox):
+    try:
+        return open(sandbox["log"], encoding="utf-8").read()
+    except FileNotFoundError:
+        return ""
+
+
+# ------------------------------------------------------------ the happy path
+def test_a_consistent_platform_exits_zero_and_says_so(sandbox):
+    rc, out, err = run(sandbox, FAKE_REPORT=CLEAN)
+    assert rc == 0, err
+    assert "consistent across the platform" in out
+    assert "authenticates every address" in out
+
+
+# -------------------------------------------------------------- the failure
+def test_a_cert_that_cannot_authenticate_the_fleet_fails_the_command(sandbox):
+    rc, out, err = run(sandbox, FAKE_REPORT=BROKEN)
+    assert rc == 1, "a broken cert must be a non-zero exit, not just red text"
+    both = out + err
+    assert "172.16.100.135" in both
+    assert "certs --fix" in both, "it must say how to fix it"
+
+
+def test_it_does_not_fix_anything_unless_asked(sandbox):
+    rc, out, err = run(sandbox, FAKE_REPORT=BROKEN)
+    assert rc == 1
+    assert "cert_health.repair" not in calls(sandbox), "the check must be read-only"
+
+
+# ------------------------------------------------- the pins outside the box
+def test_a_stale_slep_pin_is_found_even_when_the_controller_cert_is_fine(sandbox):
+    """SLEP pins trust-on-first-use. After any rotation its copy is the old cert
+    and every import and VM build through it fails verification -- while the
+    controller's own cert audits perfectly clean."""
+    rc, out, err = run(sandbox, FAKE_REPORT=CLEAN,
+                       FAKE_PINS="Local\thttps://172.16.100.135:9000\tZZ:ZZ")
+    assert rc == 1, "a stale SLEP pin is a broken platform"
+    both = out + err
+    assert "pinned a DIFFERENT certificate" in both
+    assert "Local" in both and "re-pin" in both
+
+
+def test_a_matching_slep_pin_is_reported_ok(sandbox):
+    rc, out, err = run(sandbox, FAKE_REPORT=CLEAN,
+                       FAKE_PINS="Local\thttps://172.16.100.135:9000\tAA:BB")
+    assert rc == 0, err
+    assert "pin matches" in out
+
+
+def test_a_slep_with_no_pin_is_not_called_broken(sandbox):
+    """No pin at all means it verifies against the public CA store — a choice,
+    not a fault. Calling it a problem would make the tool cry wolf."""
+    rc, out, err = run(sandbox, FAKE_REPORT=CLEAN,
+                       FAKE_PINS="Local\thttps://ctl.example:9000\t")
+    assert rc == 0, err
+    assert "no pinned certificate" in out
+
+
+def test_a_stopped_slep_is_skipped_not_reported_as_broken(sandbox):
+    rc, out, err = run(sandbox, FAKE_REPORT=CLEAN, FAKE_SLEP_STATE="exited",
+                       FAKE_PINS="Local\thttps://x:9000\tZZ:ZZ")
+    assert rc == 0, err
+    assert "DIFFERENT certificate" not in out + err
+
+
+def test_this_hosts_own_agent_pin_is_checked(sandbox):
+    """The controller drops out of its own fleet on a rotation. Nothing reported
+    that: the console showed the host as simply 'not seen recently'."""
+    pin = sandbox["tmp"] / "controller.crt"
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                    "-keyout", str(sandbox["tmp"] / "k.pem"), "-out", str(pin),
+                    "-days", "1", "-subj", "/CN=other"],
+                   check=True, capture_output=True)
+    rc, out, err = run(sandbox, FAKE_REPORT=CLEAN, SYSIBLE_AGENT_PIN=str(pin))
+    assert rc == 1
+    both = out + err
+    assert "own agent" in both and "DIFFERENT certificate" in both
+
+
+# ------------------------------------------------------------------- --fix
+def test_fix_reissues_and_then_repins_slep(sandbox):
+    """The whole point. Rotating the cert and stopping there is what left SLEP
+    unable to reach the controller it had just 'fixed'."""
+    rc, out, err = run(sandbox, "--fix", FAKE_REPORT=BROKEN,
+                       FAKE_PINS="Local\thttps://172.16.100.135:9000\tAA:BB")
+    assert rc == 0, err
+    log = calls(sandbox)
+    assert "cert_health.repair" in log
+    assert "set_controller_tls_cert" in log, "SLEP was not re-pinned"
+    assert "NEWPEM" in open(sandbox["repin"], encoding="utf-8").read(), \
+        "SLEP was re-pinned with something other than the new certificate"
+    assert "re-pinned SLEP" in out
+    assert "reissued" in out
+
+
+def test_fix_repins_slep_even_when_its_pin_matched_before(sandbox):
+    """A pin that matched a second ago is stale the instant the cert rotates.
+    'Only re-pin what was already wrong' leaves a working SLEP broken."""
+    rc, out, err = run(sandbox, "--fix", FAKE_REPORT=CLEAN,
+                       FAKE_PINS="Local\thttps://172.16.100.135:9000\tAA:BB",
+                       FAKE_FIX_OUT="fixed\n\n172.16.100.135\n1")
+    # Nothing was wrong, so there is nothing to fix and it exits early...
+    assert rc == 0
+    # ...but when there IS a repair, the re-pin is unconditional:
+    rc, out, err = run(sandbox, "--fix", FAKE_REPORT=BROKEN,
+                       FAKE_PINS="Local\thttps://172.16.100.135:9000\tAA:BB")
+    assert rc == 0, err
+    assert "set_controller_tls_cert" in calls(sandbox)
+
+
+def test_fix_says_remote_agents_still_need_the_new_cert(sandbox):
+    """A self-signed rotation invalidates every remote pin. Not saying so is how
+    'the fix broke my whole fleet' happens."""
+    rc, out, err = run(sandbox, "--fix", FAKE_REPORT=BROKEN)
+    assert rc == 0, err
+    both = out + err
+    assert "Remote agents" in both or "remote agents" in both
+    assert "agent bundle" in both
+
+
+def test_fix_reports_a_refusal_instead_of_claiming_success(sandbox):
+    rc, out, err = run(sandbox, "--fix", FAKE_REPORT=BROKEN,
+                       FAKE_FIX_OUT="refused\na custom (PKI) certificate is installed\n\n0")
+    assert rc == 1
+    assert "PKI" in out + err
+    assert "Done" not in out
+
+
+def test_fix_fails_loudly_when_the_repair_itself_errors(sandbox):
+    rc, out, err = run(sandbox, "--fix", FAKE_REPORT=BROKEN, FAKE_FIX_FAIL="1")
+    assert rc == 1
+    assert "repair failed" in err
+    assert "Traceback: boom" in err, "the real error must be shown, not swallowed"
+
+
+def test_a_failed_repin_warns_but_does_not_hide_the_successful_reissue(sandbox):
+    rc, out, err = run(sandbox, "--fix", FAKE_REPORT=BROKEN, FAKE_REPIN_FAIL="1",
+                       FAKE_PINS="Local\thttps://x:9000\tAA:BB")
+    assert "reissued" in out
+    assert "could not re-pin SLEP" in err
+    assert "reconnect" in err, "it must say how to re-pin by hand"
+
+
+# --------------------------------------------------------- refusing clearly
+def test_an_absent_controller_container_is_explained_not_a_docker_error(sandbox):
+    rc, out, err = run(sandbox, FAKE_NO_CTL="1")
+    assert rc == 1
+    assert "no Controller container" in err
+    assert "controller start" in err
+
+
+def test_a_stopped_controller_is_explained(sandbox):
+    rc, out, err = run(sandbox, FAKE_CTL_STATE="exited")
+    assert rc == 1
+    assert "exited" in err and "running" in err
+    assert "cert_health.render" not in calls(sandbox)
+
+
+def test_a_container_that_cannot_run_the_audit_shows_the_real_error(sandbox):
+    rc, out, err = run(sandbox, FAKE_READ_FAIL="1")
+    assert rc == 1
+    assert "ModuleNotFoundError" in err, "the cause must not be swallowed"
+
+
+def test_an_unknown_option_is_refused(sandbox):
+    rc, out, err = run(sandbox, "--force")
+    assert rc == 1
+    assert "--fix" in err
+
+
+def test_help_explains_fix_without_touching_anything(sandbox):
+    rc, out, err = run(sandbox, "--help")
+    assert rc == 0, err
+    assert "--fix" in out and "self-signed" in out.lower()
+    assert calls(sandbox) == "", "--help must not call docker"
