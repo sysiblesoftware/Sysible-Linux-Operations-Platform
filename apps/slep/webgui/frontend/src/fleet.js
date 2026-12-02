@@ -59,15 +59,22 @@ export const aggStatus = (rs) => rs.some((r) => r.status === 'error') ? 'error'
     : rs.some((r) => r.status === 'in-progress') ? 'in-progress' : 'planned'
 
 // --------------------------------------------------------------- terraform
-// Group a Terraform model's resources into machines. A resource address is
-// <type>.<role>[_<group>][N]; key by the optional GROUP slug + index so several VM
-// groups (vm_ubuntu[0] and vm_arch[0]) stay separate machines instead of
-// collapsing on the shared index [0]. The rest (base volumes, networks) is shared
-// infrastructure and is not a machine.
+// A resource belongs to a machine when its address carries an INDEX: an address is
+// <type>.<role>[_<group>][N]. ONE definition, read by both machinesOf and sharedOf
+// below, because they partition the same set and must agree on the cut. They were
+// once computed together in the view and a refactor moved only the machine half
+// here -- the other half kept rendering from a variable that no longer existed,
+// and every Terraform step with resources threw "loose is not defined".
+const MACHINE_ADDR = /\.[a-z0-9]+(?:_([a-z0-9_-]+))?\[(\d+)\]\s*$/i
+
+// Group a Terraform model's resources into machines. Key by the optional GROUP slug
+// + index so several VM groups (vm_ubuntu[0] and vm_arch[0]) stay separate machines
+// instead of collapsing on the shared index [0]. The rest (base volumes, networks)
+// is shared infrastructure and is not a machine -- see sharedOf.
 export function machinesOf(model) {
   const machines = {}
   for (const [addr, r] of Object.entries((model && model.resources) || {})) {
-    const m = addr.match(/\.[a-z0-9]+(?:_([a-z0-9_-]+))?\[(\d+)\]\s*$/i)
+    const m = addr.match(MACHINE_ADDR)
     if (!m) continue
     const group = m[1] || '', idx = Number(m[2])
     const k = group ? `${group}#${idx}` : String(idx)
@@ -84,6 +91,17 @@ export function machinesOf(model) {
       name: (m.comps.find((c) => c.kind === 'machine') || {}).name
         || (m.comps.find((c) => c.name) || {}).name || '',
     }))
+}
+
+// The complement of machinesOf: everything that is NOT part of a machine -- base
+// images, networks, storage pools, resource groups. TerraformViz lists these under
+// "Shared infrastructure". Sorted by address so the panel does not reshuffle itself
+// between polls while a run is in flight.
+export function sharedOf(model) {
+  return Object.entries((model && model.resources) || {})
+    .filter(([addr]) => !MACHINE_ADDR.test(addr))
+    .map(([addr, r]) => ({ addr, kind: compKind(addr), ...r }))
+    .sort((a, b) => a.addr.localeCompare(b.addr))
 }
 
 export const machineLabel = (m) =>

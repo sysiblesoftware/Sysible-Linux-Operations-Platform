@@ -1,7 +1,7 @@
 import { CopyButton } from '../ui.jsx'
 import React, { useState, useMemo } from 'react'
 import {
-  TF_COLOR, compKind, machinesOf, machineLabel, isDestroy as isTeardown,
+  TF_COLOR, compKind, machinesOf, machineLabel, sharedOf, isDestroy as isTeardown,
   runGrid, HOLLOW,
 } from '../fleet.js'
 
@@ -308,6 +308,7 @@ function TerraformViz({ model }) {
   // The machines, grouped by fleet.js so the shared graph above and this grid
   // below can never disagree about what a machine is or what it is called.
   const mlist = machinesOf(model)
+  const shared = sharedOf(model)
   const mlabel = machineLabel
   const compOrder = { disk: 0, 'cloud-init': 1, NIC: 2, machine: 3 }
   const sortComps = (cs) => [...cs].sort((a, b) => (compOrder[a.kind] ?? 5) - (compOrder[b.kind] ?? 5))
@@ -362,11 +363,11 @@ function TerraformViz({ model }) {
               })}
             </div>
 
-            {loose.length > 0 && (
+            {shared.length > 0 && (
               <>
                 <div className="pane-title" style={{ marginTop: 10 }}>Shared infrastructure</div>
                 <div className="viz-grid">
-                  {loose.map((r) => (
+                  {shared.map((r) => (
                     <div key={r.addr} className="viz-host" style={{ borderLeft: `3px solid ${TF_STATUS_COLOR[r.status]}` }}>
                       <div className="row" style={{ justifyContent: 'space-between' }}>
                         <b className="mono" style={{ fontSize: 12 }}>{r.kind}</b>
