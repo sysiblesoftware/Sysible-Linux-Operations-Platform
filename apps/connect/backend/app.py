@@ -164,6 +164,29 @@ _SSO_SECRET = os.getenv("SYSIBLE_SSO_SHARED_SECRET", "")
 # source, so this floor is only ever consulted when a gateway identity is present.
 _PRIVILEGED_ROLES = {"superuser", "operator"}
 
+# TERMINAL IDLE TIMEOUT.
+#
+# A terminal here is a root shell on this host, and the identity behind it is
+# checked exactly ONCE, on the upgrade. Nothing re-checked it afterwards, and
+# nothing ever closed the session: an abandoned tab held a root PTY open for the
+# life of the container, and a shell opened before an operator was deprovisioned
+# -- or before they signed out of SLOP -- kept working indefinitely.
+#
+# "Idle" deliberately means NO TRAFFIC IN EITHER DIRECTION. A long build the
+# operator is watching produces output without any input, and closing that would
+# be a bug dressed as hardening. Only a session where nothing has happened at
+# all is reaped.
+#
+# 30 minutes by default; 0 disables it for an operator who wants the old
+# behaviour.
+try:
+    _TERMINAL_IDLE_SECONDS = int(
+        os.getenv("SYSIBLE_CONNECT_TERMINAL_IDLE_SECONDS", "1800") or 0)
+except ValueError:
+    _TERMINAL_IDLE_SECONDS = 1800
+if _TERMINAL_IDLE_SECONDS < 0:
+    _TERMINAL_IDLE_SECONDS = 0
+
 # Origin check for the terminal websocket (defeats cross-site WebSocket hijacking:
 # a browser cannot forge Origin, so refusing a foreign one stops another site from
 # opening this PTY over the victim's ambient session).
@@ -822,8 +845,35 @@ async def terminal_ws(ws: WebSocket):
         await ws.close()
         return
 
+    # SAY WHICH SHELL THIS IS, before the first prompt.
+    #
+    # LocalSession.banner() exists precisely because a host shell and a container
+    # shell are indistinguishable once you are sitting in one -- that ambiguity is
+    # the whole of test_the_local_shell_is_the_host.py. Nothing had ever called
+    # it: the function was written, tested by `assert "def banner" in TERMINALS`
+    # (which passes with it unreachable), and dead. So the degraded fallback was
+    # silent after all, which is the exact bug the banner was added to end.
+    #
+    # Only LocalSession has one; an SSH or Controller-proxied session lands on a
+    # host whose identity was never in doubt.
+    intro = b""
+    try:
+        if hasattr(sess, "banner"):
+            intro = sess.banner() or b""
+    except Exception:  # noqa: BLE001 - a missing banner must not cost a shell
+        intro = b""
+    if intro:
+        await ws.send_json({"t": "o", "d": intro.decode("utf-8", "replace")})
+
     loop = asyncio.get_running_loop()
     queue: asyncio.Queue = asyncio.Queue()
+
+    # Last traffic in EITHER direction, for the idle watchdog below.
+    last_activity = time.monotonic()
+
+    def touch():
+        nonlocal last_activity
+        last_activity = time.monotonic()
 
     def reader():
         while True:
@@ -840,17 +890,59 @@ async def terminal_ws(ws: WebSocket):
             if data is None:
                 await ws.send_json({"t": "exit"})
                 return
+            touch()          # output counts: a watched build is not idle
             await ws.send_json({"t": "o", "d": data.decode("utf-8", "replace")})
 
+    async def idle_watchdog():
+        """Close a session where nothing has happened in either direction."""
+        if _TERMINAL_IDLE_SECONDS <= 0:
+            return
+        tick = min(30.0, max(1.0, _TERMINAL_IDLE_SECONDS / 4.0))
+        while True:
+            await asyncio.sleep(tick)
+            if time.monotonic() - last_activity < _TERMINAL_IDLE_SECONDS:
+                continue
+            mins = _TERMINAL_IDLE_SECONDS // 60
+            audit.log(who, "terminal_idle_timeout",
+                      ws.query_params.get("host", "") or kind,
+                      f"idle {_TERMINAL_IDLE_SECONDS}s")
+            try:
+                await ws.send_json(
+                    {"t": "error",
+                     "d": f"Session closed after {mins} minute(s) idle. "
+                          "Open a new terminal to continue."})
+            except Exception:  # noqa: BLE001 - already gone
+                pass
+            # Closing makes the receive below raise, so the `finally` runs and
+            # the shell is torn down with the session rather than left behind.
+            try:
+                await ws.close(code=4408, reason="idle timeout")
+            except Exception:  # noqa: BLE001
+                pass
+            return
+
     out_task = asyncio.create_task(pump_out())
+    idle_task = asyncio.create_task(idle_watchdog())
     try:
         while True:
-            msg = await ws.receive_json()
+            try:
+                msg = await ws.receive_json()
+            except (ValueError, UnicodeDecodeError):
+                # A frame that is not JSON. The client can send one by accident
+                # or on purpose; either way a junk frame must not tear down a
+                # working root shell. Not counted as activity.
+                continue
+            if not isinstance(msg, dict):
+                continue
+            touch()
             mt = msg.get("t")
             if mt == "i":
                 sess.write(str(msg.get("d", "")).encode())
             elif mt == "r":
-                sess.resize(int(msg.get("cols", 80)), int(msg.get("rows", 24)))
+                try:
+                    sess.resize(int(msg.get("cols", 80)), int(msg.get("rows", 24)))
+                except (TypeError, ValueError):
+                    pass          # a bad geometry is not worth a dead terminal
             elif mt == "sudo":
                 # "Send sudo password". The browser sends only this signal; the
                 # password is read from the vault HERE and written straight into
@@ -872,6 +964,7 @@ async def terminal_ws(ws: WebSocket):
     finally:
         sess.close()
         out_task.cancel()
+        idle_task.cancel()
 
 
 # --------------------------------------------------------------------- SPA
