@@ -1534,7 +1534,7 @@ def _page(title: str, body: str, wide: bool = False, xl: bool = False) -> str:
         # textContent used to.
         f"<button class=theme-btn id=theme title='Toggle light / dark' aria-label='Toggle theme'>"
         f"<svg class=i-sun viewBox='0 0 24 24' fill=none stroke=currentColor stroke-width=2"
-        f" stroke-linecap=round aria-hidden=true><circle cx=12 cy=12 r=4.2/>"
+        f" stroke-linecap=round aria-hidden=true><circle cx=12 cy=12 r='4.2'/>"
         f"<path d='M12 2.2v2.6M12 19.2v2.6M2.2 12h2.6M19.2 12h2.6M5.1 5.1l1.8 1.8"
         f"M17.1 17.1l1.8 1.8M18.9 5.1l-1.8 1.8M6.9 17.1l-1.8 1.8'/></svg>"
         f"<svg class=i-moon viewBox='0 0 24 24' fill=none stroke=currentColor stroke-width=2"
