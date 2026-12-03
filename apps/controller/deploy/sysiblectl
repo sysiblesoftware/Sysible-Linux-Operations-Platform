@@ -3075,23 +3075,82 @@ EOF
   # Unconditional: the rotation just made every pin stale, including one that
   # matched a moment ago. "Only if it was already wrong" would leave a working
   # SLEP broken by the fix.
-  if docker inspect "$slepc" >/dev/null 2>&1; then
-    local pem=""
-    if pem="$(docker exec "$ctlc" python -c '
+  # Read the new anchor ONCE, up front. It was read inside the SLEP branch, so a
+  # stack without SLEP skipped it -- and with it the verification below, which is
+  # the one check that matters whether or not SLEP exists.
+  local pem=""
+  pem="$(docker exec "$ctlc" python -c '
 import sys
 sys.path.insert(0, "/app")
 from backend import tls_manager
 sys.stdout.write(tls_manager.trust_bundle_bytes().decode())
-' 2>/dev/null)" && [[ -n "$pem" ]]; then
-      local rep=""
-      if rep="$(printf '%s' "$pem" | docker exec -i "$slepc" python -c "$_SLEP_REPIN_PY" 2>&1)"; then
-        printf '%s\n' "$rep" | sed -n 's/^repinned /  re-pinned SLEP: /p'
-        local n; n="$(printf '%s\n' "$rep" | sed -n 's/^count //p')"
-        [[ "${n:-0}" == "0" ]] && printf '  SLEP had nothing to re-pin\n'
-      else
-        _warn "  could not re-pin SLEP automatically — open its Controller"
-        _warn "    connection and reconnect it to capture the new certificate."
-      fi
+' 2>/dev/null)" || pem=""
+
+  if docker inspect "$slepc" >/dev/null 2>&1 && [[ -n "$pem" ]]; then
+    local rep=""
+    if rep="$(printf '%s' "$pem" | docker exec -i "$slepc" python -c "$_SLEP_REPIN_PY" 2>&1)"; then
+      printf '%s\n' "$rep" | sed -n 's/^repinned /  re-pinned SLEP: /p'
+      local n; n="$(printf '%s\n' "$rep" | sed -n 's/^count //p')"
+      [[ "${n:-0}" == "0" ]] && printf '  SLEP had nothing to re-pin\n'
+    else
+      _warn "  could not re-pin SLEP automatically — open its Controller"
+      _warn "    connection and reconnect it to capture the new certificate."
+    fi
+  fi
+
+  # VERIFY THAT THE CONTROLLER IS ACTUALLY SERVING IT.
+  #
+  # "the Controller is restarting to serve it" was asserted and never checked.
+  # restart_backend() runs in a daemon thread and swallows every failure: in a
+  # container it calls `supervisorctl restart backend` and, if that does not
+  # work, falls through to systemd paths that do not exist there and returns
+  # silently. So a reissue could leave new files on disk and the OLD certificate
+  # on the wire, while this command printed Done.
+  #
+  # That is not theoretical. It stranded a fleet: SLEP was re-pinned to the new
+  # cert (read from the FILE, correctly), the agents re-fetched what was being
+  # SERVED and got the old one unchanged, and enrolment then failed 0/4 with
+  # "the TLS certificate ... no longer matches the one SLEP pinned" -- a
+  # mismatch this command had created and reported as success.
+  #
+  # So: compare the fingerprint on the wire with the one on disk, and wait a
+  # little, because a restart is not instant.
+  local want="" got="" i=0
+  # `|| want=""`: under `set -e` a failing pipeline in an assignment aborts the
+  # function, and openssl exits non-zero on empty input -- so an unreadable or
+  # missing anchor would kill the command instead of skipping a probe.
+  want="$(printf '%s' "$pem" | openssl x509 -noout -fingerprint -sha256 2>/dev/null | tr -d ' ')" || want=""
+  if [[ -n "$want" ]]; then
+    local hostport="127.0.0.1:${SYSIBLE_CONTROLLER_PORT:-9000}"
+    # A restart is not instant, so poll. Overridable because 20 seconds is the
+    # right wait for an operator and the wrong one for a test suite.
+    local tries="${SYSIBLE_CERT_VERIFY_TRIES:-20}"
+    for ((i = 0; i < tries; i++)); do
+      got="$(docker exec "$ctlc" sh -c "echo | openssl s_client -connect $hostport 2>/dev/null \
+             | openssl x509 -noout -fingerprint -sha256 2>/dev/null" | tr -d ' ')" || got=""
+      [[ -n "$got" && "$got" == "$want" ]] && break
+      # Explicit `if` rather than `[[ ... ]] && sleep 1`: the latter is the last
+      # command in the loop body and its exit status is visible to `set -e`.
+      if [[ $((i + 1)) -lt $tries ]]; then sleep 1; fi
+    done
+    if [[ -z "$got" ]]; then
+      # The probe itself did not run -- no openssl in the image, docker exec
+      # refused, whatever. That is NOT evidence the cert is wrong, and failing
+      # closed here would break a working stack over a missing tool. Say that the
+      # one thing worth checking could not be checked.
+      _warn "  could not verify what the Controller is serving (the probe did not run)"
+      _warn "    check it by hand:  openssl s_client -connect <host>:9000 </dev/null"
+    elif [[ "$got" == "$want" ]]; then
+      _ok "  verified: the Controller is now SERVING the new certificate"
+    else
+      echo
+      _err "the Controller is STILL SERVING THE OLD CERTIFICATE."
+      _err "  The new one is on disk and SLEP has been re-pinned to it, so they"
+      _err "  disagree until the Controller actually restarts. Enrolment and"
+      _err "  every SLEP call will fail with a certificate mismatch until then."
+      _err "  Restart it and re-run this command:"
+      _err "    docker restart $ctlc && $(basename "$0") certs"
+      exit 1
     fi
   fi
 

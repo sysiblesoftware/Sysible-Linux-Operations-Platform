@@ -18,8 +18,10 @@ docker on PATH and asserts the things only the CLI can get wrong:
     printing a docker error and a traceback.
 """
 import os
+import functools
 import re
 import subprocess
+import tempfile
 import textwrap
 
 import pytest
@@ -73,8 +75,13 @@ case "$1" in
         printf '%b\n' "${FAKE_FIX_OUT:-fixed\n\n172.16.100.135 controller localhost\n1}"
         exit 0 ;;
       *trust_bundle_bytes*)
-        printf '%s\n' "-----BEGIN CERTIFICATE-----"; printf '%s\n' "NEWPEM"
-        printf '%s\n' "-----END CERTIFICATE-----"; exit 0 ;;
+        cat "$FAKE_NEW_PEM"; exit 0 ;;
+      *s_client*)
+        # What the Controller is SERVING. `none` = the probe could not run.
+        [ "${FAKE_SERVED_PEM:-}" = "none" ] && exit 0
+        openssl x509 -noout -fingerprint -sha256 \
+          -in "${FAKE_SERVED_PEM:-$FAKE_NEW_PEM}" 2>/dev/null
+        exit 0 ;;
       *set_controller_tls_cert*)
         cat >> "$FAKE_REPIN_STDIN"
         [ "${FAKE_REPIN_FAIL:-0}" = 1 ] && { echo 'sqlite3.OperationalError' >&2; exit 1; }
@@ -87,6 +94,28 @@ case "$1" in
 esac
 exit 0
 """
+
+
+@functools.lru_cache(maxsize=1)
+def _pems():
+    """A real NEW cert and a real OLD one, written once for the whole module.
+
+    They have to be genuine X.509: the command reads the anchor off disk and
+    fingerprints it with openssl, so a placeholder string makes `want` empty and
+    the verification quietly does not happen -- which is how this file passed
+    before the probe existed at all.
+    """
+    d = tempfile.mkdtemp(prefix="certs-test-")
+    out = []
+    for name in ("new", "old"):
+        pem = os.path.join(d, name + ".pem")
+        subprocess.run(
+            ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+             "-keyout", os.path.join(d, name + ".key"), "-out", pem,
+             "-days", "1", "-subj", "/CN=controller-" + name],
+            check=True, capture_output=True, timeout=120)
+        out.append(pem)
+    return tuple(out)
 
 
 @pytest.fixture
@@ -113,6 +142,9 @@ def run(sandbox, args="", **env):
         "FAKE_REPIN_STDIN": sandbox["repin"],
         "FAKE_REPORT": CLEAN,
         "FAKE_PINS": "",
+        "FAKE_NEW_PEM": _pems()[0],
+        # Don't make every other test in this file wait out the retry loop.
+        "SYSIBLE_CERT_VERIFY_TRIES": "1",
         "HOME": os.environ.get("HOME", "/root"),
         # No agent pin on this host unless a test writes one.
         "SYSIBLE_AGENT_PIN": str(sandbox["tmp"] / "no-such-pin"),
@@ -213,7 +245,8 @@ def test_fix_reissues_and_then_repins_slep(sandbox):
     log = calls(sandbox)
     assert "cert_health.repair" in log
     assert "set_controller_tls_cert" in log, "SLEP was not re-pinned"
-    assert "NEWPEM" in open(sandbox["repin"], encoding="utf-8").read(), \
+    sent = open(sandbox["repin"], encoding="utf-8").read()
+    assert sent.strip() == open(_pems()[0], encoding="utf-8").read().strip(), \
         "SLEP was re-pinned with something other than the new certificate"
     assert "re-pinned SLEP" in out
     assert "reissued" in out
@@ -265,6 +298,62 @@ def test_a_failed_repin_warns_but_does_not_hide_the_successful_reissue(sandbox):
     assert "reissued" in out
     assert "could not re-pin SLEP" in err
     assert "reconnect" in err, "it must say how to re-pin by hand"
+
+
+# ------------------------------- is the new cert actually ON THE WIRE? ------
+#
+# The reissue writes new files and asks the backend to restart. restart_backend()
+# runs in a daemon thread and swallows every failure, so "the Controller is
+# restarting to serve it" was a sentence, not a check. When it silently did not
+# work, this command re-pinned SLEP to the NEW cert while the Controller kept
+# serving the OLD one, and then printed Done -- and a four-host enrolment failed
+# 0/4 on a certificate mismatch this command had created.
+def test_fix_verifies_the_cert_it_pinned_is_the_one_being_served(sandbox):
+    rc, out, err = run(sandbox, "--fix", FAKE_REPORT=BROKEN)
+    assert rc == 0, err
+    assert "verified" in out.lower(), "success must be verified, not assumed"
+    assert "SERVING the new certificate" in out
+    assert "s_client" in calls(sandbox), "it must actually look at the wire"
+
+
+def test_a_controller_still_serving_the_old_cert_is_a_failure(sandbox):
+    old = _pems()[1]
+    rc, out, err = run(sandbox, "--fix", FAKE_REPORT=BROKEN, FAKE_SERVED_PEM=old)
+    both = out + err
+    assert rc == 1, "pinning SLEP to a cert nobody serves is not success"
+    assert "STILL SERVING THE OLD CERTIFICATE" in both
+    assert "docker restart" in both, "it must say how to recover"
+    assert "Done." not in both, "it must not also claim to be finished"
+
+
+def test_the_wire_is_checked_even_when_there_is_no_slep(sandbox):
+    # Regression: the new anchor was read inside the SLEP branch, so a stack
+    # without SLEP skipped the read -- and with it the one check that matters
+    # whether or not SLEP exists.
+    old = _pems()[1]
+    rc, out, err = run(sandbox, "--fix", FAKE_REPORT=BROKEN,
+                       FAKE_NO_SLEP="1", FAKE_SERVED_PEM=old)
+    assert rc == 1, "a stale cert is stale with or without SLEP installed"
+    assert "STILL SERVING THE OLD CERTIFICATE" in out + err
+
+
+def test_a_probe_that_cannot_run_is_not_reported_as_verified(sandbox):
+    # No openssl in the image, docker exec refused, whatever. That is not
+    # evidence the cert is wrong, so it must not fail the command -- but it must
+    # not be dressed up as a verified success either.
+    rc, out, err = run(sandbox, "--fix", FAKE_REPORT=BROKEN, FAKE_SERVED_PEM="none")
+    both = out + err
+    assert rc == 0, err
+    assert "could not verify" in both
+    assert "SERVING the new certificate" not in both
+    assert "s_client" in both, "it must say how to check by hand"
+
+
+def test_the_retry_budget_is_twenty_seconds_by_default(sandbox):
+    # The tests run with one attempt. An operator gets a real restart's worth of
+    # grace, or the verification would fail every honest fix.
+    src = open(CTL, encoding="utf-8").read()
+    assert "SYSIBLE_CERT_VERIFY_TRIES:-20" in src
 
 
 # --------------------------------------------------------- refusing clearly
