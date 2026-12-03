@@ -583,7 +583,18 @@ def _fleet(cfg: dict) -> tuple[dict, list, list]:
     notes = []
     r = _request(cfg, "GET", "/remote/hosts")
     if r.status_code != 200:
-        raise ControllerError(f"Could not list Controller hosts (HTTP {r.status_code}).")
+        # 401/403 here is almost always the stored key, not the Controller: Connect
+        # keeps its own copy from when it was attached and never re-exchanges it, so
+        # a Controller whose data volume was recreated mints a new machine key and
+        # Connect is left holding one that no longer exists. Nothing self-heals, and
+        # "Could not list Controller hosts (HTTP 401)" told nobody that reconnecting
+        # is the fix.
+        extra = ("" if r.status_code not in (401, 403) else
+                 " The Controller rejected the key Connect saved when it was"
+                 " attached — disconnect and reconnect the Controller to exchange"
+                 " a current one.")
+        raise ControllerError(
+            f"Could not list Controller hosts (HTTP {r.status_code}).{extra}")
     try:
         ssh_hosts = r.json()
     except ValueError:

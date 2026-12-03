@@ -122,6 +122,28 @@ def test_a_skipped_name_is_counted_and_explained(monkeypatch, cfg):
     assert any("skipped" in n.lower() for n in out["notes"])
 
 
+def test_a_rejected_stored_key_says_to_reconnect(monkeypatch, cfg):
+    """Connect never re-exchanges the key it saved when it was attached.
+
+    Recreate the Controller's data volume and it mints a new machine key; Connect
+    is then holding one that no longer exists, nothing self-heals, and the old
+    message -- "Could not list Controller hosts (HTTP 401)." -- named neither the
+    cause nor the cure.
+    """
+    _routes(monkeypatch, _Resp(401), _Resp(200, {"agents": []}))
+    with pytest.raises(controller.ControllerError) as e:
+        controller.sync()
+    assert "reconnect" in str(e.value).lower(), f"no route forward: {e.value}"
+
+
+def test_a_server_error_is_not_blamed_on_the_key(monkeypatch, cfg):
+    _routes(monkeypatch, _Resp(503), _Resp(200, {"agents": []}))
+    with pytest.raises(controller.ControllerError) as e:
+        controller.sync()
+    assert "reconnect" not in str(e.value).lower(), \
+        f"a 503 sent the operator to re-enter credentials: {e.value}"
+
+
 def test_the_hosts_call_still_raises(monkeypatch, cfg):
     # /remote/hosts failing is fatal to the whole sync and always was -- that
     # behaviour must not be loosened into a note.
