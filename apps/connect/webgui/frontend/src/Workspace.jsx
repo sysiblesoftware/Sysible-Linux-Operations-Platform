@@ -347,7 +347,26 @@ export default function Workspace({ me, onLogout }) {
             <button className="side-add" title="Add host" onClick={() => setAdding(true)}>＋</button>
           </span>
         </div>
-        {hosts.length === 0 && <div className="side-empty">No hosts yet.</div>}
+        {/* "No hosts yet." on its own was a dead end. The Controller's fleet is
+            imported ONCE, when the Controller is connected, and never again -- so
+            anyone who enrols hosts after connecting (which is the normal order)
+            sits here with a green Controller, five reporting agents on the other
+            screen, and nothing. Reported exactly that way. The sync button exists,
+            but it is up in the CONTROLLER section under a glyph that reads as
+            "refresh the connection", while the two buttons in THIS section ping
+            and add. So the empty state now says why it is empty and offers the
+            one action that fills it. */}
+        {hosts.length === 0 && (ctrl.connected
+          ? <div className="side-empty">
+              The Controller's hosts are not imported automatically.
+              <button className="side-empty-do" disabled={syncing} onClick={syncController}>
+                {syncing ? 'Syncing…' : 'Sync hosts from the Controller'}
+              </button>
+            </div>
+          : <div className="side-empty">
+              No hosts yet. Connect a Controller above to import its fleet, or add
+              one by hand with ＋.
+            </div>)}
         {hosts.length > FILTER_HOSTS_FROM && (
           <input className="side-filter" type="search" value={hostFilter}
             placeholder="Filter hosts or environments…"
