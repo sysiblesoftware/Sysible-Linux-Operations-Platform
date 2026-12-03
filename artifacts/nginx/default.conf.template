@@ -1,0 +1,121 @@
+# Cloud images and Sysible Server images over HTTP: cache what is upstream's,
+# serve what is ours.
+#
+# A TEMPLATE, not a conf: nginx cannot read the environment, and the cache size
+# has to be a knob rather than a constant. The official image runs envsubst over
+# /etc/nginx/templates/*.template at startup -- but by default that substitutes
+# EVERY ${...} and $... it recognises, which would eat $slice_range,
+# $upstream_cache_status and $upstream_http_location and leave a conf that fails
+# to load. NGINX_ENVSUBST_FILTER=^SYSIBLE_ in the compose file restricts it to
+# our own names, which is why nginx's own variables below survive.
+#
+# WHY SLICING. These are 700MB-and-up files, and a plain proxy_cache stores a
+# response only once it has the WHOLE body — so an interrupted download caches
+# nothing and a Range request (terraform and curl both resume) is a straight
+# miss. `slice` cuts each object into fixed pieces that cache independently, so a
+# resumed transfer re-fetches one slice instead of the file, and $slice_range is
+# therefore part of the cache key: leave it out and every range collapses onto
+# one entry holding the wrong bytes.
+proxy_cache_path /var/cache/nginx/artifacts
+                 levels=1:2
+                 keys_zone=artifacts:100m
+                 inactive=90d
+                 max_size=${SYSIBLE_ARTIFACTS_CACHE_MAX_SIZE}
+                 use_temp_path=off;
+
+# Shared by every upstream location below.
+proxy_cache          artifacts;
+proxy_cache_key      "$scheme$request_method$host$uri$is_args$args$slice_range";
+proxy_cache_valid    200 206 90d;
+proxy_cache_valid    404 1m;
+proxy_cache_lock     on;
+proxy_cache_lock_timeout 1h;
+# Serve the copy we have while revalidating, and keep serving it if upstream is
+# down or erroring. The whole point is to stop depending on upstream being up.
+proxy_cache_use_stale error timeout updating http_500 http_502 http_503 http_504;
+proxy_cache_revalidate on;
+slice                16m;
+proxy_http_version   1.1;
+proxy_set_header     Range $slice_range;
+proxy_set_header     Connection "";
+proxy_ssl_server_name on;
+proxy_max_temp_file_size 0;
+add_header           X-Sysible-Cache $upstream_cache_status always;
+
+server {
+    listen 80;
+    server_name _;
+
+    # A client asking for a 700MB file over a slow link should not be cut off.
+    proxy_read_timeout 300s;
+    proxy_send_timeout 300s;
+
+    location = / {
+        default_type text/plain;
+        return 200 "Sysible Artifacts\n\nUpstream (cached):\n  /ubuntu/  /arch/  /rocky/  /fedora/  /opensuse/  /hashicorp/\nFirst-party:\n  /local/\n\nContainer images: see README.md (ports 5000 pull-through, 5001 local).\n";
+    }
+
+    # --- first-party: the only copy of something we built --------------------
+    # Never proxied, never evicted, and browsable so you can see what exists.
+    location /local/ {
+        alias /srv/local/;
+        autoindex on;
+        autoindex_exact_size off;
+        # A qcow2 is not a download the browser should try to interpret.
+        types { }
+        default_type application/octet-stream;
+        proxy_cache off;
+    }
+
+    # --- upstreams that serve the bytes themselves ---------------------------
+    # These answer directly, so slicing and caching work as written above.
+    location /ubuntu/ {
+        proxy_pass https://cloud-images.ubuntu.com/;
+    }
+    location /arch/ {
+        proxy_pass https://geo.mirror.pkgbuild.com/images/;
+    }
+    location /hashicorp/ {
+        proxy_pass https://releases.hashicorp.com/;
+    }
+
+    # --- upstreams that REDIRECT to a mirror ---------------------------------
+    # download.rockylinux.org, download.fedoraproject.org and
+    # download.opensuse.org are mirror redirectors: they answer 302 with a
+    # Location on some mirror. proxy_pass does NOT follow a redirect, it hands it
+    # to the client — which then fetches from the mirror DIRECTLY and never
+    # touches this cache. The symptom is a cache that appears to work and never
+    # fills, so it is worth the extra five lines.
+    #
+    # Caveat, deliberately not hidden: the followed request is cached under the
+    # MIRROR's URL, so two clients sent to different mirrors cache the same image
+    # twice. If that matters, name one concrete mirror here instead of the
+    # redirector and the caveat goes away with it.
+    location /rocky/ {
+        proxy_pass https://download.rockylinux.org/pub/rocky/;
+        proxy_intercept_errors on;
+        error_page 301 302 307 308 = @follow_mirror;
+    }
+    location /fedora/ {
+        proxy_pass https://download.fedoraproject.org/pub/fedora/linux/;
+        proxy_intercept_errors on;
+        error_page 301 302 307 308 = @follow_mirror;
+    }
+    location /opensuse/ {
+        proxy_pass https://download.opensuse.org/;
+        proxy_intercept_errors on;
+        error_page 301 302 307 308 = @follow_mirror;
+    }
+
+    location @follow_mirror {
+        internal;
+        # A resolver is REQUIRED here and nowhere else in this file: proxy_pass
+        # with a literal URL is resolved once at startup, but a variable target
+        # is resolved per request and nginx will not use the system resolver for
+        # it. Without this line the redirect fails with "no resolver defined".
+        resolver 1.1.1.1 9.9.9.9 ipv6=off valid=300s;
+        resolver_timeout 5s;
+        set $mirror $upstream_http_location;
+        proxy_pass $mirror;
+    }
+}

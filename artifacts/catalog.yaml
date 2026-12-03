@@ -1,0 +1,85 @@
+# What the cache knows how to warm, and how each entry proves it arrived intact.
+#
+# EVERY ENTRY NAMES A CHECKSUM SOURCE. Not a checksum pinned here -- these images
+# are rebuilt in place upstream, and a pinned digest would go stale and start
+# failing honest downloads. The checksum comes from the file upstream publishes
+# NEXT TO the image, fetched at warm time and compared then. An image whose
+# upstream publishes no checksum does not go in this file: "download it and hope"
+# is the habit this service exists to end, not one to automate.
+#
+# `verified` records whether the checksum URL was confirmed to exist when the
+# entry was added. The ones marked false are not suspected wrong -- they could
+# not be checked from the environment this was written in, whose egress proxy
+# 403s those hosts. Confirm them on the SLOP host, where this actually runs,
+# before trusting `warm` with them.
+#
+# paths are relative to the `files` service: /ubuntu/... is
+# http://<slop-host>:8900/ubuntu/...
+
+images:
+  - id: ubuntu-24.04
+    name: Ubuntu 24.04 LTS (noble) cloud image
+    arch: x86_64
+    url: /ubuntu/noble/current/noble-server-cloudimg-amd64.img
+    checksum_url: /ubuntu/noble/current/SHA256SUMS
+    checksum_name: noble-server-cloudimg-amd64.img
+    upstream: https://cloud-images.ubuntu.com/noble/current/
+    verified: true
+
+  - id: ubuntu-22.04
+    name: Ubuntu 22.04 LTS (jammy) cloud image
+    arch: x86_64
+    url: /ubuntu/jammy/current/jammy-server-cloudimg-amd64.img
+    checksum_url: /ubuntu/jammy/current/SHA256SUMS
+    checksum_name: jammy-server-cloudimg-amd64.img
+    upstream: https://cloud-images.ubuntu.com/jammy/current/
+    verified: true
+
+  # --- not confirmable from the authoring environment (proxy 403) -----------
+  # The URL shapes below come from this platform's own existing references in
+  # apps/slep/backend/infra.py and apps/controller/scripts/provision-lab-vms.sh,
+  # so they are the paths the product already uses -- but the CHECKSUM file name
+  # beside each one is the part that was not checked. Rocky and Fedora publish a
+  # CHECKSUM per image directory; openSUSE publishes a .sha256 per file; Arch
+  # publishes a .SHA256 per image. Confirm the exact names on the host.
+  - id: rocky-9
+    name: Rocky Linux 9 GenericCloud
+    arch: x86_64
+    url: /rocky/9/images/x86_64/Rocky-9-GenericCloud.latest.x86_64.qcow2
+    checksum_url: /rocky/9/images/x86_64/CHECKSUM
+    checksum_name: Rocky-9-GenericCloud.latest.x86_64.qcow2
+    upstream: https://download.rockylinux.org/pub/rocky/9/images/x86_64/
+    verified: false
+
+  - id: rocky-8
+    name: Rocky Linux 8 GenericCloud
+    arch: x86_64
+    url: /rocky/8/images/x86_64/Rocky-8-GenericCloud.latest.x86_64.qcow2
+    checksum_url: /rocky/8/images/x86_64/CHECKSUM
+    checksum_name: Rocky-8-GenericCloud.latest.x86_64.qcow2
+    upstream: https://download.rockylinux.org/pub/rocky/8/images/x86_64/
+    verified: false
+
+  - id: arch-latest
+    name: Arch Linux cloud image (rolling)
+    arch: x86_64
+    url: /arch/latest/Arch-Linux-x86_64-cloudimg.qcow2
+    checksum_url: /arch/latest/Arch-Linux-x86_64-cloudimg.qcow2.SHA256
+    checksum_name: Arch-Linux-x86_64-cloudimg.qcow2
+    upstream: https://geo.mirror.pkgbuild.com/images/latest/
+    verified: false
+
+  - id: opensuse-leap-15.6
+    name: openSUSE Leap 15.6 Minimal-VM cloud image
+    arch: x86_64
+    url: /opensuse/distribution/leap/15.6/appliances/openSUSE-Leap-15.6-Minimal-VM.x86_64-Cloud.qcow2
+    checksum_url: /opensuse/distribution/leap/15.6/appliances/openSUSE-Leap-15.6-Minimal-VM.x86_64-Cloud.qcow2.sha256
+    checksum_name: openSUSE-Leap-15.6-Minimal-VM.x86_64-Cloud.qcow2
+    upstream: https://download.opensuse.org/distribution/leap/15.6/appliances/
+    verified: false
+
+# First-party. Produced here, not fetched, so there is no upstream and no
+# checksum to go and get -- the build records its own and publishes it beside the
+# image. Empty until the Server image build exists (see README.md); listed so the
+# shape is settled rather than invented later.
+server_images: []

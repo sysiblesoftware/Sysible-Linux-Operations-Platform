@@ -1,0 +1,85 @@
+# Sysible Artifacts — a local repository so nothing large is downloaded twice.
+#
+# Three services, because the three jobs have three shapes (see README.md):
+#
+#   cache  — registry:2 in PULL-THROUGH mode in front of Docker Hub. Caches by
+#            digest, so correctness comes from the protocol and there is no
+#            checksum list to keep.
+#   local  — registry:2, plain, for first-party images. A SECOND instance and not
+#            a flag on the first: proxy mode is read-only by design, so one
+#            registry cannot both proxy and accept pushes.
+#   files  — nginx: a caching proxy for upstream cloud images, and static serving
+#            of the Sysible Server virtual images. A libvirt_volume and a
+#            virt-install both take a URL, so these stay plain files.
+#
+# NOT behind the gateway's SSO, deliberately. Every client here is a machine
+# mid-operation — docker, terraform, virt-install, a host installing itself — and
+# none of them carries a browser session. forward_auth would break all of them to
+# protect public upstream bytes. Pushes to `local` are authenticated; pulls are
+# anonymous and read-only.
+#
+# PIN THE PROJECT NAME, for the same reason the platform's own compose does: every
+# service below pins container_name, a pinned name is global to the daemon rather
+# than scoped to a project, and starting this from another directory would fork
+# the stack instead of adopting it — new empty volumes, then a name collision.
+name: sysible-artifacts
+
+services:
+  cache:
+    image: registry:2
+    container_name: sysible-artifacts-cache
+    restart: unless-stopped
+    environment:
+      REGISTRY_PROXY_REMOTEURL: https://registry-1.docker.io
+      # Anonymous Docker Hub pulls are rate-limited per IP, and a pull-through
+      # cache concentrates a whole fleet behind ONE IP, which is the worst case
+      # for that limit. Credentials here are read-only Hub creds and raise the
+      # ceiling a long way; leave them unset and it still works until it doesn't,
+      # at which point every host fails at once and the cause is not obvious.
+      REGISTRY_PROXY_USERNAME: ${SYSIBLE_ARTIFACTS_HUB_USER:-}
+      REGISTRY_PROXY_PASSWORD: ${SYSIBLE_ARTIFACTS_HUB_TOKEN:-}
+      REGISTRY_STORAGE_FILESYSTEM_ROOTDIRECTORY: /var/lib/registry
+    volumes:
+      - cache-data:/var/lib/registry
+    ports:
+      - "${SYSIBLE_ARTIFACTS_CACHE_PORT:-5000}:5000"
+
+  local:
+    image: registry:2
+    container_name: sysible-artifacts-local
+    restart: unless-stopped
+    environment:
+      # Deletes ON: this one holds OUR images, and a first-party tag that can
+      # never be removed makes retention a disk problem instead of a decision.
+      REGISTRY_STORAGE_DELETE_ENABLED: "true"
+      REGISTRY_STORAGE_FILESYSTEM_ROOTDIRECTORY: /var/lib/registry
+    volumes:
+      - local-data:/var/lib/registry
+    ports:
+      - "${SYSIBLE_ARTIFACTS_LOCAL_PORT:-5001}:5000"
+
+  files:
+    image: nginx:1.27-alpine
+    container_name: sysible-artifacts-files
+    restart: unless-stopped
+    environment:
+      # Only OUR names are substituted. Unfiltered, envsubst would also replace
+      # nginx's own $slice_range / $upstream_cache_status / $upstream_http_location
+      # with empty strings and the config would not load at all.
+      NGINX_ENVSUBST_FILTER: "^SYSIBLE_"
+      SYSIBLE_ARTIFACTS_CACHE_MAX_SIZE: ${SYSIBLE_ARTIFACTS_CACHE_MAX_SIZE:-200g}
+    volumes:
+      - ./nginx/default.conf.template:/etc/nginx/templates/default.conf.template:ro
+      # The upstream cache and the first-party images are SEPARATE volumes on
+      # purpose: one is refetchable and may be thrown away to reclaim disk, the
+      # other is the only copy of something we built.
+      - files-cache:/var/cache/nginx/artifacts
+      - files-local:/srv/local
+    ports:
+      - "${SYSIBLE_ARTIFACTS_FILES_PORT:-8900}:80"
+
+volumes:
+  cache-data:
+  local-data:
+  files-cache:
+  files-local:
