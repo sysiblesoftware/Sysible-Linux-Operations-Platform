@@ -66,8 +66,19 @@ def certs(tmp_path, monkeypatch):
     return d
 
 
-def mint(hostnames=(), ips=()):
-    tls_manager.regenerate_self_signed(hostnames=list(hostnames), ips=list(ips))
+def mint(hostnames=(), ips=(), in_stack=True):
+    """Mint a cert with the given SAN.
+
+    in_stack defaults True because EVERY cert this controller issues must now
+    cover the compose service alias and container name -- a cert without them
+    fails verification for every co-located app, which is the whole of
+    tests/test_the_cert_covers_the_name_the_stack_dials.py. A test that wants a
+    deficient cert says so with in_stack=False.
+    """
+    names = list(hostnames)
+    if in_stack:
+        names += [n for n in agent_bundle.IN_STACK_NAMES if n not in names]
+    tls_manager.regenerate_self_signed(hostnames=names, ips=list(ips))
 
 
 # --------------------------------------------------------------- the audit

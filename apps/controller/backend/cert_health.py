@@ -36,7 +36,8 @@ from pathlib import Path
 
 from backend import tls_manager
 from backend.agent_bundle import (bundle_addresses, cert_uncovered_addresses,
-                                  required_cert_addresses, _trust_cert_path)
+                                  required_cert_addresses, _trust_cert_path,
+                                  IN_STACK_NAMES)
 
 # Shown when a cert cannot be parsed at all, so the caller prints something
 # truthful instead of an empty field that reads as "fine".
@@ -198,7 +199,13 @@ def repair(config: dict = None) -> dict:
                           "from your CA for the addresses listed above."}
 
     addresses = required_cert_addresses(config)
-    if not addresses:
+    # Ignore the in-stack names when asking "is there anything to cover?".
+    # They are ALWAYS present now (a cert without them fails verification for
+    # every co-located app), so a bare `not addresses` can no longer detect a
+    # controller with no configured address: it would quietly reissue a cert
+    # covering only the compose aliases and report success, while the fleet still
+    # had no address to reach. The existing test caught exactly that.
+    if not [a for a in addresses if a not in IN_STACK_NAMES]:
         return {"fixed": False, "reason": "no_address",
                 "detail": "the controller has no configured address, so there is "
                           "nothing for a certificate to cover. Set one in "

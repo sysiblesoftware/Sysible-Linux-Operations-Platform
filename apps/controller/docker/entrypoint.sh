@@ -27,7 +27,27 @@ mkdir -p "$CERT_DIR" "$RUN_DIR" "$PORTAL_DIR/uploads" "$PORTAL_DIR/downloads"
 #    added later from the web console (Settings -> Regenerate certificate).
 if [[ ! -f "$CERT_FILE" || ! -f "$KEY_FILE" ]]; then
   log "generating self-signed TLS certificate..."
-  SAN="DNS:localhost,IP:127.0.0.1,DNS:$(hostname)"
+  # localhost, the container's own hostname, AND the names this controller is
+  # addressed by from inside the stack.
+  #
+  # $(hostname) is the CONTAINER name (sysible-controller). The compose SERVICE
+  # ALIAS is "controller", and that is what co-located apps dial --
+  # SYSIBLE_CONNECT_CONTROLLER_URL defaults to https://controller:9000. The two
+  # are different names, so a cert covering only the container name failed
+  # verification for every in-stack call:
+  #
+  #   certificate verify failed: Hostname mismatch, certificate is not valid
+  #   for 'controller'
+  #
+  # which is what stopped Sysible Connect importing the fleet, reported as
+  # hosts showing in the Controller and never in Connect. It looked like an auth
+  # or an import fault for days because every probe used curl -k, which skips
+  # exactly the check that was failing.
+  #
+  # These names are a property of the compose topology, not operator
+  # configuration, so they are not left to an env var an operator can overwrite.
+  # Outside the stack they simply resolve to nothing; an extra SAN costs nothing.
+  SAN="DNS:localhost,IP:127.0.0.1,DNS:$(hostname),DNS:controller,DNS:sysible-controller"
   # container's own IP(s)
   for ip in $(hostname -i 2>/dev/null || true); do
     case "$ip" in *:*) SAN="$SAN,IP:$ip";; *.*) SAN="$SAN,IP:$ip";; esac

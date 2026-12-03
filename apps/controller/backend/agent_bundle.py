@@ -917,6 +917,12 @@ def cert_uncovered_addresses(cert_path, addresses) -> list:
     return missing
 
 
+# The names a co-located app reaches this controller by on the compose network:
+# the service alias and the container name. Both must be in the TLS SAN or every
+# in-stack HTTPS call fails verification, whatever the credentials are.
+IN_STACK_NAMES = ("controller", "sysible-controller")
+
+
 def required_cert_addresses(config: dict = None) -> list:
     """Every name/IP the controller's TLS certificate MUST cover, in one place.
 
@@ -947,6 +953,19 @@ def required_cert_addresses(config: dict = None) -> list:
     for h in (os.getenv("SYSIBLE_TLS_HOSTS") or "").split(","):
         h = h.strip()
         if h and h not in addresses:
+            addresses.append(h)
+    # The names this controller answers to from INSIDE the SLOP stack, always.
+    # SYSIBLE_TLS_HOSTS was meant to carry them -- its own docstring above says
+    # so -- but docker-compose.yml never passed that variable into the container,
+    # so os.getenv returned nothing and a regenerated cert covered the saved
+    # address and the NIC IPs and nothing else. Meanwhile every co-located app
+    # dials the compose service alias, https://controller:9000, and got
+    # "Hostname mismatch, certificate is not valid for 'controller'".
+    #
+    # Relying on an env var for a fact about the compose topology is what let it
+    # go missing, so these are not configuration any more.
+    for h in IN_STACK_NAMES:
+        if h not in addresses:
             addresses.append(h)
     return addresses
 
