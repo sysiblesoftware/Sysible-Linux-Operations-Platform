@@ -155,6 +155,39 @@ def test_two_syncs_cannot_overlap():
         "a superseded response can still overwrite a newer one"
 
 
+def test_a_wedged_sync_cannot_disable_the_refresh_for_ever():
+    """api() puts no deadline on a fetch. A Controller that accepts the connection
+    and then never answers leaves the promise pending, so .finally() never runs --
+    and an unconditional in-flight guard would block every later refresh for as
+    long as the browser holds that socket. That trades a pile-up for a permanent
+    stall, in the very failing-Controller case the guard was added for."""
+    body = _refresh()
+    assert "FLEET_STUCK_MS" in body, \
+        "the in-flight guard has no deadline, so one hung sync blocks every later one"
+    assert "fleetStarted" in body, "nothing records when the in-flight sync began"
+    assert "fleetInFlight.current &&" in body, \
+        "the guard still refuses on the bare flag, with no elapsed-time test"
+
+
+def test_the_deadline_is_longer_than_the_refresh_interval():
+    """A real sync of a large fleet can outlast one tick. The deadline must not
+    call slow "wedged" on the very next timer fire."""
+    import re
+    stuck = int(re.search(r"const FLEET_STUCK_MS = (\d+)", WS).group(1))
+    every = int(re.search(r"const FLEET_REFRESH_MS = (\d+)", WS).group(1))
+    assert stuck > every, (stuck, every)
+
+
+def test_only_the_newest_sync_releases_the_guard():
+    """Once a tick is let past the deadline there are two in flight. A wedged one
+    that settles late must not clear the flag for the request that replaced it, or
+    the pile-up this guard exists to stop comes back two at a time."""
+    body = _refresh()
+    at = body.index(".finally(")
+    assert "seq === fleetSeq.current" in body[at:], \
+        "a stale completion still releases the in-flight guard"
+
+
 def test_a_skipped_sync_is_not_silent():
     """Pressing Sync while the timer is mid-sync must say something; a button
     that appears to do nothing is the complaint this feature started from."""

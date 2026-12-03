@@ -20,6 +20,15 @@ const AUTO_COLLAPSE_HOSTS = 25
 // the time it takes to enrol a host and go looking for it, and it is two cheap
 // reads of a Controller that is usually on the same machine.
 const FLEET_REFRESH_MS = 60000
+// How long one sync may hold the in-flight guard below before a later tick is
+// allowed past it. api() puts no deadline on a fetch, so a Controller that
+// accepts the connection and then never answers leaves the promise pending --
+// .finally() never runs, and the guard would block every refresh for as long as
+// the browser keeps that socket open. A Controller failing TLS and hanging is
+// exactly the state this refresh exists for, so the guard must not be able to
+// outlive it. Longer than one interval: a real sync of a large fleet is allowed
+// to take more than a tick before it is treated as wedged.
+const FLEET_STUCK_MS = 90000
 
 let _ws = 0
 const newWorkspace = (spec) => {
@@ -121,10 +130,14 @@ export default function Workspace({ me, onLogout }) {
   // So: one in flight at a time whichever path asked, and a response that has
   // been superseded updates nothing.
   const fleetInFlight = useRef(false)
+  const fleetStarted = useRef(0)
   const fleetSeq = useRef(0)
   const refreshFleet = () => {
-    if (fleetInFlight.current) return Promise.resolve({ skipped: true })
+    if (fleetInFlight.current && Date.now() - fleetStarted.current < FLEET_STUCK_MS) {
+      return Promise.resolve({ skipped: true })
+    }
     fleetInFlight.current = true
+    fleetStarted.current = Date.now()
     const seq = ++fleetSeq.current
     return api('controller/sync', { method: 'POST' })
       .then((d) => {
@@ -140,7 +153,10 @@ export default function Workspace({ me, onLogout }) {
         if (seq === fleetSeq.current) setSyncNote(e.message || 'The Controller sync failed.')
         return { error: e }
       })
-      .finally(() => { fleetInFlight.current = false })
+      // Only the NEWEST request releases the guard. A wedged one that settles
+      // late must not clear the flag for the request that replaced it, or the
+      // pile-up this guard exists to stop comes back two at a time.
+      .finally(() => { if (seq === fleetSeq.current) fleetInFlight.current = false })
   }
   useEffect(() => {
     loadHosts()
