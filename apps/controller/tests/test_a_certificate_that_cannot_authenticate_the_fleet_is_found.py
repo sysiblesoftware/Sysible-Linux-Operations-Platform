@@ -71,6 +71,59 @@ def certs(tmp_path, monkeypatch):
     return d
 
 
+def mint_foreign(hostnames=("ctrl.corp.example",)):
+    """Install a certificate issued by SOMEONE ELSE'S CA.
+
+    What an admin's imported PKI certificate actually is, and what the refusals
+    below are for. The previous versions of those tests monkeypatched
+    current_is_self_signed() to return False, which meant they exercised the
+    stub and never the predicate -- so a predicate that answered "yes, mine" for
+    a real PKI cert would have passed them while clobbering the admin's
+    certificate in production.
+
+    Self-signed would NOT do here: a self-signed leaf is legacy-ours by
+    definition. It has to be signed by a foreign CA.
+    """
+    from datetime import timedelta
+    from cryptography import x509 as _x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from cryptography.x509.oid import NameOID
+
+    now = tls_manager._utcnow()
+    ca_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    ca_name = _x509.Name([_x509.NameAttribute(NameOID.COMMON_NAME, "Corp Issuing CA")])
+    ca = (_x509.CertificateBuilder()
+          .subject_name(ca_name).issuer_name(ca_name)
+          .public_key(ca_key.public_key())
+          .serial_number(_x509.random_serial_number())
+          .not_valid_before(now - timedelta(minutes=1))
+          .not_valid_after(now + timedelta(days=3650))
+          .add_extension(_x509.BasicConstraints(ca=True, path_length=None), critical=True)
+          .sign(ca_key, hashes.SHA256()))
+
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    leaf = (_x509.CertificateBuilder()
+            .subject_name(_x509.Name([
+                _x509.NameAttribute(NameOID.COMMON_NAME, "controller.corp.example")]))
+            .issuer_name(ca.subject)
+            .public_key(key.public_key())
+            .serial_number(_x509.random_serial_number())
+            .not_valid_before(now - timedelta(minutes=1))
+            .not_valid_after(now + timedelta(days=365))
+            .add_extension(_x509.SubjectAlternativeName(
+                [_x509.DNSName(h) for h in hostnames]), critical=False)
+            .add_extension(_x509.BasicConstraints(ca=False, path_length=None), critical=True)
+            .sign(ca_key, hashes.SHA256()))
+
+    tls_manager.CERT_FILE.write_bytes(leaf.public_bytes(serialization.Encoding.PEM))
+    tls_manager.KEY_FILE.write_bytes(key.private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.TraditionalOpenSSL,
+        serialization.NoEncryption()))
+    # trust.crt is the issuing CA, which is what an admin would install.
+    tls_manager.TRUST_FILE.write_bytes(ca.public_bytes(serialization.Encoding.PEM))
+
+
 def mint(hostnames=(), ips=(), in_stack=True):
     """Mint a cert with the given SAN.
 
@@ -354,11 +407,16 @@ def test_the_repair_restarts_the_backend_so_the_new_cert_is_actually_served(cert
     assert calls, "repair() must restart the backend"
 
 
-def test_the_repair_refuses_to_replace_a_ca_issued_certificate(certs, monkeypatch):
-    """Regenerating over a PKI cert is a downgrade wearing a fix's clothes."""
-    mint(ips=[HOST_ADDR])
+def test_the_repair_refuses_to_replace_a_ca_issued_certificate(certs):
+    """Regenerating over a PKI cert is a downgrade wearing a fix's clothes.
+
+    A REAL foreign-CA certificate, not a stubbed predicate: the predicate is the
+    thing that has to get this right.
+    """
+    mint_foreign()
     before = (certs / "server.crt").read_bytes()
-    monkeypatch.setattr(tls_manager, "current_is_self_signed", lambda: False)
+    assert tls_manager.current_is_ours_to_reissue() is False, \
+        "a foreign CA's certificate was judged ours to overwrite"
     out = cert_health.repair(CONFIG)
     assert out["fixed"] is False and out["reason"] == "pki"
     assert "CA" in out["detail"] or "PKI" in out["detail"]
@@ -372,10 +430,9 @@ def test_the_repair_refuses_when_there_is_no_address_to_cover(certs):
     assert "Controller Configuration" in out["detail"]
 
 
-def test_a_ca_issued_certificate_is_still_CHECKED(certs, monkeypatch):
+def test_a_ca_issued_certificate_is_still_CHECKED(certs):
     """Refusing to reissue it is not a reason to stop reporting that it is wrong."""
-    mint(hostnames=["4bd0f2b1c3aa"])
-    monkeypatch.setattr(tls_manager, "current_is_self_signed", lambda: False)
+    mint_foreign(hostnames=["4bd0f2b1c3aa"])
     rendered = cert_health.render(cert_health.report(CONFIG))
     assert "BAD\t" in rendered
     assert "your CA" in rendered and HOST_ADDR in rendered

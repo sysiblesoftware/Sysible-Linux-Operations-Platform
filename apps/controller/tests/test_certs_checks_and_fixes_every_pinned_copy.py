@@ -267,14 +267,53 @@ def test_fix_repins_slep_even_when_its_pin_matched_before(sandbox):
     assert "set_controller_tls_cert" in calls(sandbox)
 
 
-def test_fix_says_remote_agents_still_need_the_new_cert(sandbox):
-    """A self-signed rotation invalidates every remote pin. Not saying so is how
-    'the fix broke my whole fleet' happens."""
-    rc, out, err = run(sandbox, "--fix", FAKE_REPORT=BROKEN)
+def _with_anchor(report: str, kind: str) -> str:
+    """Insert an ANCHOR line into a canned report.
+
+    The separator is the TWO-CHARACTER escape \\t, not a tab: the fake docker
+    emits these with `printf '%b'`, so the shell only sees a real tab after
+    printf has expanded it. The first attempt at these two tests searched for a
+    real tab, matched nothing, silently left the report unchanged, and both
+    tests then exercised the same branch -- one of them passing for the wrong
+    reason.
+    """
+    return report.replace("COUNT", "ANCHOR\\t" + kind + "\nCOUNT", 1)
+
+
+# WHAT THE FLEET MUST DO AFTER A --fix now depends on what it was pinned to.
+#
+# This used to be one test asserting one unconditional sentence: "Remote agents
+# still need the new certificate", printed on every run. Under the local CA that
+# is FALSE for a routine reissue -- the anchor did not move -- and a warning that
+# cries wolf every time is one an operator learns to skip, including on the run
+# where it was true. So there are two cases now, and each is asserted.
+def test_the_one_time_migration_says_every_agent_must_be_re_pinned(sandbox):
+    """Moving off a self-signed leaf DOES change the anchor. Not saying so is
+    how 'the fix broke my whole fleet' happens -- it did happen."""
+    rc, out, err = run(sandbox, "--fix",
+                       FAKE_REPORT=_with_anchor(BROKEN, "self-signed"))
     assert rc == 0, err
     both = out + err
-    assert "Remote agents" in both or "remote agents" in both
-    assert "agent bundle" in both
+    assert "ONE-TIME MIGRATION" in both, both[-400:]
+    assert "re-pinned once more" in both
+    assert "agent bundle" in both, "say how"
+    assert "/etc/sysible/controller.crt" in both, "name the file, for the other way"
+    assert "no longer touches the fleet" in both, \
+        "an operator who is told to re-pin deserves to know it is the last time"
+
+
+def test_a_routine_reissue_tells_the_operator_the_fleet_needs_nothing(sandbox):
+    """The entire point of the CA. If this still said 're-pin everything', the
+    migration would have bought the operator nothing but extra work."""
+    rc, out, err = run(sandbox, "--fix",
+                       FAKE_REPORT=_with_anchor(BROKEN, "local-ca"))
+    assert rc == 0, err
+    both = out + err
+    assert "needs NOTHING" in both, both[-400:]
+    assert "the CA did not change" in both
+    assert "ONE-TIME MIGRATION" not in both
+    assert "re-run the agent bundle on each host" not in both, \
+        "it is still telling the fleet to re-pin after a reissue that did not move the anchor"
 
 
 def test_fix_reports_a_refusal_instead_of_claiming_success(sandbox):

@@ -36,6 +36,7 @@ import pathlib
 
 import pytest
 
+from backend import agent_bundle, tls_manager
 from backend.agent_bundle import IN_STACK_NAMES, required_cert_addresses
 
 ENTRYPOINT = (pathlib.Path(__file__).resolve().parent.parent / "docker"
@@ -81,27 +82,143 @@ def test_an_operator_env_is_still_honoured(monkeypatch):
     assert "controller" in got, "the in-stack names were displaced by the env"
 
 
-def test_the_first_cert_covers_the_alias_too():
-    """The entrypoint issues the cert at first start and never rotates it.
+# THE SAN IS NOW BUILT IN ONE PLACE. These three used to read the SAN string out
+# of entrypoint.sh, because the shell built its own with `openssl req -addext`
+# while every later reissue built one in Python. Two lists, maintained
+# separately -- and the drift between them IS this file's bug: the shell list had
+# no `controller` in it.
+#
+# So the entrypoint no longer builds a SAN at all; it calls
+# tls_manager.bootstrap_first_cert(). These now test that function, which is the
+# only remaining place the answer is decided.
+def test_the_first_cert_covers_the_alias_too(tmp_path, monkeypatch):
+    """Fixing only required_cert_addresses would mean every NEW install still
+    came up broken and had to be repaired by hand from the console."""
+    d = tmp_path / "certs"
+    d.mkdir()
+    monkeypatch.setattr(tls_manager, "CERT_DIR", d, raising=False)
+    monkeypatch.setattr(tls_manager, "CERT_FILE", d / "server.crt", raising=False)
+    monkeypatch.setattr(tls_manager, "KEY_FILE", d / "server.key", raising=False)
+    monkeypatch.setattr(tls_manager, "TRUST_FILE", d / "trust.crt", raising=False)
+    monkeypatch.setattr(agent_bundle, "detect_local_ips", lambda: [])
 
-    Fixing only required_cert_addresses would mean every NEW install still came
-    up broken and had to be repaired by hand from the console.
+    assert tls_manager.bootstrap_first_cert() is True
+    from cryptography import x509
+    leaf = x509.load_pem_x509_certificate((d / "server.crt").read_bytes())
+    san = leaf.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+    dns = {n.lower() for n in san.get_values_for_type(x509.DNSName)}
+    ips = {str(i) for i in san.get_values_for_type(x509.IPAddress)}
+
+    assert "controller" in dns, f"the first cert omits the compose alias: {dns}"
+    assert "sysible-controller" in dns, f"it omits the container name: {dns}"
+    assert "localhost" in dns and "127.0.0.1" in ips, f"{dns} / {ips}"
+    import socket
+    assert socket.gethostname().lower() in dns, \
+        f"it omits the container's own hostname: {dns}"
+
+
+def test_the_first_cert_takes_the_operators_extra_hostnames(tmp_path, monkeypatch):
+    """SYSIBLE_CONTROLLER_HOSTNAMES is how an install names a public address up
+    front, instead of coming up unreachable and being repaired afterwards."""
+    d = tmp_path / "certs"
+    d.mkdir()
+    monkeypatch.setattr(tls_manager, "CERT_DIR", d, raising=False)
+    monkeypatch.setattr(tls_manager, "CERT_FILE", d / "server.crt", raising=False)
+    monkeypatch.setattr(tls_manager, "KEY_FILE", d / "server.key", raising=False)
+    monkeypatch.setattr(tls_manager, "TRUST_FILE", d / "trust.crt", raising=False)
+    monkeypatch.setattr(agent_bundle, "detect_local_ips", lambda: [])
+
+    tls_manager.bootstrap_first_cert(extra_hosts=["ctrl.corp.example", "10.9.9.9"])
+    from cryptography import x509
+    leaf = x509.load_pem_x509_certificate((d / "server.crt").read_bytes())
+    san = leaf.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+    assert "ctrl.corp.example" in {n.lower() for n in san.get_values_for_type(x509.DNSName)}
+    assert "10.9.9.9" in {str(i) for i in san.get_values_for_type(x509.IPAddress)}, \
+        "a numeric extra host must become an IP entry, not a DNS name"
+
+
+def test_the_cert_is_still_not_rotated_on_restart(tmp_path, monkeypatch):
+    """"never rotate a pinned cert" is load-bearing: agents pin it, and a
+    container restart must not strand them."""
+    d = tmp_path / "certs"
+    d.mkdir()
+    monkeypatch.setattr(tls_manager, "CERT_DIR", d, raising=False)
+    monkeypatch.setattr(tls_manager, "CERT_FILE", d / "server.crt", raising=False)
+    monkeypatch.setattr(tls_manager, "KEY_FILE", d / "server.key", raising=False)
+    monkeypatch.setattr(tls_manager, "TRUST_FILE", d / "trust.crt", raising=False)
+    monkeypatch.setattr(agent_bundle, "detect_local_ips", lambda: [])
+
+    assert tls_manager.bootstrap_first_cert() is True
+    cert = (d / "server.crt").read_bytes()
+    anchor = (d / "trust.crt").read_bytes()
+
+    # Every subsequent start.
+    for _ in range(3):
+        assert tls_manager.bootstrap_first_cert() is False, "it reissued on restart"
+    assert (d / "server.crt").read_bytes() == cert
+    assert (d / "trust.crt").read_bytes() == anchor, \
+        "a restart moved the anchor, which would strand every agent"
+
+
+def _entrypoint_code() -> str:
+    """entrypoint.sh with comment lines removed.
+
+    Both assertions below are about CODE. Matching the whole file matched the
+    explanatory comment instead -- the first draft of the next test asserted
+    "subjectAltName" was absent and failed on its own comment saying why it
+    should be, and the one after it scanned a fixed window from the first
+    mention of the function and never reached the code at all.
     """
-    at = ENTRYPOINT.index('SAN="DNS:localhost')
-    line = ENTRYPOINT[at:ENTRYPOINT.index("\n", at)]
-    assert "DNS:controller" in line, f"the first cert omits the alias: {line}"
-    assert "DNS:sysible-controller" in line, \
-        f"the first cert omits the container name: {line}"
+    return "\n".join(l for l in ENTRYPOINT.splitlines()
+                      if not l.lstrip().startswith("#"))
 
 
-def test_the_entrypoint_still_covers_localhost_and_its_own_host():
-    at = ENTRYPOINT.index('SAN="DNS:localhost')
-    line = ENTRYPOINT[at:ENTRYPOINT.index("\n", at)]
-    for want in ("DNS:localhost", "IP:127.0.0.1", "$(hostname)"):
-        assert want in line, f"{want} was dropped from the SAN: {line}"
+def test_the_entrypoint_does_not_build_a_san_of_its_own():
+    """The duplication IS the bug. If a SAN is ever assembled in shell again it
+    will drift from the Python one exactly as it did before."""
+    code = _entrypoint_code()
+    for forbidden in ("subjectAltName", "-addext", "openssl req"):
+        assert forbidden not in code, \
+            f"entrypoint.sh builds its own SAN again ({forbidden}); call Python"
+    assert "bootstrap_first_cert" in code, \
+        "the entrypoint no longer asks Python for the first certificate"
 
 
-def test_the_cert_is_still_not_rotated_on_restart():
-    # "never rotate a pinned cert" is load-bearing: agents pin it.
-    assert 'if [[ ! -f "$CERT_FILE" || ! -f "$KEY_FILE" ]]; then' in ENTRYPOINT, \
-        "the entrypoint may now overwrite a cert the fleet has pinned"
+def test_a_failed_first_cert_stops_the_container():
+    """A container that comes up with no TLS identity is worse than one that
+    does not come up: it looks healthy and refuses every connection."""
+    code = _entrypoint_code()
+    at = code.index("bootstrap_first_cert")
+    tail = code[at:]
+    assert "exit 1" in tail, "a failure to issue the certificate is swallowed"
+    assert "FATAL" in tail, "and it does not say what went wrong"
+
+
+def test_only_one_place_in_the_product_decides_a_certificate_san():
+    """THE DRIFT IS THE BUG, so the invariant is pinned rather than the strings.
+
+    There were THREE implementations: install_sysible.sh built a SAN in shell for
+    a native install, docker/entrypoint.sh built another for a container, and
+    tls_manager built a third for every later reissue. Maintained separately,
+    they drifted -- and the gap was `controller`, the compose service alias that
+    co-located apps dial, which only the Python one carried. Sysible Connect
+    could not reach the controller beside it, and `curl -k` hid the reason.
+
+    A fourth copy would drift the same way, so this fails the moment one appears.
+    """
+    root = pathlib.Path(__file__).resolve().parents[1]
+    offenders = []
+    for rel in ("install_sysible.sh", "docker/entrypoint.sh", "deploy/sysiblectl"):
+        f = root / rel
+        if not f.exists():
+            continue
+        code = "\n".join(l for l in f.read_text(encoding="utf-8").splitlines()
+                         if not l.lstrip().startswith("#"))
+        for marker in ("subjectAltName", "-addext", "openssl req"):
+            if marker in code:
+                offenders.append("%s builds its own certificate (%s)" % (rel, marker))
+    assert offenders == [], offenders
+
+    # And the one implementation that remains is the one they all call.
+    assert "def bootstrap_first_cert" in (
+        root / "backend" / "tls_manager.py").read_text(encoding="utf-8")

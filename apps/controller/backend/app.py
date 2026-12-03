@@ -3115,7 +3115,7 @@ def set_controller_config_route(body: SetControllerConfigRequest):
         from backend import tls_manager
         new_addrs = set(resolve_controller_addresses(result))
         if new_addrs and new_addrs != old_addrs:
-            if tls_manager.current_is_self_signed():
+            if tls_manager.current_is_ours_to_reissue():
                 # Do NOT regenerate the live cert here. uvicorn only rereads its
                 # cert on restart, so overwriting the served cert/trust now —
                 # while the OLD cert is still being served — leaves every TLS
@@ -3317,7 +3317,7 @@ def regenerate_self_signed_route():
     a hostname mismatch) — unlike the automatic regen on an address change, this
     works even when the config is already saved at the new value. Refuses to clobber
     an imported PKI certificate (regenerate that from your CA instead)."""
-    if not tls_manager.current_is_self_signed():
+    if not tls_manager.current_is_ours_to_reissue():
         raise HTTPException(
             status_code=400,
             detail="A custom (PKI) certificate is installed — regenerating a self-signed "
@@ -3331,7 +3331,14 @@ def regenerate_self_signed_route():
             status_code=400,
             detail="Set the controller Hostname/IP first so the certificate can cover it.",
         )
-    info = tls_manager.regenerate_self_signed(hostnames=addresses)
+    try:
+        info = tls_manager.reissue_server_cert(hostnames=addresses)
+    except RuntimeError as e:
+        # The local CA is unusable -- ca.crt present, its key gone. Reissuing
+        # would mint a new CA over the one the fleet is pinned to and break every
+        # agent at once, so tls_manager refuses. Surface that as a 400 with the
+        # explanation rather than a 500 with none.
+        raise HTTPException(status_code=400, detail=str(e))
     # Re-trust the controller's OWN agent in place: a rotated self-signed cert
     # invalidates every pin, so without this the controller drops out of its own
     # fleet the instant you regenerate ("regenerate killed the enrollment").

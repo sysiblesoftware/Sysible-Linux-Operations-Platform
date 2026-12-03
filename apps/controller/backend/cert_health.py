@@ -153,6 +153,9 @@ def report(config: dict = None) -> dict:
         "uncovered": [],
         "bundle_uncovered": [],
         "trust_fingerprint": "",
+        # What the fleet is pinned to: 'local-ca' | 'self-signed' | 'pki' | 'none'.
+        # Declared here so the no-certificate early return still carries it.
+        "anchor": tls_manager.anchor_kind(),
         # "" means the probe could not run, NOT that the wire agrees.
         "served_fingerprint": "",
         "expires": "",
@@ -176,19 +179,32 @@ def report(config: dict = None) -> dict:
     # on a cert it cannot read so a transiently-corrupt PKI cert is never
     # regenerated over. Deciding it a second way here let the report offer
     # --fix for a certificate the repair would then refuse to touch.
-    out["self_signed"] = tls_manager.current_is_self_signed()
+    # "Ours to reissue", not "self-signed". Since the local CA, a certificate we
+    # issued has subject != issuer, so the old question answered False and the
+    # report would have offered no --fix for a cert we can reissue perfectly
+    # well. The label the operator reads comes from anchor_kind() below.
+    out["self_signed"] = tls_manager.current_is_ours_to_reissue()
+    out["anchor"] = tls_manager.anchor_kind()
     out["fingerprint"] = meta["sha256_fingerprint"]
     out["expires"] = meta["not_valid_after"]
     out["days_remaining"] = meta["days_remaining"]
     out["san_dns"], out["san_ips"] = _san(leaf)
 
     # 1. THE ONE THAT STOPS ENROLMENT. Addresses baked into agent bundles that
-    #    the pinned cert cannot authenticate: the agent installs and never
-    #    registers. Checked against the TRUST anchor, which is what the agent
-    #    actually verifies against -- not against server.crt.
+    #    the SERVED cert cannot authenticate: the agent installs and never
+    #    registers.
+    #
+    #    Checked against the LEAF. It used to be checked against the trust
+    #    anchor, which was right only while the anchor WAS the leaf: with a CA
+    #    the anchor has no useful SAN at all, so that check would have compared
+    #    the bundle's addresses against the CA's name and declared every address
+    #    uncovered. What an agent name-checks is the certificate the controller
+    #    presents, which is the leaf; what the anchor does is vouch for it, and
+    #    check 3 below is what tests that.
     pin = _trust_cert_path()
-    if pin:
-        out["bundle_uncovered"] = cert_uncovered_addresses(pin, out["bundle"])
+    if out["bundle"]:
+        out["bundle_uncovered"] = cert_uncovered_addresses(
+            tls_manager.CERT_FILE, out["bundle"])
         if out["bundle_uncovered"]:
             out["problems"].append({
                 "code": "bundle_uncovered",
@@ -206,19 +222,37 @@ def report(config: dict = None) -> dict:
             "code": "uncovered",
             "detail": "the certificate does not cover %s" % ", ".join(extra)})
 
-    # 3. A trust anchor that no longer anchors this cert. New agents pin a cert
-    #    the controller does not serve -- same crash-loop, different cause, and
-    #    invisible because BOTH files parse perfectly.
+    # 3. DOES THE ANCHOR ACTUALLY VOUCH FOR THE SERVED CERTIFICATE?
+    #
+    #    This used to be fingerprint equality, which was the right test only
+    #    while the anchor WAS the leaf. Under the local CA they differ by design,
+    #    so equality would report every healthy migrated controller as broken.
+    #
+    #    The question that holds in both worlds is whether an agent holding
+    #    trust.crt can verify what this controller serves:
+    #      * anchor == leaf            -> legacy self-signed, still fine
+    #      * anchor signed the leaf    -> the CA case
+    #      * neither                   -> a freshly enrolled agent pins something
+    #                                     that cannot verify the served cert
     trust_leaf = _leaf(pin) if pin else None
     if trust_leaf is not None:
         out["trust_fingerprint"] = tls_manager._sha256_fingerprint(trust_leaf)
-        if (out["self_signed"]
-                and out["trust_fingerprint"] != out["fingerprint"]):
+        same = out["trust_fingerprint"] == out["fingerprint"]
+        signs = False
+        if not same:
+            try:
+                signs = tls_manager.is_signed_by_local_ca(leaf) and \
+                    out["trust_fingerprint"] == tls_manager._sha256_fingerprint(
+                        tls_manager._load_ca()[0])
+            except Exception:    # noqa: BLE001 - no CA, unreadable CA
+                signs = False
+        if out["self_signed"] and not (same or signs):
             out["problems"].append({
                 "code": "stale_trust",
-                "detail": "the trust anchor handed to new agents is not the "
-                          "certificate this controller serves, so a freshly "
-                          "enrolled agent pins the wrong one"})
+                "detail": "the trust anchor handed to new agents neither is, nor "
+                          "signed, the certificate this controller serves -- so a "
+                          "freshly enrolled agent pins something that cannot "
+                          "verify it"})
     elif pin:
         out["trust_fingerprint"] = UNREADABLE
 
@@ -270,7 +304,7 @@ def repair(config: dict = None) -> dict:
     from backend.db import get_controller_config
     config = get_controller_config() if config is None else config
 
-    if not tls_manager.current_is_self_signed():
+    if not tls_manager.current_is_ours_to_reissue():
         return {"fixed": False, "reason": "pki",
                 "detail": "a custom (PKI) certificate is installed; regenerating "
                           "would replace it with a self-signed one. Reissue it "
@@ -289,7 +323,14 @@ def repair(config: dict = None) -> dict:
                           "nothing for a certificate to cover. Set one in "
                           "Controller Configuration first."}
 
-    info = tls_manager.regenerate_self_signed(hostnames=addresses)
+    try:
+        info = tls_manager.reissue_server_cert(hostnames=addresses)
+    except RuntimeError as e:
+        # ensure_local_ca() refuses when ca.crt exists but its key does not --
+        # minting over the fleet's anchor would strand every agent. Returned as
+        # a structured refusal so the CLI prints the explanation instead of a
+        # traceback, and so UNFIXABLE suppresses a --fix that cannot work.
+        return {"fixed": False, "reason": "ca_unusable", "detail": str(e)}
     retrusted = tls_manager.refresh_local_agent_trust()
     tls_manager.restart_backend()
     return {"fixed": True, "addresses": addresses,
@@ -302,7 +343,7 @@ def repair(config: dict = None) -> dict:
 # nothing for any cert to cover, and a controller that has not restarted needs a
 # restart -- another reissue would rotate the cert again and invalidate the pins
 # that are currently correct.
-UNFIXABLE = ("pki", "no_address", "stale_server")
+UNFIXABLE = ("pki", "no_address", "stale_server", "ca_unusable")
 
 
 def render(data: dict = None) -> str:
@@ -325,9 +366,23 @@ def render(data: dict = None) -> str:
         add("COUNT", "1")
         return "\n".join(out)
 
-    kind = "self-signed" if data["self_signed"] else "CA-issued (PKI)"
+    anchor = data.get("anchor") or "none"
+    kind = {"local-ca": "issued by this controller's local CA",
+            "self-signed": "self-signed",
+            "pki": "CA-issued (PKI)",
+            "none": "self-signed" if data["self_signed"] else "CA-issued (PKI)"}[anchor]
     add("INFO", "certificate: %s, expires %s (%s day(s) left)"
         % (kind, (data["expires"] or "?")[:10], data["days_remaining"]))
+    # WHAT THE FLEET IS PINNED TO decides whether a reissue is routine or an
+    # outage, so it is stated rather than left for the operator to deduce.
+    if anchor == "local-ca":
+        add("INFO", "  agents pin: the local CA — reissuing this certificate "
+                    "does NOT require re-pinning them")
+    elif anchor == "self-signed" and data["self_signed"]:
+        add("WARN", "  agents pin: this certificate ITSELF, so every reissue "
+                    "breaks every agent until each is re-pinned")
+        add("WARN", "    migrate once with `certs --fix`: it moves the fleet "
+                    "onto a local CA, after which reissues are free")
     add("INFO", "  covers: %s" % (", ".join(data["san_dns"] + data["san_ips"]) or "nothing"))
     if data["bundle"]:
         add("INFO", "  agents are told to call: %s" % ", ".join(data["bundle"]))
@@ -357,5 +412,11 @@ def render(data: dict = None) -> str:
             % ", ".join(data["required"]))
 
     add("FINGERPRINT", data["fingerprint"])
+    # The CLI reads this to decide what to tell the operator after a --fix: a
+    # reissue under the local CA needs nothing from the fleet, while the one-time
+    # migration off a self-signed leaf needs every agent re-pinned exactly once.
+    # Saying "re-pin everything" unconditionally would train operators to ignore
+    # it, which is worse than saying nothing.
+    add("ANCHOR", data.get("anchor") or "none")
     add("COUNT", str(len([p for p in data["problems"] if p["code"] != "expiring"])))
     return "\n".join(out)

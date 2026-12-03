@@ -931,8 +931,21 @@ def download_agent_bundle(environment: str = ""):
     #
     # Reported as 0/4 enrolled, four times, on four distributions. Refused here,
     # with the remedy, rather than discovered one crash-looping VM at a time.
-    _pin = _trust_cert_path()
-    _uncovered = cert_uncovered_addresses(_pin, addresses) if _pin else []
+    # CHECKED AGAINST THE LEAF, not the trust anchor.
+    #
+    # It used to read the anchor, which was correct only while the anchor WAS the
+    # leaf. Since the local CA, the anchor is the CA certificate -- which carries
+    # no SAN at all -- and cert_uncovered_addresses deliberately returns [] for a
+    # certificate it cannot read a SAN from ("a check that cannot run must not
+    # become a refusal"). So this gate did not start refusing everything; it
+    # silently stopped checking, which is worse: the 0/4 enrolment it exists to
+    # prevent would have come back with the guard still apparently in place.
+    #
+    # What an agent name-checks is the certificate the controller PRESENTS. The
+    # anchor's job is to vouch for it, and cert_health's check 3 tests that.
+    from backend import tls_manager as _tls
+    _leaf = _tls.CERT_FILE if _tls.CERT_FILE.exists() else _trust_cert_path()
+    _uncovered = cert_uncovered_addresses(_leaf, addresses) if _leaf else []
     if _uncovered:
         raise HTTPException(
             status_code=409,

@@ -738,8 +738,14 @@ echo "Migration applied. Watch it connect:  journalctl -u {_SERVICE_NAME} -f"
 
 def _readme(include_cert: bool) -> str:
     cert_line = (
-        "  - server.crt          Controller's TLS certificate (installed to\n"
-        f"                         {_CERT_INSTALL_PATH} by run_agent.sh)\n"
+        "  - server.crt          The Controller's TRUST ANCHOR — normally its\n"
+        "                         local CA, not the server certificate itself.\n"
+        f"                         Installed to {_CERT_INSTALL_PATH} by\n"
+        "                         run_agent.sh; the agent verifies every call\n"
+        "                         against it. Because it is the CA, the\n"
+        "                         Controller can reissue its server certificate\n"
+        "                         without this file, or this agent, changing.\n"
+        "                         (The filename is historical.)\n"
         if include_cert
         else ""
     )

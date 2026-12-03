@@ -2983,7 +2983,7 @@ EOF
     exit 1
   fi
 
-  local bad=0 fp="" fixline="" tag="" text=""
+  local bad=0 fp="" fixline="" tag="" text="" anchor=""
   while IFS=$'\t' read -r tag text; do
     case "$tag" in
       OK)          _ok   "  $text" ;;
@@ -2992,6 +2992,7 @@ EOF
       BAD)         _err  "  $text" ;;
       FIX)         fixline="$text" ;;
       FINGERPRINT) fp="$text" ;;
+      ANCHOR)      anchor="$text" ;;
       COUNT)       bad="$text" ;;
     esac
   done <<< "$out"
@@ -3155,9 +3156,25 @@ sys.stdout.write(tls_manager.trust_bundle_bytes().decode())
   fi
 
   echo
-  _ok "Done. Remote agents still need the new certificate:"
-  _warn "  re-run the agent bundle on each host (or push the refreshed trust bundle)."
-  _warn "  A self-signed rotation invalidates every pin — that is by design, not a bug."
+  # WHAT THE FLEET HAS TO DO NOW depends on what it was pinned to BEFORE this
+  # ran, which is why `anchor` is captured from the audit above rather than read
+  # back afterwards (by now it is always the CA).
+  #
+  # This used to say "remote agents still need the new certificate" every single
+  # time. Under the local CA that is false for a routine reissue, and a warning
+  # that cries wolf on every run is one an operator learns to skip -- including
+  # the one time it mattered.
+  if [[ "${anchor:-}" == "local-ca" ]]; then
+    _ok "Done. The fleet needs NOTHING: agents pin this controller's CA, and"
+    _ok "  the CA did not change — only the server certificate it signs."
+  else
+    _ok "Done. This was the ONE-TIME MIGRATION onto a local CA."
+    _warn "  Every agent must be re-pinned once more, because the anchor itself"
+    _warn "  changed from the old certificate to the CA:"
+    _warn "    re-run the agent bundle on each host, or copy the new trust"
+    _warn "    bundle to /etc/sysible/controller.crt and restart sysible-agent."
+    _ok "  After this, reissuing the certificate no longer touches the fleet."
+  fi
 }
 
 usage() {
