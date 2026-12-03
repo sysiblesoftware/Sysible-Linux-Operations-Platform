@@ -124,11 +124,18 @@ def test_the_empty_state_sits_where_the_first_machine_would(tmp_path):
     # The machine node: the filled circle at the end of the branch from the icon.
     node = re.search(r'<circle cx="([\d.]+)" cy="([\d.]+)" r="4"', filled)
     assert node, "no machine node to compare against"
+    # x only, across renders: the machine column's x does not depend on how many
+    # header bands a run has.
     assert ex == float(node.group(1)), \
         f"empty text at x={ex} but a machine sits at x={node.group(1)}"
-    # And level with the server icon, whose rect is centred on cy.
-    icon = re.search(r'<rect x="31" y="([\d.]+)" width="30" height="28"', filled)
-    assert icon, "no server icon to compare against"
+
+    # y must be compared WITHIN THE SAME RENDER. It was read off the filled
+    # graphic, and the moment Terraform started drawing a column per component
+    # that graphic grew a taller header, moved its icon, and failed a test about
+    # the empty one. cy depends on the header height; the x above does not.
+    icon = re.search(r'<rect x="31" y="([\d.]+)" width="30" height="28"',
+                     _grid(EMPTY_DESTROY, "success", tmp_path))
+    assert icon, "no server icon in the empty graphic to compare against"
     assert ey == float(icon.group(1)) + 14, \
         f"empty text at y={ey} is not level with the icon at y={icon.group(1)}+14"
 

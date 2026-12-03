@@ -122,6 +122,41 @@ Enrolled 1/2 into https://controller.example.
 INVENTORY_OK = 'Built inventory "infra-1" (#4) with 2 host(s).\n'
 
 
+# One machine with a cloud-init disk, one without. Real providers differ like
+# this (a VM booted from a prepared image needs no cloud-init volume), and a
+# column per component has to say "this machine has none" rather than "not yet".
+TF_MIXED = """
+  # libvirt_volume.disk_web[0] will be created
+  + resource "libvirt_volume" "disk_web" {
+      + name = "web-1.qcow2"
+    }
+  # libvirt_cloudinit_disk.ci_web[0] will be created
+  + resource "libvirt_cloudinit_disk" "ci_web" {
+      + name = "web-1-init.iso"
+    }
+  # libvirt_domain.vm_web[0] will be created
+  + resource "libvirt_domain" "vm_web" {
+      + name = "web-1"
+    }
+  # libvirt_volume.disk_db[0] will be created
+  + resource "libvirt_volume" "disk_db" {
+      + name = "db-1.qcow2"
+    }
+  # libvirt_domain.vm_db[0] will be created
+  + resource "libvirt_domain" "vm_db" {
+      + name = "db-1"
+    }
+Plan: 5 to add, 0 to change, 0 to destroy.
+libvirt_volume.disk_web[0]: Creating...
+libvirt_volume.disk_web[0]: Creation complete after 9s
+libvirt_cloudinit_disk.ci_web[0]: Creating...
+libvirt_cloudinit_disk.ci_web[0]: Creation complete after 1s
+libvirt_domain.vm_web[0]: Creating...
+libvirt_domain.vm_web[0]: Creation complete after 3s
+libvirt_volume.disk_db[0]: Creating...
+libvirt_volume.disk_db[0]: Still creating... [1m20s elapsed]
+"""
+
 def _node(expr, setup=""):
     """Evaluate a JS expression against fleet.js + runParse.js, return its JSON."""
     code = (
@@ -132,6 +167,7 @@ def _node(expr, setup=""):
         f"const ANSIBLE = {json.dumps(ANSIBLE)};\n"
         f"const ENROLL = {json.dumps(ENROLL)};\n"
         f"const INVENTORY_OK = {json.dumps(INVENTORY_OK)};\n"
+        f"const TF_MIXED = {json.dumps(TF_MIXED)};\n"
         "const tf = P.parseRun('terraform', TF_APPLY);\n"
         "const tfd = P.parseRun('terraform', TF_DESTROY);\n"
         "const ans = P.parseRun('ansible', ANSIBLE);\n"
@@ -224,7 +260,10 @@ def test_the_legend_follows_the_step():
     Terraform's nodes."""
     tf = [l["label"] for l in _node("F.legendFor('terraform', tf)")]
     ans = [l["label"] for l in _node("F.legendFor('ansible', ans)")]
-    assert tf == ["created", "building", "planned", "error"], tf
+    assert tf[:4] == ["created", "building", "planned", "error"], tf
+    # Terraform now draws a column per COMPONENT, so a machine can have no
+    # component of a kind at all -- the legend has to name that state too.
+    assert "not part of this machine" in tf, tf
     assert "unreachable" in ans and "changed" in ans, ans
     assert tf != ans
 
@@ -366,12 +405,57 @@ def test_the_ansible_step_spreads_into_one_column_per_task():
     assert names[0] and names[0] != "Ansible"
 
 
-def test_a_step_with_no_tasks_is_still_exactly_one_column():
-    """Terraform, Inventory and Enroll get one column each -- not none, and not
-    one per resource. A step that vanished until it reported would make the
-    graphic change width as the pipeline advanced."""
+def test_a_step_with_nothing_to_break_down_is_still_exactly_one_column():
+    """Inventory and Enroll get one column each -- not none.
+
+    A step that vanished until it reported would make the graphic change width as
+    the pipeline advanced. These two have no sub-steps to show: the inventory step
+    logs a count and nothing per host, and enroll logs one line per machine, which
+    IS the per-host cell. Terraform is no longer in this list -- it has real
+    sub-steps and now draws one column each; see the component tests below.
+    """
     kinds = _node("F.runGrid(SEQ, []).cols.filter((c) => c.kind === 'stage').map((c) => c.group)")
-    assert sorted(kinds) == ["Enroll", "Inventory", "Terraform"], kinds
+    assert sorted(kinds) == ["Enroll", "Inventory"], kinds
+
+
+def test_terraform_draws_a_column_per_component():
+    """The report: "the whole pipeline should be displayed from start to finish",
+    clarified as "not just the playbooks, terraform, controller enrollment
+    inventory enrollment etc".
+
+    A VM is a disk, a cloud-init image, a NIC and the domain -- built in that
+    order, and a build that stalls stalls on one of them. One dot for all four
+    threw that away.
+    """
+    labels = _node("F.runGrid([{engine:'terraform', model: tf}], []).cols.map((c) => c.label)")
+    assert labels, "terraform contributed no columns at all"
+    assert "machine" in labels, labels
+    for l in labels:
+        assert l != "Terraform", \
+            f"terraform is still one undifferentiated column: {labels}"
+
+
+def test_the_components_are_in_build_order():
+    """disk before cloud-init before NIC before the machine. Sorted by name they
+    would read cloud-init, disk, machine, NIC -- which is not how anything is
+    built, and the column order is the only thing saying what happens first."""
+    got = _node("F.terraformComps({resources:{"
+                "'libvirt_domain.vm_a[0]':{status:'planned'},"
+                "'libvirt_network_interface.nic_a[0]':{status:'planned'},"
+                "'libvirt_volume.disk_a[0]':{status:'planned'},"
+                "'libvirt_cloudinit_disk.ci_a[0]':{status:'planned'}}})")
+    assert got == ["disk", "cloud-init", "NIC", "machine"], got
+
+
+def test_a_machine_without_a_component_is_not_called_pending():
+    """Not every machine has every component. "not yet" about something that is
+    never coming is the same lie the grey terraform dots told."""
+    cells = _node(
+        "F.runGrid([{engine:'terraform', model: P.parseRun('terraform', TF_MIXED)}], [])"
+        ".rows.map((r) => ({name: r.name, words: r.cells.map((c) => c.word)}))")
+    byname = {r["name"]: r["words"] for r in cells}
+    assert "none" in byname.get("db-1", []), byname
+    assert "none" not in byname.get("web-1", []), byname
 
 
 def test_the_machines_come_from_the_whole_sequence_not_one_step():
@@ -584,7 +668,14 @@ def test_no_change_is_not_the_same_colour_as_not_yet():
     assert nochange != _node("F.HOST_COLOR.skipped")
     # It is a success, so it carries the ok colour, drawn as a ring.
     assert nochange == _node("F.HOST_COLOR.ok")
-    assert _node("[...F.HOLLOW]") == ["nochange", "notrun"]
+    assert sorted(_node("[...F.HOLLOW]")) == ["absent", "nochange", "notrun"]
+    # Same rule for every hollow state, not just the one that prompted it: a
+    # machine with no component of a kind must not be drawn in the pending grey
+    # either. It first was, and this test caught it.
+    absent = _node("F.HOST_COLOR.absent")
+    assert absent != _node("F.HOST_COLOR.pending"), \
+        "absent reuses the pending colour -- the same dot with a new name"
+    assert absent != nochange and absent != _node("F.HOST_COLOR.notrun")
 
 
 def test_the_legend_names_every_state_the_grid_can_draw():

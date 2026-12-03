@@ -34,12 +34,18 @@ export const HOST_COLOR = {
   // pending grey: that is the exact confusion being fixed, and a new state in
   // the same colour as the old one is no fix at all.
   nochange: 'var(--ok,#63c869)',
+  // A machine this step never had a component of -- not pending, not failed.
+  // DELIBERATELY NOT the pending grey (#7d8ca3): a new state drawn in the old
+  // state's colour is the same indistinguishable dot with a different name
+  // behind it, which is the whole complaint the "no change" state came from.
+  // Dimmer than every live state, and drawn hollow.
+  absent: 'var(--line-strong,#33405a)',
 }
 
 // States drawn as a ring rather than a filled dot: nothing HAPPENED to this
 // machine at this step. The colour then says why -- green because that was fine,
 // purple because the step never reached it.
-export const HOLLOW = new Set(['nochange', 'notrun'])
+export const HOLLOW = new Set(['nochange', 'notrun', 'absent'])
 
 // Friendly component label from a resource address.
 export function compKind(addr) {
@@ -102,6 +108,27 @@ export function sharedOf(model) {
     .filter(([addr]) => !MACHINE_ADDR.test(addr))
     .map(([addr, r]) => ({ addr, kind: compKind(addr), ...r }))
     .sort((a, b) => a.addr.localeCompare(b.addr))
+}
+
+// Terraform's own sub-steps. A VM is not one action: it is a disk, a cloud-init
+// image, a NIC and the domain itself, created in that order, and a build that
+// stalls does it on ONE of them -- almost always the disk, while the base image
+// copies. Collapsing all four into a single dot threw that away.
+//
+// Reported as "the whole pipeline should be displayed from start to finish",
+// clarified as "not just the playbooks, terraform, controller enrollment
+// inventory enrollment etc": Ansible had a column per task and every other step
+// had one dot for everything it did.
+const TF_COMP_ORDER = { disk: 0, 'cloud-init': 1, NIC: 2, machine: 3 }
+
+export function terraformComps(model) {
+  // The component kinds THIS run has, in build order. Derived from the run
+  // rather than hardcoded: a provider with no separate NIC resource, or an extra
+  // kind, must not produce an empty column or lose one.
+  const kinds = new Set()
+  for (const m of machinesOf(model)) for (const c of m.comps) kinds.add(c.kind)
+  return [...kinds].sort((a, b) =>
+    (TF_COMP_ORDER[a] ?? 9) - (TF_COMP_ORDER[b] ?? 9) || a.localeCompare(b))
 }
 
 export const machineLabel = (m) =>
@@ -220,6 +247,8 @@ export function legendFor(engine, model) {
       { key: 'in-progress', label: d ? 'destroying' : 'building', color: TF_COLOR['in-progress'] },
       { key: 'planned', label: 'planned', color: TF_COLOR.planned },
       { key: 'error', label: 'error', color: TF_COLOR.error },
+      // Drawn hollow: a machine with no component of that kind at all.
+      { key: 'absent', label: 'not part of this machine', color: HOST_COLOR.absent },
     ]
   }
   if (engine === 'enroll') {
@@ -295,7 +324,15 @@ export function runGrid(stages, extra = []) {
   const cols = []
   list.forEach((s, si) => {
     const tasks = (s && s.engine === 'ansible' && s.model && s.model.tasks) || 0
-    if (tasks > 0) {
+    const comps = (s && s.engine === 'terraform' && s.model) ? terraformComps(s.model) : []
+    if (comps.length) {
+      for (const k of comps) {
+        cols.push({
+          kind: 'tfcomp', stageIndex: si, engine: 'terraform',
+          group: stepLabel('terraform'), label: k, comp: k,
+        })
+      }
+    } else if (tasks > 0) {
       for (let i = 0; i < tasks; i++) {
         cols.push({
           kind: 'task', stageIndex: si, engine: 'ansible', group: stepLabel('ansible'),
@@ -318,6 +355,25 @@ export function runGrid(stages, extra = []) {
     name,
     cells: cols.map((c) => {
       const s = list[c.stageIndex] || {}
+      if (c.kind === 'tfcomp') {
+        const m = machinesOf(s.model).find((x) => machineLabel(x) === name)
+        const comp = m && m.comps.find((x) => x.kind === c.comp)
+        if (!comp) {
+          // This machine has no component of this kind. Saying "not yet" would be
+          // a lie about something that is never coming.
+          return { status: 'absent', word: 'none', color: HOST_COLOR.absent,
+                   detail: `this machine has no ${c.comp}`, step: c.group, label: c.label }
+        }
+        const d = isDestroy(s.model)
+        const word = comp.status === 'complete' ? (d ? 'destroyed' : 'created')
+          : comp.status === 'in-progress' ? (d ? 'destroying' : 'building')
+            : comp.status === 'error' ? 'error' : 'planned'
+        return {
+          status: comp.status, word, color: TF_COLOR[comp.status] || HOST_COLOR.pending,
+          detail: comp.took ? `in ${comp.took}` : (comp.elapsed || ''),
+          step: c.group, label: c.label,
+        }
+      }
       if (c.kind === 'task') {
         const st = effectiveTasks(s.model, name, !!(s.model && s.model.recap))[c.task] || 'pending'
         return {
