@@ -3078,9 +3078,32 @@ def run_pipeline_adhoc(request: Request, body: dict = Body(...), user: str = Dep
 @app.get("/pipelines/runs/{group_id}")
 def pipeline_group_runs(group_id: str, request: Request, user: str = Depends(current_user)):
     """The runs of one launched pipeline, in order — powers the sequence strip in
-    the run visualizer."""
+    the run visualizer.
+
+    ORG-SCOPED, like GET /runs/{run_id} beside it. This route returns the SAME
+    run rows that one does, and it had no org check at all: any signed-in
+    identity, in any organization, could read another tenant's pipeline -- the
+    project, the playbooks, the targeted hosts, the status of each step, and
+    extra_vars masked only by ROLE, never by membership. A viewer with the
+    operator role in their OWN org saw another tenant's variables in full.
+
+    group_id is secrets.token_hex(8), so this was not enumerable -- but an
+    unguessable identifier is not authorization, and a group id travels: it is
+    returned on every run row, sits in the console URL, and lands in logs and
+    audit entries.
+
+    Scoped per run rather than once, because runs_in_group() is not guaranteed
+    to be single-org, and an empty result is a 404 rather than an empty list so
+    the route cannot be used to confirm a group id exists.
+    """
     role = _session_or_401(request)["role"]
-    return {"runs": [_mask_extra_vars(r, role) for r in db.runs_in_group(group_id)]}
+    rows = db.runs_in_group(group_id)
+    if not rows:
+        raise HTTPException(status_code=404, detail="Pipeline not found.")
+    for r in rows:
+        proj = db.get_project(r["project_id"]) if r.get("project_id") else None
+        _guard_object_org(request, (proj or {}).get("org_id"), "viewer")
+    return {"runs": [_mask_extra_vars(r, role) for r in rows]}
 
 
 # ---- saved pipelines (named, re-runnable sequences) ----
