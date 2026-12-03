@@ -79,6 +79,12 @@ def init_db() -> None:
                 sha256      TEXT NOT NULL,
                 size        INTEGER NOT NULL,
                 captured_at INTEGER NOT NULL,
+                -- The file's permission bits, for the same reason
+                -- restore_point_entries carries them: a restore that recreates
+                -- a file the host no longer has takes the mode from here or
+                -- from nowhere. 0 means "not recorded" -- an older agent, or a
+                -- snapshot taken before this column existed.
+                mode        INTEGER NOT NULL DEFAULT 0,
                 FOREIGN KEY (sha256) REFERENCES blobs(sha256)
             );
             CREATE INDEX IF NOT EXISTS ix_versions_host_path
@@ -167,6 +173,31 @@ def init_db() -> None:
             );
             """
         )
+        _ensure_columns(c)
+
+
+def _ensure_columns(c: sqlite3.Connection) -> None:
+    """Add columns the schema above gained after a store was already created.
+
+    CREATE TABLE IF NOT EXISTS does NOTHING to a table that exists, so a column
+    added up there reaches new installs only. Every store already in service
+    would keep the old `versions` and then fail the INSERT in ingest_snapshot
+    with "table versions has no column named mode" -- config backup, broken by
+    an upgrade, on every host at once.
+
+    This is the first migration in this file. It is written as a table-driven
+    loop so the next one is a line rather than a decision, and it is idempotent:
+    PRAGMA table_info is the check, so a second run does nothing. ALTER TABLE
+    ADD COLUMN with a DEFAULT is O(1) in SQLite and never rewrites rows.
+    """
+    want = {"versions": (("mode", "INTEGER NOT NULL DEFAULT 0"),)}
+    for table, cols in want.items():
+        have = {r["name"] for r in c.execute("PRAGMA table_info(%s)" % table)}
+        if not have:
+            continue  # table not created yet; the schema above will carry it
+        for name, decl in cols:
+            if name not in have:
+                c.execute("ALTER TABLE %s ADD COLUMN %s %s" % (table, name, decl))
 
 
 def _sha(data: bytes) -> str:
@@ -251,9 +282,16 @@ def ingest_snapshot(host_id: str, label: str, files: list[dict]) -> dict:
             if last and last["sha256"] == sha:
                 continue  # unchanged since last capture — no new version
             _store_blob(c, data)
+            # Only a real JSON integer counts as a recorded mode. A string would
+            # be ambiguous in the one way that matters -- "420" is a plausible
+            # decimal spelling of 0o644 -- so anything else reads as "not
+            # recorded" and the agent falls back safely rather than writing a
+            # silently wrong mode.
+            raw_mode = f.get("mode")
+            mode = (int(raw_mode) & 0o7777) if isinstance(raw_mode, int) else 0
             c.execute(
-                "INSERT INTO versions(host_id, path, sha256, size, captured_at) "
-                "VALUES(?,?,?,?,?)", (host_id, path, sha, len(data), now))
+                "INSERT INTO versions(host_id, path, sha256, size, captured_at, mode) "
+                "VALUES(?,?,?,?,?,?)", (host_id, path, sha, len(data), now, mode))
             _prune_versions(c, host_id, path)
             changed += 1
     return {"host_id": host_id, "received": len(files or []), "changed": changed}
@@ -369,7 +407,16 @@ def restore_payload(host_id: str, restore_id: int) -> tuple[dict, bytes] | None:
         b = _version_blob(c, host_id, r["path"], r["sha256"])
         if b is None:
             return None
-        return dict(r), b
+        meta = dict(r)
+        # The mode belongs to the VERSION, not to the restore row: a restore
+        # names a path and a digest, and that pair is exactly what the agent is
+        # about to write. 0, or no row at all, means none was recorded.
+        v = c.execute(
+            "SELECT mode FROM versions WHERE host_id=? AND path=? AND sha256=? "
+            "ORDER BY captured_at DESC, id DESC LIMIT 1",
+            (host_id, r["path"], r["sha256"])).fetchone()
+        meta["mode"] = (int(v["mode"]) & 0o7777) if v and v["mode"] else 0
+        return meta, b
 
 
 def ack_restore(host_id: str, restore_id: int, ok: bool = True) -> bool:

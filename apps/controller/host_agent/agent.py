@@ -1771,7 +1771,12 @@ def _fb_collect():
             truncated = True
             return
         total += len(b64)
-        files.append({"path": fp, "content_b64": b64})
+        files.append({"path": fp, "content_b64": b64,
+                      # The permission bits, so a restore that has to RECREATE
+                      # this file has something to set them from. Without it the
+                      # restoring agent's umask decided, and a recreated
+                      # /etc/shadow came back readable by every local user.
+                      "mode": st.st_mode & 0o7777})
 
     for root in roots:
         if os.path.isfile(root):
@@ -2182,6 +2187,15 @@ def _fb_apply_restore(state, item):
     # (when it sent both). An agent that reads this name talks to any build.
     path = r.headers.get("X-Flashback-Path") or item.get("path") or ""
     want = (r.headers.get("X-Flashback-Sha256") or "").lower()
+    # Four octal digits ("0644") when the snapshot recorded this file's mode. The
+    # header is ABSENT when it did not -- an older Flashback, or a capture from
+    # before the mode was kept -- and absent must not look like 0644 or like 0.
+    # Parsed base 8 to match how it is sent. 0 means "nothing recorded", which is
+    # what decides the fallback in _fb_apply_restore below.
+    try:
+        want_mode = int(r.headers.get("X-Flashback-Mode") or "0", 8) & 0o7777
+    except ValueError:
+        want_mode = 0
     content = r.content
     allowed, why = _fb_restorable(path)
     if not allowed:
@@ -2217,13 +2231,34 @@ def _fb_apply_restore(state, item):
         try:
             mode = os.stat(path).st_mode & 0o7777
         except OSError:
-            pass
-        with open(tmp, "wb") as fh:
+            # RECREATING A FILE THAT IS NOT THERE -- which is the headline use of
+            # a config time machine, so it is not a corner. There is no mode on
+            # disk to keep, so it must come from the snapshot; until the snapshot
+            # carried one the umask decided, and root's default umask makes 0644.
+            # A recreated /etc/shadow, sudoers, ssh host key or wireguard conf
+            # came back readable by every local user. Flashback's own schema says
+            # why: "mode, uid and gid are not decoration".
+            #
+            # With nothing recorded (a snapshot from before this), 0600 is the
+            # only safe guess. A file that should have been readable is one chmod
+            # away and the line below says so out loud; a secret handed to every
+            # user on the host cannot be taken back.
+            mode = want_mode or 0o600
+            if not want_mode:
+                print(f"[agent] restore {rid}: recreating {path}, and this snapshot "
+                      f"recorded no mode - writing it 0600 (root only). chmod it "
+                      f"if it needs to be readable more widely.")
+        # 0600 AT CREATION, not after the write: open() creates with the umask, so
+        # the bytes would sit world-readable for as long as the write takes, which
+        # for a secret is long enough. O_NOFOLLOW so a symlink planted at the temp
+        # path cannot redirect the write somewhere else.
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+                     | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        with os.fdopen(fd, "wb") as fh:
             fh.write(content)
             fh.flush()
             os.fsync(fh.fileno())
-        if mode is not None:
-            os.chmod(tmp, mode)
+        os.chmod(tmp, mode)
         os.replace(tmp, path)
         print(f"[agent] restore {rid}: wrote {path} ({len(content)} bytes)")
     except OSError as e:

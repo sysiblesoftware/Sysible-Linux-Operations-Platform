@@ -517,7 +517,12 @@ def agent_snapshot(request: Request, body: dict = Body(...)) -> dict:
                 raise HTTPException(status_code=400, detail=f"bad base64 for {path}")
         else:
             content = f.get("content", "")
-        files.append({"path": path, "content": content})
+        # Carry the mode through. This reshape kept path and content only, so a
+        # mode the agent had sent was dropped one hop before the store -- and a
+        # restore that recreates a missing file had nothing to take it from.
+        raw_mode = f.get("mode")
+        files.append({"path": path, "content": content,
+                      "mode": raw_mode if isinstance(raw_mode, int) else 0})
     try:
         return store.ingest_snapshot(host_id, label, files)
     except ValueError as e:
@@ -760,6 +765,25 @@ def agent_restores(request: Request, host_id: str = Query(...)) -> list:
     return store.pending_restores(host_id)
 
 
+def _mode_header(meta: dict) -> dict:
+    """{"X-Flashback-Mode": "0644"} when a mode was recorded, else {}.
+
+    FOUR OCTAL DIGITS WITH A LEADING ZERO, so the other end cannot read it as
+    decimal: "420" is a plausible decimal spelling of 0o644 and would be a
+    silently wrong mode on a file the agent is recreating.
+
+    ABSENT, not "0000", when nothing was recorded. The agent has to tell "the
+    snapshot says 0" apart from "the snapshot does not say", because only the
+    second may fall back to a safe default -- and an older Flashback that sends
+    no header at all must look identical to a newer one that has nothing to say.
+    """
+    try:
+        mode = int(meta.get("mode") or 0) & 0o7777
+    except (TypeError, ValueError):
+        return {}
+    return {"X-Flashback-Mode": "%04o" % mode} if mode else {}
+
+
 @app.get("/api/agent/restores/{restore_id}/payload")
 def agent_restore_payload(request: Request, restore_id: int, host_id: str = Query(...)):
     _require_agent(request)
@@ -780,6 +804,7 @@ def agent_restore_payload(request: Request, restore_id: int, host_id: str = Quer
             "X-Flashback-Path": meta["path"],
             "X-Flashback-Sha256": meta["sha256"],
             "Content-Disposition": 'attachment; filename="restore.bin"',
+            **_mode_header(meta),
         },
     )
 

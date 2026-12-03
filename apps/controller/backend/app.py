@@ -2415,8 +2415,12 @@ def agent_config_restore_payload(host_id: str, restore_id: int,
         # life; the two days it was called Baseline it sent X-Baseline-*
         # alongside, never instead. Every agent build reads X-Flashback-*, so
         # this reaches all of them — including hosts powered off for weeks.
+        # Mode only when there is one. An empty X-Flashback-Mode would read to
+        # the agent as a recorded mode rather than as a snapshot that never had
+        # one, and those two must not look alike: only the second may fall back.
         headers={"X-Flashback-Path": meta["path"],
-                 "X-Flashback-Sha256": meta["sha256"]},
+                 "X-Flashback-Sha256": meta["sha256"],
+                 **({"X-Flashback-Mode": meta["mode"]} if meta.get("mode") else {})},
     )
 
 
