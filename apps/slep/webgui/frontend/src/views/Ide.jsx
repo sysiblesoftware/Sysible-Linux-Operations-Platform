@@ -996,6 +996,44 @@ function FileTarget({ value, onChange, files, placeholder }) {
   )
 }
 
+// One Ansible step, several playbooks. REPORTED against the Run pipeline dialog,
+// which needed a whole row per playbook -- engine, target, inventory, credential,
+// options -- when the only thing that differed was the filename:
+//
+//   "There should definitely be a way to run several playbooks in the same
+//    pipeline without having to this"
+//
+// Each playbook still becomes ITS OWN RUN, sharing this row's inventory,
+// credential and options. That is deliberate and was chosen over one
+// `ansible-playbook a.yml b.yml` invocation: it keeps a column in the run
+// graphic, a log, and a pass/fail per playbook, which is exactly what the
+// repeated rows gave. Only the typing goes away.
+//
+// Ansible only -- the backend expands `targets` for that engine alone, so
+// offering it for molecule would promise something that never happens.
+function PlaybookTargets({ value, onChange, files, placeholder }) {
+  const list = (Array.isArray(value) && value.length) ? value : [value || '']
+  const set = (i, v) => onChange(list.map((x, j) => (j === i ? v : x)))
+  const del = (i) => onChange(list.filter((_, j) => j !== i))
+  return (
+    <span style={{ display: 'flex', flexDirection: 'column', gap: 4, flex: '1 1 auto', minWidth: 0 }}>
+      {list.map((pb, i) => (
+        <span className="row" key={i} style={{ gap: 4 }}>
+          {list.length > 1 && <span className="faint" style={{ fontSize: 11, width: 14 }}>{i + 1}.</span>}
+          <FileTarget value={pb} onChange={(v) => set(i, v)} files={files} placeholder={placeholder} />
+          {list.length > 1 && (
+            <button type="button" className="ghost sm" title={`Remove ${pb || 'this playbook'}`}
+                    onClick={() => del(i)}>✕</button>
+          )}
+        </span>
+      ))}
+      <button type="button" className="ghost sm" style={{ alignSelf: 'flex-start' }}
+              title="Run another playbook in this step — same inventory, credential and options. Each one still becomes its own run."
+              onClick={() => onChange([...list, ''])}>＋ playbook</button>
+    </span>
+  )
+}
+
 export function RunModal({ project, currentFile, onClose, onLaunched, initial }) {
   const ini = initial || {}
   const [engine, setEngine] = useState(ini.engine || 'ansible')
@@ -1406,8 +1444,13 @@ export function PipelineModal({ project, currentFile, initialSteps, initialName,
             : (<>
                 {st.kind === 'terraform'
                   ? <select value={st.target} onChange={(e) => upd(i, { target: e.target.value })} title="Terraform runs the whole project directory, not one file -- main.tf, variables.tf and outputs.tf are read together -- so this is an action, not a file to pick. plan shows what would change and changes nothing; apply is what builds the VMs; destroy removes them." style={{ flex: '1 1 auto', minWidth: 0 }}><option>plan</option><option>apply</option><option>destroy</option></select>
-                  : <FileTarget value={st.target} onChange={(v) => upd(i, { target: v })} files={filesFor(st.kind)}
-                                placeholder={'playbook.yml'} />}
+                  : st.kind === 'ansible'
+                    ? <PlaybookTargets
+                        value={(st.targets && st.targets.length) ? st.targets : (st.target ? [st.target] : [''])}
+                        onChange={(l) => upd(i, { targets: l, target: l[0] || '' })}
+                        files={filesFor(st.kind)} placeholder={'playbook.yml'} />
+                    : <FileTarget value={st.target} onChange={(v) => upd(i, { target: v })} files={filesFor(st.kind)}
+                                  placeholder={'playbook.yml'} />}
                 {st.kind === 'terraform'
                   ? <select value={st.tool} onChange={(e) => upd(i, { tool: e.target.value })} title="Tool" style={{ width: 150 }}><option value="terraform">Terraform</option><option value="tofu">OpenTofu</option></select>
                   : <select value={st.inventory_id} onFocus={loadInvs} onChange={(e) => invChange(i, e.target.value)} title="Inventory (hosts to target)" style={{ width: 150 }}>

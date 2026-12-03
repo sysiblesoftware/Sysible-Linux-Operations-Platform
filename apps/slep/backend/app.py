@@ -2564,6 +2564,39 @@ def _dispatch_run(project, kind, target, inventory_id, credential_id, extra_vars
 _PSEUDO_STEPS = ("inventory", "enroll")
 
 
+def _step_targets(step, kind) -> list:
+    """The playbooks one step runs -- several, for a multi-playbook Ansible step.
+
+    REPORTED against the Run pipeline dialog, which had two Ansible rows differing
+    only in the filename, each restating the inventory and the credential:
+    "There should definitely be a way to run several playbooks in the same
+    pipeline without having to this."
+
+    A step row may now carry `targets`. It expands into ONE RUN PER PLAYBOOK,
+    sharing the row's inventory, credential and options -- which is what the
+    repeated rows produced, so Runs and the run graphic keep a column, a log and
+    a pass/fail per playbook exactly as before. The alternative, one
+    `ansible-playbook a.yml b.yml` invocation, would have collapsed all of that
+    into a single row.
+
+    `target` still carries the FIRST playbook, so every reader that predates
+    `targets` -- the validator, a saved pipeline opened by an older build, the run
+    row itself -- keeps working on its own terms instead of seeing an empty
+    target.
+    """
+    if kind == "ansible":
+        many = step.get("targets")
+        if isinstance(many, (list, tuple)):
+            out = []
+            for t in many:
+                t = str(t or "").strip()
+                if t and t not in out:          # a repeat would run it twice
+                    out.append(t)
+            if out:
+                return out
+    return [str(step.get("target") or "").strip()]
+
+
 def _validate_steps(steps):
     if not steps:
         raise HTTPException(status_code=400, detail="A pipeline needs at least one step.")
@@ -2819,10 +2852,13 @@ def _dispatch_pipeline(project, steps, actor, stop_on_failure=True):
         _assert_step_org(_porg, s.get("credential_id"), s.get("inventory_id"))
         # AFTER the template expansion above, so a template's resolved playbook
         # is checked rather than the template id that stood in for it.
-        _assert_runnable_playbook(project, kind, str(s.get("target") or "").strip())
-        target = str(s.get("target") or "").strip() or (
-            "from VMs" if kind == "inventory" else "→ Controller" if kind == "enroll" else "")
-        plan.append((s, kind, target))
+        # One plan entry per playbook. For every other engine _step_targets gives
+        # back the single target, so this loop runs once and behaves as before.
+        for one in _step_targets(s, kind):
+            _assert_runnable_playbook(project, kind, one)
+            target = one or (
+                "from VMs" if kind == "inventory" else "→ Controller" if kind == "enroll" else "")
+            plan.append(({**s, "target": one}, kind, target))
 
     # ...and only now the rows, every one of which will be executed.
     for s, kind, target in plan:
