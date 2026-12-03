@@ -675,6 +675,22 @@ def controller_sync(request: Request, user: str = Depends(require_operator)):
         return controller.sync()
     except controller.ControllerError as e:
         raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:  # noqa: BLE001 - see below
+        # ANYTHING ELSE used to leave as an unhandled 500 with no body, and the
+        # console then had nothing to show: FastAPI sends no `detail` for an
+        # unhandled error, and res.statusText is the EMPTY STRING over HTTP/2, so
+        # the browser's Error carried no message at all. The sidebar fell back to
+        # "The Controller sync failed." -- which is what the reporter was looking
+        # at after three rounds of this, and it named neither the fault nor a next
+        # step.
+        #
+        # A sync is an operator action behind require_operator, and the operator
+        # is the person who has to fix whatever broke, so say what it was.
+        _log.exception("controller sync failed")
+        raise HTTPException(
+            status_code=500,
+            detail=f"The Controller sync failed inside Connect: "
+                   f"{type(e).__name__}: {e}")
 
 
 # ---------------------------------------------------------------- fleet actions
