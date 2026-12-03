@@ -20,7 +20,10 @@ product saying the word "certificate".
 refusal at download time is the LAST place to find out. This module is the
 check: it compares, in one pass,
 
-  * the certificate uvicorn serves against every address it must authenticate,
+  * the certificate on disk against every address it must authenticate,
+  * THE CERTIFICATE UVICORN IS ACTUALLY SERVING against the one on disk, because
+    uvicorn loads it once at start and a reissue whose restart did not happen
+    leaves the two disagreeing -- invisible to every file-based check here,
   * the trust anchor handed to new agents against the certificate it is supposed
     to anchor (a stale trust.crt pins agents to a cert that no longer exists),
   * expiry, which breaks a correctly-named cert just as completely.
@@ -68,6 +71,61 @@ def _san(leaf):
         return ([], [])
 
 
+def served_fingerprint(timeout: float = 2.0) -> str:
+    """The fingerprint of the certificate uvicorn is ACTUALLY SERVING, or "".
+
+    EVERY OTHER CHECK IN THIS MODULE READS A FILE. uvicorn loads its certificate
+    once, when it starts, so after a reissue the files on disk and the bytes on
+    the wire disagree until the process restarts -- and restart_backend() runs in
+    a daemon thread and swallows every failure, so it can fail to happen without
+    anyone being told.
+
+    A file-based audit cannot see that gap, and this module called the platform
+    "consistent across the platform" while a four-host fleet could not enrol
+    against it: the agents had re-fetched the OLD cert that was still being
+    served, SLEP had been re-pinned to the NEW one on disk, and no check
+    anywhere in the product looked at the difference.
+
+    verify_mode is CERT_NONE deliberately, and it is NOT the `curl -k` mistake.
+    The point is to READ the certificate being presented, so the handshake has
+    to complete precisely when that certificate is the wrong one. Nothing here
+    trusts what it reads: the fingerprint is then compared against the file.
+    `curl -k` skipped the comparison; this exists to make it.
+
+    Returns "" when the probe cannot run at all -- nothing listening, no TLS,
+    refused. That is not evidence of anything either way, so the caller reports
+    it as unknown rather than as a fault.
+    """
+    import os
+    import socket
+    import ssl
+
+    port = 9000
+    try:
+        port = int(os.environ.get("SYSIBLE_BACKEND_PORT") or 9000)
+    except (TypeError, ValueError):
+        pass
+
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=timeout) as raw:
+            with ctx.wrap_socket(raw, server_hostname="localhost") as tls:
+                der = tls.getpeercert(binary_form=True)
+    except Exception:    # noqa: BLE001 - refused, not listening, plain HTTP, timeout
+        return ""
+    if not der:
+        return ""
+    try:
+        from cryptography import x509
+        # Fingerprinted by the SAME helper the file side uses, so the two values
+        # are comparable by construction rather than by matching formats twice.
+        return tls_manager._sha256_fingerprint(x509.load_der_x509_certificate(der))
+    except Exception:    # noqa: BLE001 - unparseable DER
+        return ""
+
+
 def report(config: dict = None) -> dict:
     """Everything the controller itself can say about its TLS identity.
 
@@ -95,6 +153,8 @@ def report(config: dict = None) -> dict:
         "uncovered": [],
         "bundle_uncovered": [],
         "trust_fingerprint": "",
+        # "" means the probe could not run, NOT that the wire agrees.
+        "served_fingerprint": "",
         "expires": "",
         "days_remaining": None,
         "problems": [],
@@ -162,7 +222,25 @@ def report(config: dict = None) -> dict:
     elif pin:
         out["trust_fingerprint"] = UNREADABLE
 
-    # 4. Expiry. A perfectly named cert that has run out fails exactly as hard.
+    # 4. WHAT IS ACTUALLY ON THE WIRE. The three checks above compare files to
+    #    each other; this one compares the serving process to the files. A
+    #    reissue whose restart silently did not happen leaves a controller
+    #    serving a certificate that nothing is pinned to any more, and the fix
+    #    is a RESTART -- reissuing again rotates the cert a second time and
+    #    strands the fleet further, which is why this code is in UNFIXABLE.
+    out["served_fingerprint"] = served_fingerprint()
+    if (out["served_fingerprint"]
+            and out["served_fingerprint"] != out["fingerprint"]):
+        out["problems"].append({
+            "code": "stale_server",
+            "detail": "the Controller is still SERVING an older certificate "
+                      "than the one on disk, so it has not restarted since the "
+                      "last reissue. Agents and apps that pin the new one "
+                      "cannot complete a handshake with it. RESTART the "
+                      "Controller container -- do not reissue again, which "
+                      "would rotate the certificate a second time"})
+
+    # 5. Expiry. A perfectly named cert that has run out fails exactly as hard.
     if meta["is_expired"]:
         out["problems"].append({
             "code": "expired",
@@ -220,9 +298,11 @@ def repair(config: dict = None) -> dict:
 
 
 # Codes whose remedy is NOT `--fix`: reissuing a self-signed cert over an
-# admin's PKI cert is a downgrade, and a controller with no configured address
-# has nothing for any cert to cover.
-UNFIXABLE = ("pki", "no_address")
+# admin's PKI cert is a downgrade, a controller with no configured address has
+# nothing for any cert to cover, and a controller that has not restarted needs a
+# restart -- another reissue would rotate the cert again and invalidate the pins
+# that are currently correct.
+UNFIXABLE = ("pki", "no_address", "stale_server")
 
 
 def render(data: dict = None) -> str:
@@ -251,6 +331,13 @@ def render(data: dict = None) -> str:
     add("INFO", "  covers: %s" % (", ".join(data["san_dns"] + data["san_ips"]) or "nothing"))
     if data["bundle"]:
         add("INFO", "  agents are told to call: %s" % ", ".join(data["bundle"]))
+    # Positively state that the wire was checked. Silence here used to mean
+    # "the files agree with each other", which is not the same thing and was
+    # read as if it were.
+    if not data.get("served_fingerprint"):
+        add("INFO", "  on the wire: could not be read from inside the container")
+    elif data["served_fingerprint"] == data["fingerprint"]:
+        add("INFO", "  on the wire: the Controller is serving this certificate")
 
     codes = {p["code"] for p in data["problems"]}
     for p in data["problems"]:
