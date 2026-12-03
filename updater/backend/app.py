@@ -342,7 +342,26 @@ def status(request: Request, refresh: bool = False) -> dict:
         # which is what lets these two line up.
         _attach_modules(row, key, compose)
         out.append(row)
-    return {"apps": out, "job": jobs.current()}
+    return {
+        "apps": out,
+        "job": jobs.current(),
+        # WHETHER THIS SERVICE IS SHARING THE PLATFORM-WIDE SECRET.
+        #
+        # True means SYSIBLE_UPDATER_SECRET is unset and we fell back to
+        # SYSIBLE_SSO_SHARED_SECRET, which every service on this network holds --
+        # so any one of them can reach the host's Docker socket through this
+        # service. That was said once, on stdout, at start. Nobody reads a
+        # container's stdout, and this is the one warning on the platform whose
+        # consequence is root on the host, so Administration gets to show it.
+        #
+        # It took on sharper edges than it looks: the Connect terminal handed its
+        # whole environment, that secret included, to any operator who opened a
+        # shell -- so on a legacy install the chain ran operator -> `env` ->
+        # POST here with X-Sysible-Role: superuser -> Docker socket. The terminal
+        # leak is fixed; this is the other end of the same chain, and an operator
+        # cannot act on it while it is only in a log.
+        "shared_secret_fallback": _SHARED_FALLBACK,
+    }
 
 
 def _attach_modules(row: dict, key: str, compose) -> None:
