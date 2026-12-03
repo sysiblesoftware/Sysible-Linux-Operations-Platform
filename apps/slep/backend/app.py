@@ -1033,9 +1033,45 @@ def delete_project(pid: int, request: Request, user: str = Depends(current_user)
 
 # ------------------------------------------------------------------ project files (IDE)
 def _safe_path(pid: int, rel: str) -> Path:
+    """Resolve `rel` inside project `pid`, or refuse.
+
+    Containment itself was already right: resolve() collapses `..` and follows
+    symlinks before the check, so neither `../../etc/passwd` nor a symlink
+    planted in the project gets out.
+
+    What it did NOT refuse was the project root ITSELF, and every caller trusted
+    it. `DELETE /projects/{pid}/file?path=` resolved to the root, delete_path saw
+    a directory and called shutil.rmtree on it: the whole working tree, .git and
+    its history included, removed -- and answered `200 {"status":"deleted"}`.
+    `path=.` and `path=a/..` did the same. db.project_dir() then recreates the
+    empty directory on the next request, so the project still appears to exist.
+    Total silent data loss from a request that reads like a no-op, available to
+    an operator and to any UI bug that sends an empty string.
+
+    No route has a legitimate reason to target the root -- the rest are
+    read/write/create/rename of something INSIDE it -- so the root is refused
+    here, once, rather than guarded at five call sites.
+
+    The same absence of validation turned three other inputs into unhandled
+    500s: `PUT path=.` (IsADirectoryError), rename with an empty `from`
+    (OSError EINVAL) and any path containing a NUL byte (ValueError, raised by
+    pathlib before the comparison ran).
+    """
     root = db.project_dir(pid).resolve()
-    target = (root / (rel or "").lstrip("/")).resolve()
-    if target != root and root not in target.parents:
+    rel = rel or ""
+    if "\x00" in rel:
+        # pathlib raises ValueError on a NUL byte, which escapes as a 500.
+        raise HTTPException(status_code=400, detail="Path contains a null byte.")
+    try:
+        target = (root / rel.lstrip("/")).resolve()
+    except (ValueError, OSError):
+        raise HTTPException(status_code=400, detail="That path cannot be read.")
+    if target == root:
+        raise HTTPException(
+            status_code=400,
+            detail="That is the project directory itself, not a file in it. "
+                   "Delete the project from the project list instead.")
+    if root not in target.parents:
         raise HTTPException(status_code=400, detail="Path escapes the project directory.")
     return target
 
