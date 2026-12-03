@@ -359,15 +359,11 @@ def connect_with_credentials(base_url: str, username: str, password: str, totp_c
     payload = {"username": username, "password": password}
     if totp_code:
         payload["totp_code"] = totp_code
-    cert = ""
-    try:
-        resp = _do_request("POST", base + "/auth/api-key", json_body=payload, verify=True, timeout=20)
-    except requests.exceptions.SSLError:
-        cert = _fetch_server_cert(base)
-        resp = _do_request("POST", base + "/auth/api-key", json_body=payload,
-                          verify=_ca_path(cert), timeout=20)
-    except requests.exceptions.RequestException as e:
-        raise ControllerError(f"could not reach the Controller at {base}: {e}")
+    resp, cert = _with_tofu(
+        base,
+        lambda verify: _do_request("POST", base + "/auth/api-key", json_body=payload,
+                                   verify=(True if verify is None else verify),
+                                   timeout=20))
     if resp.status_code == 404:
         raise ControllerError("This Controller doesn't support username/password connect (older "
                               "build) — use its backend API key instead.")
@@ -556,6 +552,61 @@ def _name_mismatch(exc):
     return None
 
 
+def _with_tofu(base_url: str, attempt):
+    """Run `attempt(verify)`, handling a TLS failure the ONE way.
+
+    Returns (result, pem) where pem is the certificate newly pinned, or "" if
+    nothing was re-pinned.
+
+    Two call sites needed this -- the request path and the username/password
+    attach -- and each had its own copy. Both copies had the same two defects,
+    which is what a second copy is for: the retry inside the handler escaped
+    uncaught, and a NAME mismatch was re-pinned at even though re-pinning cannot
+    fix a name. One of them is the attach path, so the failure arrived exactly
+    when an operator was trying to reconnect after it broke.
+    """
+    try:
+        return attempt(None), ""
+    except requests.exceptions.SSLError as first:
+        why = _name_mismatch(first)
+        if why:
+            # RE-PINNING CANNOT FIX A NAME. requests verifies the hostname
+            # against the certificate whatever CA bundle it is handed, so the
+            # re-pin would discard the pin and fail identically. This is the
+            # failure that cost days once: the first certificate's SAN omitted
+            # the compose alias `controller`, and "certificate is not valid for
+            # 'controller'" went unfound because every probe used `curl -k`,
+            # which skips precisely this check.
+            raise ControllerError(
+                f"The Controller's certificate is not valid for the address used "
+                f"to reach it ({urlparse(base_url).hostname}) -- {why} Re-pinning "
+                f"cannot fix a name: the certificate has to be reissued to cover "
+                f"it. Run `sysiblectl certs --fix` on the Controller host."
+            ) from first
+        # Otherwise the pin no longer matches what is served -- a reissued
+        # certificate, or a first contact. Fetch it, pin it, try once.
+        pem = _fetch_server_cert(base_url)
+        try:
+            return attempt(_ca_path(pem)), pem
+        except requests.exceptions.SSLError as second:
+            # THIS USED TO ESCAPE UNCAUGHT at both call sites. A sibling
+            # `except RequestException` does not catch what is raised inside
+            # another handler -- verified, not assumed -- so a raw SSLError went
+            # past every caller's error handling and reached the screen as a
+            # failure with no reason on it.
+            why2 = _name_mismatch(second)
+            raise ControllerError(
+                f"The Controller's TLS certificate could not be verified even "
+                f"after re-pinning the one it is serving"
+                + (f" -- {why2}" if why2 else f": {second}")) from second
+        except requests.exceptions.RequestException as second:
+            raise ControllerError(
+                f"could not reach the Controller at {base_url} after re-pinning "
+                f"its certificate: {second}") from second
+    except requests.exceptions.RequestException as e:
+        raise ControllerError(f"could not reach the Controller at {base_url}: {e}")
+
+
 # ------------------------------------------------------------- HTTP transport
 def _request(cfg: dict, method: str, path: str, *, json_body=None, timeout=20, identity=None):
     """One Controller API call; trust-on-first-use the self-signed cert on a verify
@@ -585,52 +636,17 @@ def _request(cfg: dict, method: str, path: str, *, json_body=None, timeout=20, i
         # Controller falls back to the tokenless root path.
         if cfg.get("admin_token"):
             headers["X-Sysible-Admin-Token"] = cfg["admin_token"]
-    verify = _ca_path(cfg.get("tls_cert", "")) or True
-    try:
+    pinned = _ca_path(cfg.get("tls_cert", "")) or True
+
+    def _attempt(verify):
         return _do_request(method, url, headers=headers, json_body=json_body,
-                           verify=verify, timeout=timeout)
-    except requests.exceptions.SSLError as first:
-        why = _name_mismatch(first)
-        if why:
-            # RE-PINNING CANNOT FIX A NAME, so do not throw the pin away trying.
-            # This is the failure that has already cost days once -- the first
-            # certificate's SAN did not carry the compose alias `controller`, and
-            # "certificate is not valid for 'controller'" went unfound because
-            # every probe used `curl -k`, which skips exactly this check. Say it
-            # instead, and name the command that reissues the certificate with
-            # the address in it.
-            raise ControllerError(
-                f"The Controller's certificate is not valid for the address "
-                f"Connect uses to reach it ({urlparse(cfg['base_url']).hostname}) "
-                f"-- {why} Re-pinning cannot fix a name: the certificate has to be "
-                f"reissued to cover it. Run `sysiblectl certs --fix` on the "
-                f"Controller host.") from first
-        # Otherwise the pin simply no longer matches what is served -- a reissued
-        # certificate, or a first contact. Fetch it, pin it, try once.
-        try:
-            pem = _fetch_server_cert(cfg["base_url"])
-            cfg["tls_cert"] = pem
-            return _do_request(method, url, headers=headers, json_body=json_body,
-                               verify=_ca_path(pem), timeout=timeout)
-        except requests.exceptions.SSLError as second:
-            # THE RETRY'S FAILURE USED TO ESCAPE UNCAUGHT. A sibling
-            # `except RequestException` does NOT catch what is raised inside
-            # another handler -- verified, not assumed -- so this left _request
-            # as a raw SSLError instead of a ControllerError: straight past every
-            # caller's error handling, out of the route as an opaque 500, and
-            # onto the screen as a failure with no reason attached. Which is
-            # precisely the complaint this whole path exists to answer.
-            why2 = _name_mismatch(second)
-            raise ControllerError(
-                f"The Controller's TLS certificate could not be verified even after "
-                f"re-pinning the one it is serving"
-                + (f" -- {why2}" if why2 else f": {second}")) from second
-        except requests.exceptions.RequestException as second:
-            raise ControllerError(
-                f"could not reach the Controller at {cfg['base_url']} after "
-                f"re-pinning its certificate: {second}") from second
-    except requests.exceptions.RequestException as e:
-        raise ControllerError(f"could not reach the Controller at {cfg['base_url']}: {e}")
+                           verify=(pinned if verify is None else verify),
+                           timeout=timeout)
+
+    result, pem = _with_tofu(cfg["base_url"], _attempt)
+    if pem:
+        cfg["tls_cert"] = pem
+    return result
 
 
 def connect(base_url: str, api_key: str) -> dict:
