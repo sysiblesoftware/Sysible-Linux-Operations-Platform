@@ -112,8 +112,16 @@ export default function Workspace({ me, onLogout }) {
   const syncController = async () => {
     setSyncing(true)
     try { const d = await api('controller/sync', { method: 'POST' }); loadHosts()
-      alert(`Synced ${d.imported} host(s) from the Controller (${d.agents} agent, ${d.ssh_hosts} SSH`
-        + (d.offline ? ` · ${d.online} online, ${d.offline} offline).` : ').')) }
+      // A sync that imports nothing used to say so as cheerfully as one that
+      // imported everything -- "Synced 0 host(s) (0 agent, 0 SSH)" was the only
+      // answer to "connect still isn't showing the hosts". Lead with the count,
+      // and carry whatever the backend learned about why.
+      const notes = (d.notes || []).join('\n\n')
+      alert((d.imported
+          ? `Synced ${d.imported} host(s) from the Controller (${d.agents} agent, ${d.ssh_hosts} SSH`
+            + (d.offline ? ` · ${d.online} online, ${d.offline} offline).` : ').')
+          : 'No hosts were imported from the Controller.')
+        + (notes ? `\n\n${notes}` : '')) }
     catch (e) { alert(e.message) } finally { setSyncing(false) }
   }
   const disconnectController = async () => {

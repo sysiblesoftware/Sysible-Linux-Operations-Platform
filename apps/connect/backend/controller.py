@@ -564,7 +564,23 @@ def connect(base_url: str, api_key: str) -> dict:
 
 
 # --------------------------------------------------------------- fleet + sync
-def _fleet(cfg: dict) -> tuple[dict, list]:
+def _fleet(cfg: dict) -> tuple[dict, list, list]:
+    """(ssh_hosts, agents, notes). `notes` is why a half-empty fleet is half empty.
+
+    REPORTED as "the hosts were registered and show up in controller but they
+    aren't in connect", and then, after a sync, "connect still isn't showing the
+    hosts". There was no way to answer either from the screen.
+
+    /remote/hosts raised on a bad status; /agents did not -- a 401, a 403, a 502
+    from the gateway, anything, all collapsed into `agents = []` and the sync
+    reported a cheerful "Synced 0 host(s) (0 agent, 0 SSH)". On a fleet whose
+    hosts are ALL enrolled agents, that is the whole import failing silently and
+    saying it succeeded.
+
+    Still not raised: an agent list that cannot be read is not a reason to throw
+    away the SSH hosts that were read. But it is now carried out and shown.
+    """
+    notes = []
     r = _request(cfg, "GET", "/remote/hosts")
     if r.status_code != 200:
         raise ControllerError(f"Could not list Controller hosts (HTTP {r.status_code}).")
@@ -579,9 +595,19 @@ def _fleet(cfg: dict) -> tuple[dict, list]:
     if ra.status_code == 200:
         try:
             agents = ra.json().get("agents", []) or []
-        except ValueError:
-            agents = []
-    return ssh_hosts, agents
+        except (ValueError, AttributeError):
+            # AttributeError too: a bare list where a {"agents": [...]} was
+            # expected would otherwise escape as a 500 with no explanation.
+            notes.append("The Controller's agent list was not in a shape Connect "
+                         "could read, so enrolled hosts were not imported.")
+    else:
+        why = (" The saved Controller credential is no longer accepted — "
+               "disconnect and reconnect the Controller."
+               if ra.status_code in (401, 403) else "")
+        notes.append(f"The Controller refused the agent list (HTTP "
+                     f"{ra.status_code}), so no enrolled host could be "
+                     f"imported.{why}")
+    return ssh_hosts, agents, notes
 
 
 def sync() -> dict:
@@ -591,7 +617,7 @@ def sync() -> dict:
     cfg = _load()
     if not cfg.get("base_url"):
         raise ControllerError("No Controller connected.")
-    ssh_hosts, agents = _fleet(cfg)
+    ssh_hosts, agents, notes = _fleet(cfg)
     if not cfg.get("sso"):
         _save(cfg)   # persist a cert refreshed by TOFU during the calls
     # (In SSO auto-attach mode we don't persist — the env stays authoritative for the
@@ -638,7 +664,15 @@ def sync() -> dict:
         _imp(str(a.get("hostname", "")), str(a.get("ip", "")), "root", 22,
              str(a.get("environment", "")), "agent", online=online, last_seen=last_seen)
 
-    return {"imported": imported, "skipped": skipped,
+    if skipped:
+        notes.append(f"{skipped} host(s) were skipped because the Controller gave "
+                     "a name Connect cannot use.")
+    if not imported and not notes:
+        # Everything worked and there was nothing there -- which is its own
+        # answer, and a different one from "the import failed".
+        notes.append("The Controller reported no hosts to import. Enrol a host on "
+                     "the Controller first, then sync again.")
+    return {"imported": imported, "skipped": skipped, "notes": notes,
             "ssh_hosts": len(ssh_hosts), "agents": len(agents),
             "online": online_n, "offline": offline_n,
             "controller": cfg["base_url"]}
