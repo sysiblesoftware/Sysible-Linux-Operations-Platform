@@ -119,6 +119,40 @@ def health() -> dict:
     return {"status": "ok", "service": "baseline"}
 
 
+@app.get("/api/whoami")
+def whoami(request: Request) -> dict:
+    """Who the gateway says this is, and how this service is trusting it.
+
+    Flashback and the Visualizer both have this route; Baseline did not, which is
+    why the posture below had nowhere to go.
+
+    `shared_secret_fallback` is the part worth having. Baseline authenticates the
+    gateway with SYSIBLE_BASELINE_GATEWAY_SECRET, held only by the gateway and
+    this service, so that a flaw in some OTHER service is not one hop from a
+    forged Baseline superuser -- and a Baseline superuser can declare a state
+    that runs as root on the whole fleet. With that variable unset we fall back
+    to SYSIBLE_SSO_SHARED_SECRET, which every service on the network holds, and
+    the hop exists again.
+
+    That fallback is deliberate (an upgrade must not brick the console) and it is
+    announced at startup. ON STDOUT, which nobody reads. The blast radius here is
+    larger than the updater's -- the fleet rather than one host -- so the console
+    gets to show it.
+
+    AUTHENTICATED, deliberately. /api/health is public, and "this deployment
+    shares the platform-wide secret" is precisely the sentence an attacker would
+    like to read before trying it.
+    """
+    who = _require_read(request)
+    return {
+        "user": who.user,
+        "role": who.role,
+        "can_write": who.can_write,
+        "gateway_configured": identity.gateway_configured(),
+        "shared_secret_fallback": identity.shared_secret_fallback(),
+    }
+
+
 @app.get("/api/states")
 def api_states(request: Request) -> dict:
     _require_read(request)

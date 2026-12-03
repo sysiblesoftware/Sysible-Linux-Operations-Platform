@@ -108,6 +108,21 @@ def gateway_configured() -> bool:
     return bool(_TRUST_GATEWAY and _SSO_SECRET)
 
 
+def shared_secret_fallback() -> bool:
+    """True when this service is authenticating the gateway with the
+    PLATFORM-WIDE secret instead of its own.
+
+    Every service on the network holds SYSIBLE_SSO_SHARED_SECRET, and a forged
+    Baseline superuser can declare a state that runs as root on the whole fleet
+    -- so sharing that value restores exactly the hop
+    SYSIBLE_BASELINE_GATEWAY_SECRET exists to remove. The fallback is deliberate
+    (an upgrade must not brick the console) and says so at startup, but a warning
+    that lives only in a container's stdout is one nobody acts on. Exposed so
+    /api/whoami can tell the console, which is where an operator is looking.
+    """
+    return bool(_SHARED_FALLBACK and _SSO_SECRET)
+
+
 def agent_configured() -> bool:
     """Whether an agent token is set at all. Callers use this to tell 'wrong
     token' from 'this deployment never configured one'."""
