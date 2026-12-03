@@ -504,6 +504,58 @@ def _fetch_server_cert(base_url: str) -> str:
         raise ControllerError(f"could not fetch the Controller's certificate: {e}")
 
 
+# --------------------------------------------------- telling TLS failures apart
+# X509_V_ERR_HOSTNAME_MISMATCH and X509_V_ERR_IP_ADDRESS_MISMATCH. Both numbers
+# are here because the Controller is reached by NAME in the integrated stack
+# (https://controller:9000, the compose alias) and by IP from install.sh
+# (https://<host>:9000) -- so either can be the one that fires, and checking only
+# 62 would miss every IP-addressed install. Confirmed against real handshakes in
+# tests/test_connect_says_why_the_controller_is_unreachable.py rather than from
+# memory: a wrong-name cert reports 64 with "IP address mismatch, certificate is
+# not valid for '127.0.0.1'".
+_NAME_MISMATCH_CODES = (62, 64)
+
+
+def _tls_verify_error(exc):
+    """The ssl.SSLCertVerificationError inside a requests SSLError, if any.
+
+    requests wraps urllib3 wraps ssl, so the structured reason -- the only
+    reliable way to tell a NAME mismatch from an untrusted certificate -- is two
+    or three levels down, and string-matching the top-level message alone would
+    be guessing at a format nobody promised.
+    """
+    seen, cur = set(), exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, ssl.SSLCertVerificationError):
+            return cur
+        nxt = getattr(cur, "reason", None)          # urllib3's MaxRetryError
+        if not isinstance(nxt, BaseException):
+            nxt = cur.__cause__ or cur.__context__
+        if nxt is None:
+            for a in getattr(cur, "args", ()):
+                if isinstance(a, BaseException):
+                    nxt = a
+                    break
+        cur = nxt
+    return None
+
+
+def _name_mismatch(exc):
+    """The operator-facing reason when TLS failed because the NAME did not match,
+    else None. Distinguished from an untrusted certificate because the two need
+    opposite responses: an untrusted cert is what re-pinning is FOR, and a name
+    mismatch is something re-pinning cannot touch -- requests checks the hostname
+    against the certificate whatever CA bundle it is handed."""
+    v = _tls_verify_error(exc)
+    if v is not None and getattr(v, "verify_code", None) in _NAME_MISMATCH_CODES:
+        return str(getattr(v, "verify_message", "") or "the name did not match")
+    low = str(exc).lower()
+    if "not valid for" in low or "doesn't match" in low or "mismatch, certificate" in low:
+        return "the name did not match"
+    return None
+
+
 # ------------------------------------------------------------- HTTP transport
 def _request(cfg: dict, method: str, path: str, *, json_body=None, timeout=20, identity=None):
     """One Controller API call; trust-on-first-use the self-signed cert on a verify
@@ -537,11 +589,46 @@ def _request(cfg: dict, method: str, path: str, *, json_body=None, timeout=20, i
     try:
         return _do_request(method, url, headers=headers, json_body=json_body,
                            verify=verify, timeout=timeout)
-    except requests.exceptions.SSLError:
-        pem = _fetch_server_cert(cfg["base_url"])
-        cfg["tls_cert"] = pem
-        return _do_request(method, url, headers=headers, json_body=json_body,
-                           verify=_ca_path(pem), timeout=timeout)
+    except requests.exceptions.SSLError as first:
+        why = _name_mismatch(first)
+        if why:
+            # RE-PINNING CANNOT FIX A NAME, so do not throw the pin away trying.
+            # This is the failure that has already cost days once -- the first
+            # certificate's SAN did not carry the compose alias `controller`, and
+            # "certificate is not valid for 'controller'" went unfound because
+            # every probe used `curl -k`, which skips exactly this check. Say it
+            # instead, and name the command that reissues the certificate with
+            # the address in it.
+            raise ControllerError(
+                f"The Controller's certificate is not valid for the address "
+                f"Connect uses to reach it ({urlparse(cfg['base_url']).hostname}) "
+                f"-- {why} Re-pinning cannot fix a name: the certificate has to be "
+                f"reissued to cover it. Run `sysiblectl certs --fix` on the "
+                f"Controller host.") from first
+        # Otherwise the pin simply no longer matches what is served -- a reissued
+        # certificate, or a first contact. Fetch it, pin it, try once.
+        try:
+            pem = _fetch_server_cert(cfg["base_url"])
+            cfg["tls_cert"] = pem
+            return _do_request(method, url, headers=headers, json_body=json_body,
+                               verify=_ca_path(pem), timeout=timeout)
+        except requests.exceptions.SSLError as second:
+            # THE RETRY'S FAILURE USED TO ESCAPE UNCAUGHT. A sibling
+            # `except RequestException` does NOT catch what is raised inside
+            # another handler -- verified, not assumed -- so this left _request
+            # as a raw SSLError instead of a ControllerError: straight past every
+            # caller's error handling, out of the route as an opaque 500, and
+            # onto the screen as a failure with no reason attached. Which is
+            # precisely the complaint this whole path exists to answer.
+            why2 = _name_mismatch(second)
+            raise ControllerError(
+                f"The Controller's TLS certificate could not be verified even after "
+                f"re-pinning the one it is serving"
+                + (f" -- {why2}" if why2 else f": {second}")) from second
+        except requests.exceptions.RequestException as second:
+            raise ControllerError(
+                f"could not reach the Controller at {cfg['base_url']} after "
+                f"re-pinning its certificate: {second}") from second
     except requests.exceptions.RequestException as e:
         raise ControllerError(f"could not reach the Controller at {cfg['base_url']}: {e}")
 
