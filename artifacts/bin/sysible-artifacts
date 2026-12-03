@@ -1,0 +1,185 @@
+#!/usr/bin/env python3
+"""Warm and verify the local artifact cache.
+
+    sysible-artifacts list              what the catalog holds, and what is cached
+    sysible-artifacts warm <id|all>     pull it THROUGH the cache, verifying as it lands
+    sysible-artifacts verify <id>       check the cached copy against upstream's checksum
+
+WARMING STREAMS; IT DOES NOT DOWNLOAD. The point is to fill nginx's cache, not to
+keep a copy here, so the bytes are hashed as they pass and discarded. A 700MB
+image therefore needs no local disk at all, and the digest is computed on exactly
+the bytes the cache stored rather than on a second fetch of them.
+
+THE CHECKSUM IS NEVER PINNED IN THE CATALOG. These images are rebuilt in place
+upstream, so a digest written down here would go stale and start failing honest
+downloads. Each entry names the checksum FILE upstream publishes beside the
+image; it is fetched at warm time, through the same cache, and compared then.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import os
+import re
+import sys
+import urllib.request
+
+HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+CATALOG = os.path.join(HERE, "catalog.yaml")
+BASE = os.environ.get("SYSIBLE_ARTIFACTS_URL", "http://127.0.0.1:8900").rstrip("/")
+
+# GNU coreutils:  "<hex>  name"  or  "<hex> *name"  (the * means binary mode)
+_GNU = re.compile(r"^([0-9a-fA-F]{64})\s[\s*]?(.+?)\s*$")
+# BSD / openssl:  "SHA256 (name) = <hex>"   -- Rocky's CHECKSUM is written this way
+_BSD = re.compile(r"^SHA256\s*\((.+?)\)\s*=\s*([0-9a-fA-F]{64})\s*$")
+
+
+def expected_digest(text: str, filename: str) -> str | None:
+    """The sha256 recorded for `filename`, from a checksum file in either format.
+
+    Pure on purpose: this is the part that decides whether a 700MB download is
+    accepted, and it must be testable without a network or a disk. Returns None
+    when the file does not mention that name at all -- which is a refusal, not a
+    pass: a checksum file that has been reorganised upstream must never read as
+    "nothing to check".
+    """
+    want = os.path.basename(filename)
+    for line in (text or "").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        m = _BSD.match(line)
+        if m and os.path.basename(m.group(1)) == want:
+            return m.group(2).lower()
+        m = _GNU.match(line)
+        if m and os.path.basename(m.group(2)) == want:
+            return m.group(1).lower()
+    return None
+
+
+def load_catalog(path: str = CATALOG) -> dict:
+    import yaml
+    with open(path, encoding="utf-8") as fh:
+        return yaml.safe_load(fh) or {}
+
+
+def _fetch_text(url: str, timeout: int = 60) -> str:
+    with urllib.request.urlopen(url, timeout=timeout) as r:
+        return r.read().decode("utf-8", "replace")
+
+
+def stream_digest(url: str, timeout: int = 1800, chunk: int = 1 << 20):
+    """(sha256, bytes, cache_status) for a URL, hashing as it streams.
+
+    Nothing is written to disk. X-Sysible-Cache is nginx's own verdict on whether
+    this came from the cache or went upstream, which is the only honest way to
+    report "already warm" -- a 200 alone does not distinguish them.
+    """
+    h = hashlib.sha256()
+    total = 0
+    with urllib.request.urlopen(url, timeout=timeout) as r:
+        status = r.headers.get("X-Sysible-Cache", "?")
+        while True:
+            buf = r.read(chunk)
+            if not buf:
+                break
+            h.update(buf)
+            total += len(buf)
+    return h.hexdigest(), total, status
+
+
+def _entry(cat: dict, image_id: str) -> dict:
+    for e in cat.get("images") or []:
+        if e.get("id") == image_id:
+            return e
+    raise SystemExit(f"no catalog entry with id {image_id!r}")
+
+
+def cmd_list(cat: dict) -> int:
+    rows = cat.get("images") or []
+    if not rows:
+        print("the catalog holds no images")
+        return 0
+    print(f"{'id':<22} {'checksum':<10} upstream")
+    for e in rows:
+        mark = "verified" if e.get("verified") else "UNCHECKED"
+        print(f"{e.get('id',''):<22} {mark:<10} {e.get('upstream','')}")
+    unchecked = [e["id"] for e in rows if not e.get("verified")]
+    if unchecked:
+        print()
+        print("UNCHECKED means the checksum URL has not been confirmed to exist, not")
+        print("that it is wrong. Confirm these on this host before trusting warm:")
+        print("  " + ", ".join(unchecked))
+    return 0
+
+
+def cmd_warm(cat: dict, which: str, require_cached: bool = False) -> int:
+    """Stream each image through the cache and check its digest.
+
+    `require_cached` is the whole difference between `warm` and `verify`: warming
+    EXPECTS a miss (that is the point of it), while verifying is a statement about
+    what the cache is holding, so a miss there means the thing being verified was
+    not actually cached and saying "ok" would be a lie about a fetch that just
+    went to the internet.
+    """
+    targets = (cat.get("images") or []) if which == "all" else [_entry(cat, which)]
+    bad = 0
+    for e in targets:
+        img = BASE + e["url"]
+        print(f"== {e['id']}")
+        try:
+            sums = _fetch_text(BASE + e["checksum_url"])
+        except Exception as exc:  # noqa: BLE001
+            print(f"   checksum file unreachable: {exc}")
+            bad += 1
+            continue
+        want = expected_digest(sums, e.get("checksum_name") or os.path.basename(e["url"]))
+        if not want:
+            # NOT a pass. An upstream that reorganised its checksum file leaves us
+            # unable to check, and "unable to check" is a refusal here.
+            print(f"   {e.get('checksum_name')} is not named in {e['checksum_url']}"
+                  " -- refusing to warm something we cannot verify")
+            bad += 1
+            continue
+        try:
+            got, size, status = stream_digest(img)
+        except Exception as exc:  # noqa: BLE001
+            print(f"   fetch failed: {exc}")
+            bad += 1
+            continue
+        if got != want:
+            print(f"   DIGEST MISMATCH ({size} bytes, cache {status})")
+            print(f"     upstream says {want}")
+            print(f"     we received  {got}")
+            bad += 1
+            continue
+        if require_cached and status.upper() not in ("HIT", "STALE", "REVALIDATED", "UPDATING"):
+            print(f"   sha256 matches, but this was NOT served from the cache "
+                  f"(cache {status}) -- it went upstream to answer you")
+            bad += 1
+            continue
+        print(f"   ok, {size} bytes, sha256 matches (cache {status})")
+    return 1 if bad else 0
+
+
+def main(argv=None) -> int:
+    p = argparse.ArgumentParser(prog="sysible-artifacts", description=__doc__.splitlines()[0])
+    sub = p.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("list")
+    w = sub.add_parser("warm")
+    w.add_argument("image", help="a catalog id, or 'all'")
+    v = sub.add_parser("verify")
+    v.add_argument("image")
+    args = p.parse_args(argv)
+    cat = load_catalog()
+    if args.cmd == "list":
+        return cmd_list(cat)
+    # warm and verify ARE the same walk -- both stream through the cache and
+    # compare the digest -- and they really do differ in what a cache MISS means,
+    # so that difference is passed in rather than described in a comment that the
+    # code does not honour.
+    return cmd_warm(cat, args.image, require_cached=(args.cmd == "verify"))
+
+
+if __name__ == "__main__":
+    sys.exit(main())
