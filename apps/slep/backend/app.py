@@ -4585,14 +4585,30 @@ def _virsh_activate(uri: str, kind: str, name: str):
     try:
         p = subprocess.run(["virsh", "-c", keydist.libvirt_uri(uri), f"{kind}-start", name],
                            capture_output=True, text=True, timeout=25, env=dict(os.environ))
-        subprocess.run(["virsh", "-c", keydist.libvirt_uri(uri), f"{kind}-autostart", name],
-                       capture_output=True, text=True, timeout=15, env=dict(os.environ))
+        auto = subprocess.run(["virsh", "-c", keydist.libvirt_uri(uri), f"{kind}-autostart", name],
+                              capture_output=True, text=True, timeout=15, env=dict(os.environ))
     except Exception as e:  # noqa: BLE001
         return {"ok": False, "output": str(e)}
     ok = p.returncode == 0 or "already active" in (p.stderr or "").lower()
-    return {"ok": ok, "output": (f"\u2713 {noun} '{name}' is active, and set to start on boot."
-                                 if ok else
-                                 (p.stderr or p.stdout or f"{kind}-start failed").strip()[:200])}
+    if not ok:
+        return {"ok": False,
+                "output": (p.stderr or p.stdout or f"{kind}-start failed").strip()[:200]}
+    # AUTOSTART IS THE HALF THAT SURVIVES A REBOOT, and its exit status used to be
+    # discarded -- so an autostart that failed still reported "set to start on boot".
+    # The operator loses the pool again at the next hypervisor reboot, having been
+    # told that the one-click fix had dealt with exactly that. Report the two halves
+    # separately. ok stays True either way: the object IS active, which is what was
+    # asked for, and turning a working start into a failure would send the operator
+    # to the host to fix something that is already done.
+    if auto.returncode == 0:
+        return {"ok": True,
+                "output": f"\u2713 {noun} '{name}' is active, and set to start on boot."}
+    why = (auto.stderr or auto.stdout or "").strip().splitlines()
+    return {"ok": True,
+            "output": (f"\u2713 {noun} '{name}' is active — but it is NOT set to start on "
+                       f"boot, so it will be inactive again after the hypervisor reboots. "
+                       f"Run `virsh {kind}-autostart {name}` there."
+                       + (f" ({why[0][:160]})" if why else ""))}
 
 
 @app.post("/infra/hypervisor-pool-start")

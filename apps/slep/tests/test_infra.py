@@ -1498,6 +1498,84 @@ def test_deep_destroy_sweeps_only_project_prefix(client, monkeypatch):
     assert n == 1 + 3
 
 
+def _dd_project(client, slug):
+    """A project whose variables.tf names the prefix and pool the sweep reads."""
+    import backend.db as db
+    pid = client.post("/projects", json={"name": slug, "slug": slug}).json()["id"]
+    (db.project_dir(pid) / "variables.tf").write_text(
+        'variable "name_prefix" {\n  type = string\n  default = "app"\n}\n'
+        'variable "pool" {\n  type = string\n  default = "default"\n}\n')
+    return pid
+
+
+def test_a_virsh_listing_that_failed_is_not_an_empty_hypervisor(client, monkeypatch):
+    """virsh refusing produces no names -- which is exactly what "nothing left to
+    sweep" produces.
+
+    The sweep read r.stdout without ever looking at r.returncode, so a bad URI, a
+    socket it has no permission on, or a libvirtd that is down removed nothing, said
+    nothing, and returned 0 -- while the docstring promises a clean slate. The next
+    apply then walks into the "domain already exists" collision this sweep exists to
+    prevent, with nothing in the log to explain it."""
+    from backend.runners import terraform_runner as tr
+    import shutil
+    import types
+    pid = _dd_project(client, "ddfail")
+    monkeypatch.setattr(shutil, "which", lambda b: "/usr/bin/virsh")
+    monkeypatch.setattr(tr, "_libvirt_uri_for", lambda p: "qemu:///system")
+
+    def refusing(cmd, *a, **k):
+        return types.SimpleNamespace(
+            returncode=1, stdout="",
+            stderr="error: failed to connect to the hypervisor")
+    monkeypatch.setattr(tr.subprocess, "run", refusing)
+    deleted = []
+    monkeypatch.setattr(tr, "_delete_libvirt_domains", lambda p, n, e: deleted.extend(n) or True)
+    monkeypatch.setattr(tr, "_delete_libvirt_volumes", lambda p, n, e: deleted.extend(n) or True)
+
+    lines = []
+    n = tr._deep_destroy_libvirt(pid, lines.append)
+    assert n == 0
+    assert deleted == [], "nothing can be removed from a listing that never arrived"
+    said = "\n".join(lines)
+    assert "NOT swept" in said, said
+    assert "virsh list" in said and "virsh vol-list" in said, said
+    assert "may collide" in said, said
+    assert "failed to connect to the hypervisor" in said, said
+
+
+def test_half_an_answer_still_sweeps_the_half_it_got(client, monkeypatch):
+    """A readable domain list is worth acting on even when the volume list fails:
+    the domains are swept, and only the half that failed is reported."""
+    from backend.runners import terraform_runner as tr
+    import shutil
+    import types
+    pid = _dd_project(client, "ddhalf")
+    monkeypatch.setattr(shutil, "which", lambda b: "/usr/bin/virsh")
+    monkeypatch.setattr(tr, "_libvirt_uri_for", lambda p: "qemu:///system")
+
+    def half(cmd, *a, **k):
+        if any("vol-list" in str(x) for x in cmd):
+            return types.SimpleNamespace(returncode=1, stdout="",
+                                         stderr="error: pool 'default' not found")
+        return types.SimpleNamespace(returncode=0, stdout="app-1\nother-1\n", stderr="")
+    monkeypatch.setattr(tr.subprocess, "run", half)
+    dom_seen, vol_seen = [], []
+    monkeypatch.setattr(tr, "_delete_libvirt_domains", lambda p, n, e: dom_seen.extend(n) or True)
+    monkeypatch.setattr(tr, "_delete_libvirt_volumes", lambda p, n, e: vol_seen.extend(n) or True)
+
+    lines = []
+    n = tr._deep_destroy_libvirt(pid, lines.append)
+    assert dom_seen == ["app-1"], dom_seen
+    assert vol_seen == [], vol_seen
+    assert n == 1
+    said = "\n".join(lines)
+    assert "virsh vol-list" in said and "NOT swept" in said, said
+    assert "pool 'default' not found" in said, said
+    # The half that worked is NOT reported as a failure.
+    assert "virsh list" not in said, said
+
+
 def test_tf_var_default_reads_variables_tf(client):
     from backend.runners import terraform_runner as tr
     import backend.db as db

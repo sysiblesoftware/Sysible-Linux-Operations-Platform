@@ -207,25 +207,42 @@ def _deep_destroy_libvirt(project_id: int, emit) -> int:
     if not prefix:
         return 0
     removed = 0
+
+    # A FAILED LISTING IS NOT AN EMPTY HYPERVISOR. Both listings below used to read
+    # r.stdout without ever looking at r.returncode, so virsh refusing -- a bad URI,
+    # no permission on the socket, libvirtd down -- produced [], which is exactly
+    # what "nothing left to sweep" produces. The sweep then removed nothing, emitted
+    # nothing and returned 0, while the docstring above promises a clean slate. The
+    # next apply walks into the "domain already exists" collision this function
+    # exists to prevent and _orphan_domains below exists to parse -- with nothing in
+    # the log to say the sweep never ran. So say it.
+    def _names(listsub, *extra):
+        try:
+            r = subprocess.run(["virsh", "-c", keydist.libvirt_uri(uri), "--readonly",
+                                listsub, *extra, "--name"],
+                               capture_output=True, text=True, timeout=25,
+                               env=dict(os.environ))
+        except Exception as e:  # noqa: BLE001
+            emit(f"-- SLEP: could not ask the hypervisor for `virsh {listsub}` ({e}) — "
+                 f"leftover objects were NOT swept, so the next apply may collide.")
+            return []
+        if r.returncode != 0:
+            why = (r.stderr or r.stdout or "").strip().splitlines()
+            emit(f"-- SLEP: could not ask the hypervisor for `virsh {listsub}` — leftover "
+                 f"objects were NOT swept, so the next apply may collide."
+                 + (f" {why[0][:160]}" if why else ""))
+            return []
+        return [x.strip() for x in r.stdout.splitlines() if x.strip()]
+
     # Domains named "<prefix>-<n>" — destroy (power off) then undefine (disks stay,
     # they're swept separately below). List all and match this project's pattern.
-    try:
-        r = subprocess.run(["virsh", "-c", keydist.libvirt_uri(uri), "--readonly", "list", "--all", "--name"],
-                           capture_output=True, text=True, timeout=25, env=dict(os.environ))
-        doms = [d.strip() for d in r.stdout.splitlines() if d.strip()]
-    except Exception:  # noqa: BLE001
-        doms = []
+    doms = _names("list", "--all")
     dom_re = re.compile(r'^' + re.escape(prefix) + r'-\d+$')
     stale_doms = [d for d in doms if dom_re.match(d)]
     if stale_doms and _delete_libvirt_domains(project_id, stale_doms, emit):
         removed += len(stale_doms)
     # Volumes: "<prefix>-base.qcow2", "<prefix>-<n>.qcow2", "<prefix>-<n>-ci.iso".
-    try:
-        r = subprocess.run(["virsh", "-c", keydist.libvirt_uri(uri), "--readonly", "vol-list", pool, "--name"],
-                           capture_output=True, text=True, timeout=25, env=dict(os.environ))
-        vols = [v.strip() for v in r.stdout.splitlines() if v.strip()]
-    except Exception:  # noqa: BLE001
-        vols = []
+    vols = _names("vol-list", pool)
     vol_re = re.compile(r'^' + re.escape(prefix) + r'-(base\.qcow2|\d+\.qcow2|\d+-ci\.iso)$')
     stale_vols = [v for v in vols if vol_re.match(v)]
     if stale_vols and _delete_libvirt_volumes(project_id, stale_vols, emit):
