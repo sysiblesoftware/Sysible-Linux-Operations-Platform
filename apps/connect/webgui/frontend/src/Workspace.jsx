@@ -13,6 +13,13 @@ import { leaf, splitLeaf, closeLeaf, setRatio, firstLeafId, layout, dropTarget }
 const CLOSED_ENVS_KEY = 'sysible-connect-closed-envs'
 const FILTER_HOSTS_FROM = 8
 const AUTO_COLLAPSE_HOSTS = 25
+// How often Connect re-mirrors the Controller's fleet while the page is open.
+// Reported as "I shouldn't have sync the hosts on connect with the controller it
+// should automatically do it": enrolling a host on the Controller has to make it
+// appear HERE, without a button and without a reload. A minute is well inside
+// the time it takes to enrol a host and go looking for it, and it is two cheap
+// reads of a Controller that is usually on the same machine.
+const FLEET_REFRESH_MS = 60000
 
 let _ws = 0
 const newWorkspace = (spec) => {
@@ -94,16 +101,53 @@ export default function Workspace({ me, onLogout }) {
     if (hosts.length > AUTO_COLLAPSE_HOSTS && envs.size > 1) setClosedEnvs(envs)
   }, [hosts])
   const loadCtrl = () => api('controller').then(setCtrl).catch(() => {})
+  const [syncNote, setSyncNote] = useState('')
+  // One definition of "mirror the Controller now", used by the first load, by
+  // the timer below and by the Sync button, so the three cannot drift apart.
+  const refreshFleet = () => api('controller/sync', { method: 'POST' })
+    .then((d) => { setSyncNote(((d && d.notes) || []).join(' ')); loadHosts(); return d })
+    // Quiet, but never silent: an alert on a timer would be intolerable, and
+    // saying nothing is what left "connect still isn't showing the hosts"
+    // unanswerable for two rounds.
+    .catch((e) => { setSyncNote(e.message || 'The Controller sync failed.') })
   useEffect(() => {
     loadHosts()
-    // Load the Controller status; when we're auto-attached to the local Controller over
-    // SSO (no manual login), pull its fleet once, quietly — so hosts appear on their own,
+    // Pull the Controller's fleet once, quietly, so hosts appear on their own --
     // like when Connect was part of the Controller.
+    //
+    // THIS USED TO READ `s.connected && s.sso`, and the && s.sso was the bug.
+    // Only an SSO auto-attach ever refreshed itself; a Controller attached by
+    // hand (username/password, which is what sets run_as) imported its fleet
+    // ONCE, at connect time, and never again. Enrol a host afterwards -- the
+    // normal order -- and Connect showed "No hosts yet." beside a Controller
+    // reporting five agents, for ever. Reported twice, the second time as
+    // "connect still isn't showing the hosts".
+    //
+    // A Controller-sourced host is a MIRROR of the Controller's fleet, not a
+    // list anyone curates here, so keeping it in step is the whole job. The
+    // attach mode decides how the call is authenticated; it has nothing to say
+    // about whether the fleet should be current.
     api('controller').then((s) => {
       setCtrl(s)
-      if (s && s.connected && s.sso) api('controller/sync', { method: 'POST' }).then(() => loadHosts()).catch(() => {})
+      if (!(s && s.connected)) return
+      refreshFleet()
     }).catch(() => {})
   }, [])
+
+  // ...and keep it current while the page stays open. The first load alone still
+  // leaves a fleet that goes stale the moment a host is enrolled, which is the
+  // same complaint one reload later.
+  useEffect(() => {
+    if (!ctrl.connected) return undefined
+    const tick = () => {
+      // Nothing to mirror into a tab nobody is looking at, and a Controller
+      // should not be polled by every forgotten window.
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+      refreshFleet()
+    }
+    const timer = setInterval(tick, FLEET_REFRESH_MS)
+    return () => clearInterval(timer)
+  }, [ctrl.connected])
 
   const connectController = async (form) => {
     try { const s = await api('controller', { method: 'POST', json: form }); setCtrl(s); setCtrlForm(false); syncController() }
@@ -112,6 +156,7 @@ export default function Workspace({ me, onLogout }) {
   const syncController = async () => {
     setSyncing(true)
     try { const d = await api('controller/sync', { method: 'POST' }); loadHosts()
+      setSyncNote(((d && d.notes) || []).join(' '))
       // A sync that imports nothing used to say so as cheerfully as one that
       // imported everything -- "Synced 0 host(s) (0 agent, 0 SSH)" was the only
       // answer to "connect still isn't showing the hosts". Lead with the count,
@@ -364,6 +409,7 @@ export default function Workspace({ me, onLogout }) {
             "refresh the connection", while the two buttons in THIS section ping
             and add. So the empty state now says why it is empty and offers the
             one action that fills it. */}
+        {syncNote && <div className="side-empty side-sync-note">{syncNote}</div>}
         {hosts.length === 0 && (ctrl.connected
           ? <div className="side-empty">
               The Controller's hosts are not imported automatically.
