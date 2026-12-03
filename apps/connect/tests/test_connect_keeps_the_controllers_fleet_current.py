@@ -116,12 +116,52 @@ def test_a_hidden_tab_is_not_polled():
         "a forgotten background tab polls the Controller every minute for ever"
 
 
-def test_the_three_callers_share_one_refresh():
-    # The first load, the timer and the Sync button must not drift apart.
+def test_exactly_one_place_syncs_the_controller():
+    """The invariant, stated exactly instead of sampled.
+
+    This used to read `"controller/sync" in WS[at:at + 900]` from the start of
+    syncController -- and it passed while the claim above it was FALSE: the
+    button had a second implementation of its own, so the timer and the button
+    knew nothing about each other and could run two syncs at once. A sync is a
+    write; the Controller fetches its whole fleet and imports it.
+
+    Counting the call sites is the invariant. A fixed window is a guess about
+    where the code happens to sit, which is also how a 900-character window from
+    `_mount()` once ran into the next function entirely.
+    """
+    assert WS.count("api('controller/sync'") == 1, (
+        "controller/sync is POSTed from %d places; they will drift and they can "
+        "overlap" % WS.count("api('controller/sync'"))
     assert WS.count("refreshFleet()") >= 2, "refreshFleet has only one caller"
+
+
+def test_the_sync_button_goes_through_the_shared_refresh():
     at = WS.index("const syncController")
-    assert "controller/sync" in WS[at:at + 900], \
-        "the Sync button no longer syncs"
+    body = WS[at:WS.index("\n  const ", at + 10)]
+    assert "refreshFleet()" in body, \
+        "the Sync button syncs by itself again, so it can race the timer"
+    assert "api(" not in body, \
+        "the Sync button talks to the API directly again"
+
+
+def test_two_syncs_cannot_overlap():
+    """A sync slower than the 60s timer used to start a second, then a third --
+    against a Controller already struggling, which is when this fires."""
+    at = WS.index("const refreshFleet")
+    body = WS[at:WS.index("\n  useEffect(", at)]
+    assert "fleetInFlight" in body, "nothing stops two syncs running at once"
+    assert "finally" in body, "the in-flight flag is never cleared"
+    assert "fleetSeq" in body, \
+        "a superseded response can still overwrite a newer one"
+
+
+def test_a_skipped_sync_is_not_silent():
+    """Pressing Sync while the timer is mid-sync must say something; a button
+    that appears to do nothing is the complaint this feature started from."""
+    at = WS.index("const syncController")
+    body = WS[at:WS.index("\n  const ", at + 10)]
+    assert "skipped" in body, "a skipped press is swallowed"
+    assert "already running" in body, "and it does not say why"
 
 
 def test_the_note_is_rendered_where_the_hosts_would_be():
@@ -147,10 +187,18 @@ def test_the_note_is_styled_and_the_style_exists():
 
 
 def test_a_manual_sync_clears_a_stale_note():
-    # Otherwise the sidebar keeps reporting a problem the operator has just fixed.
-    at = WS.index("const syncController")
-    assert "setSyncNote" in WS[at:at + 900], \
-        "pressing Sync does not refresh the note it is meant to resolve"
+    """Otherwise the sidebar keeps reporting a problem the operator just fixed.
+
+    Asserted where the work now happens. The note is set by refreshFleet, which
+    the button goes through -- the previous version looked for setSyncNote inside
+    syncController and broke the moment the two were unified, without the
+    behaviour changing at all.
+    """
+    at = WS.index("const refreshFleet")
+    body = WS[at:WS.index("\n  useEffect(", at)]
+    assert "setSyncNote" in body, \
+        "a sync no longer refreshes the note it is meant to resolve"
+    assert "loadHosts()" in body, "and it does not reload the hosts either"
 
 
 def test_connecting_a_controller_still_imports_immediately():

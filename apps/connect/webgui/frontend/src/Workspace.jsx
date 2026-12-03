@@ -102,14 +102,46 @@ export default function Workspace({ me, onLogout }) {
   }, [hosts])
   const loadCtrl = () => api('controller').then(setCtrl).catch(() => {})
   const [syncNote, setSyncNote] = useState('')
-  // One definition of "mirror the Controller now", used by the first load, by
-  // the timer below and by the Sync button, so the three cannot drift apart.
-  const refreshFleet = () => api('controller/sync', { method: 'POST' })
-    .then((d) => { setSyncNote(((d && d.notes) || []).join(' ')); loadHosts(); return d })
-    // Quiet, but never silent: an alert on a timer would be intolerable, and
-    // saying nothing is what left "connect still isn't showing the hosts"
-    // unanswerable for two rounds.
-    .catch((e) => { setSyncNote(e.message || 'The Controller sync failed.') })
+  // ONE definition of "mirror the Controller now", shared by the first load, the
+  // timer below and the Sync button. That sentence used to be a comment and not
+  // a fact: the button called a second implementation of its own, so the two
+  // knew nothing about each other.
+  //
+  // A sync is a WRITE. It makes the Controller fetch its entire fleet over HTTPS
+  // and import it. Two at once is not untidiness:
+  //
+  //   * the timer had no guard against ITSELF, so against a slow Controller a
+  //     second sync started before the first returned, then a third -- and the
+  //     pile-up makes the Controller it is waiting on slower still. A Controller
+  //     failing TLS and timing out is exactly when this fires.
+  //   * responses could land out of order, so a stale failure overwrote a fresh
+  //     success and the sidebar read "The Controller sync failed." after one
+  //     that had just worked.
+  //
+  // So: one in flight at a time whichever path asked, and a response that has
+  // been superseded updates nothing.
+  const fleetInFlight = useRef(false)
+  const fleetSeq = useRef(0)
+  const refreshFleet = () => {
+    if (fleetInFlight.current) return Promise.resolve({ skipped: true })
+    fleetInFlight.current = true
+    const seq = ++fleetSeq.current
+    return api('controller/sync', { method: 'POST' })
+      .then((d) => {
+        if (seq === fleetSeq.current) { setSyncNote(((d && d.notes) || []).join(' ')); loadHosts() }
+        return { data: d }
+      })
+      // Quiet, but never silent: an alert on a timer would be intolerable, and
+      // saying nothing is what left "connect still isn't showing the hosts"
+      // unanswerable for two rounds. Returned rather than rethrown -- the timer
+      // calls this with no catch, and an unhandled rejection every 60 seconds is
+      // its own bug.
+      .catch((e) => {
+        if (seq === fleetSeq.current) setSyncNote(e.message || 'The Controller sync failed.')
+        return { error: e }
+      })
+      .finally(() => { fleetInFlight.current = false })
+  }
   useEffect(() => {
     loadHosts()
     // Pull the Controller's fleet once, quietly, so hosts appear on their own --
@@ -153,10 +185,17 @@ export default function Workspace({ me, onLogout }) {
     try { const s = await api('controller', { method: 'POST', json: form }); setCtrl(s); setCtrlForm(false); syncController() }
     catch (e) { alert(e.message) }
   }
+  // The ⟳ button. Goes through refreshFleet so it cannot race the timer, and
+  // adds what only a deliberate press should get: a dialog with the result.
   const syncController = async () => {
     setSyncing(true)
-    try { const d = await api('controller/sync', { method: 'POST' }); loadHosts()
-      setSyncNote(((d && d.notes) || []).join(' '))
+    try {
+      const r = await refreshFleet()
+      // The timer was already mid-sync. Say so rather than appearing to do
+      // nothing -- the note in the sidebar is about to update either way.
+      if (r.skipped) { alert('A sync is already running. Its result will appear in a moment.'); return }
+      if (r.error) { alert(r.error.message); return }
+      const d = r.data || {}
       // A sync that imports nothing used to say so as cheerfully as one that
       // imported everything -- "Synced 0 host(s) (0 agent, 0 SSH)" was the only
       // answer to "connect still isn't showing the hosts". Lead with the count,
@@ -166,8 +205,8 @@ export default function Workspace({ me, onLogout }) {
           ? `Synced ${d.imported} host(s) from the Controller (${d.agents} agent, ${d.ssh_hosts} SSH`
             + (d.offline ? ` · ${d.online} online, ${d.offline} offline).` : ').')
           : 'No hosts were imported from the Controller.')
-        + (notes ? `\n\n${notes}` : '')) }
-    catch (e) { alert(e.message) } finally { setSyncing(false) }
+        + (notes ? `\n\n${notes}` : ''))
+    } finally { setSyncing(false) }
   }
   const disconnectController = async () => {
     if (!confirm('Disconnect the Controller? Synced hosts stay in your list but can no longer proxy terminals.')) return
