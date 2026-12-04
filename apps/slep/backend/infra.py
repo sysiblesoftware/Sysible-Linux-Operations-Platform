@@ -39,6 +39,40 @@ _NET_MODE = {"key": "net_mode", "label": "How the VMs get their IP address", "ty
                      "DHCP, which libvirt can't read; the QEMU guest agent reports the IP instead. The VMs "
                      "install the agent on first boot, so a bridged first apply can take a couple minutes "
                      "longer while it comes up."}
+# HOW LONG TO WAIT FOR THE FIRST BOOT, and why this is a field at all.
+#
+# `wait_for_lease = true` blocks the create until the VM appears in libvirt's
+# DHCP lease table. The deadline for that is the resource's CREATE timeout, and
+# dmacvicar/libvirt declares it as five minutes
+# (libvirt/resource_libvirt_domain.go: Timeouts{Create: schema.DefaultTimeout(5 *
+# time.Minute)}), consumed by the lease wait at libvirt/domain.go:
+# Timeout: rd.Timeout(schema.TimeoutCreate). Five minutes is the whole budget for
+# define + start + boot + cloud-init + DHCP.
+#
+# Reported twice from one host: Arch VMs timing out at "Still creating...
+# [4m50s elapsed]" while ubuntu, suse and rocky succeeded. Both domains were
+# running, their qemu logs were clean, their disks and cloud-init ISOs were
+# attached, and -cpu host confirmed the CPU. Nothing had failed -- eight VMs with
+# one vCPU each, all booting at once, and the slowest image crossed five minutes.
+#
+# `timeouts { create = ... }` is the only lever on this line, and the provider
+# documents it nowhere: website/docs/r/domain.html.markdown describes
+# wait_for_lease without mentioning a duration at all. `create` is also the ONLY
+# key the resource accepts -- it declares no Update or Delete -- so `update` or
+# `delete` here would fail validation.
+#
+# Pinned to ~> 0.7.0, so this applies. The 0.9.x rewrite drops both
+# `wait_for_lease` and the timeouts block for a per-interface
+# `wait_for_ip { timeout = ... }`; moving there is a config rewrite, not a bump.
+_BOOT_WAIT = {"key": "boot_wait", "label": "Wait for first boot (minutes)",
+              "type": "select", "default": "15",
+              "choices": ["5", "10", "15", "30", "45"],
+              "help": "How long to wait for a new VM to come up and take a DHCP "
+                      "address before giving up. The provider's own default is 5, "
+                      "which several VMs booting at once on a small host can "
+                      "exceed -- the apply then fails on a VM that was only slow. "
+                      "Raising it also means a genuinely broken VM takes this long "
+                      "to report."}
 _SSH_USER = {"key": "ssh_user", "label": "Login user", "type": "text", "default": "ubuntu"}
 _SSH_KEY = {"key": "ssh_public_key", "label": "Deploy SSH public key (for SLEP access)",
             "type": "textarea", "default": "", "help": "Paste an ssh-ed25519/ssh-rsa public key. Optional."}
@@ -265,7 +299,7 @@ PROVIDERS = {
                      "hypervisor — to use an image on the hypervisor, name it under “Existing pool volume”."},
             {"key": "network", "label": "Network name", "type": "text", "default": "default"},
             _NET_MODE,
-            _HOSTNAME, _SSH_USER, _SSH_KEY, _SSH_PASSWORD, _ENV,
+            _HOSTNAME, _BOOT_WAIT, _SSH_USER, _SSH_KEY, _SSH_PASSWORD, _ENV,
         ],
     },
     "proxmox": {
@@ -743,6 +777,20 @@ def _libvirt_agent_block(spec) -> str:
     return ""
 
 
+def _boot_wait_minutes(spec) -> int:
+    """Minutes to allow for a new VM's first boot, clamped to something sane.
+
+    One number read in one place, because the two renderers must not drift: a
+    project whose groups wait fifteen minutes while its single VM waits five
+    would fail in exactly the confusing half-way manner this exists to stop.
+    """
+    try:
+        n = int(str(_opt(spec, "boot_wait", 15)).strip() or 15)
+    except (TypeError, ValueError):
+        n = 15
+    return max(5, min(n, 120))
+
+
 def _render_libvirt(spec, keys):
     # Heterogeneous VM groups (e.g. Ubuntu + Arch in one apply): when `groups` is given,
     # generate a resource set per group. Opt-in — the single-image path below is untouched.
@@ -751,6 +799,7 @@ def _render_libvirt(spec, keys):
         return _render_libvirt_groups(spec, keys, groups)
     ssh_user = _opt(spec, "ssh_user", "ubuntu")
     agent_block = _libvirt_agent_block(spec)
+    boot_wait = _boot_wait_minutes(spec)
     base_volume = _one_line(_opt(spec, "base_volume", "")).strip()
     # Storage: either clone each VM disk from an image ALREADY in the pool (no
     # download/upload — the fast path when the image is on the hypervisor), or pull
@@ -861,6 +910,11 @@ resource "libvirt_domain" "vm" {{
   lifecycle {{
     replace_triggered_by = [libvirt_cloudinit_disk.ci[count.index].id]
   }}
+  # The lease wait's deadline. See _BOOT_WAIT above: the provider's own default
+  # is five minutes for define + start + boot + cloud-init + DHCP combined.
+  timeouts {{
+    create = "{boot_wait}m"
+  }}
 }}
 '''
     variables = _vars({
@@ -901,6 +955,7 @@ def _render_libvirt_groups(spec, keys, groups):
     every group so enrollment/inventory see all VMs. Resource names are suffixed by a
     slug of the group name so they never collide."""
     ssh_user = _opt(spec, "ssh_user", "ubuntu")
+    boot_wait = _boot_wait_minutes(spec)
     agent_block = _libvirt_agent_block(spec)
     blocks, host_lists, seen = [], [], set()
     for i, g in enumerate(groups):
@@ -965,7 +1020,8 @@ def _render_libvirt_groups(spec, keys, groups):
             f'  disk {{ volume_id = libvirt_volume.disk_{slug}[count.index].id }}\n'
             f'  network_interface {{\n    network_name   = var.network\n    wait_for_lease = true\n  }}\n'
             f'  console {{\n    type        = "pty"\n    target_type = "serial"\n    target_port = "0"\n  }}\n'
-            f'  lifecycle {{\n    replace_triggered_by = [libvirt_cloudinit_disk.ci_{slug}[count.index].id]\n  }}\n}}')
+            f'  lifecycle {{\n    replace_triggered_by = [libvirt_cloudinit_disk.ci_{slug}[count.index].id]\n  }}\n'
+            f'  timeouts {{\n    create = "{boot_wait}m"  # the lease wait deadline; the provider default is 5m\n  }}\n}}')
         host_lists.append(
             f'[ for i, d in libvirt_domain.vm_{slug} : {{\n'
             f'    name = "{hostslug}-${{i + 1}}"\n'
@@ -1173,6 +1229,47 @@ def migrate_libvirt_main_tf(text: str, variables_text: str = "") -> tuple[str, l
             notes.append('set the VM CPU to host-passthrough so RHEL-family guests '
                          '(Rocky/Alma 9+) get the x86-64-v2 CPU they require and stop '
                          'panicking at boot')
+
+    # 4b) GIVE THE FIRST BOOT LONGER THAN FIVE MINUTES.
+    #
+    #     `wait_for_lease = true` blocks the create until the VM takes a DHCP
+    #     address, and the deadline for that is the resource's CREATE timeout,
+    #     which dmacvicar/libvirt declares as five minutes. Five minutes covers
+    #     define, start, boot, cloud-init AND DHCP between them.
+    #
+    #     Reported twice from one host: Arch VMs failing at "Still creating...
+    #     [4m50s elapsed]" while ubuntu, suse and rocky succeeded, with both
+    #     domains running, clean qemu logs, their cloud-init ISOs attached and
+    #     -cpu host in the command line. Nothing had failed; eight VMs with one
+    #     vCPU each were booting at once and the slowest image crossed five
+    #     minutes. An existing project cannot pick up the new default by being
+    #     re-rendered -- it is already written -- so it is migrated here.
+    #
+    #     PER DOMAIN, anchored on the same cloudinit line as the CPU above, for
+    #     the same reason: in groups mode one resource per group means a
+    #     whole-file guard patches the first and abandons the rest.
+    if 'cloudinit = libvirt_cloudinit_disk.' in text:
+        blocks = re.split(r'(?=resource "libvirt_domain")', text)
+        changed = False
+        for i, blk in enumerate(blocks):
+            if not blk.startswith('resource "libvirt_domain"'):
+                continue
+            if re.search(r'^\s*timeouts\s*\{', blk, re.M):
+                continue            # this domain already has one; leave it alone
+            patched_blk = re.sub(
+                r'(cloudinit = libvirt_cloudinit_disk\.\w+\[count\.index\]\.id)',
+                r'\1\n  timeouts { create = "15m" }  '
+                r'# the DHCP-lease wait; the provider default is 5m',
+                blk, count=1)
+            if patched_blk != blk:
+                blocks[i] = patched_blk
+                changed = True
+        if changed:
+            text = "".join(blocks)
+            notes.append('gave each VM 15 minutes to boot and take an address '
+                         'instead of the provider default of 5 -- several VMs '
+                         'starting at once on a small host can exceed it, and the '
+                         'apply then fails on a VM that was only slow')
     return text, notes
 
 
