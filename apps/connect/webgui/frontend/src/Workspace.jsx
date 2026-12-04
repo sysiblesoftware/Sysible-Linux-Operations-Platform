@@ -823,6 +823,17 @@ function SudoModal({ isSet, onSet, onClose }) {
             in a terminal, which types it into that session at a sudo prompt. It is
             never sent back to this page, and it expires on its own.
           </p>
+          {/* THE PASSWORD, NOT THE NAME OF ONE. Reported as "the password is
+              calling the secret. It's not working in connect", with three rounds
+              of "Sorry, try again" in the terminal. SLEP resolves secrets.NAME
+              when it runs a playbook; Connect holds a literal and types it at a
+              sudo prompt, so a reference entered here used to be typed verbatim.
+              The server refuses it now -- this says so before the typing. */}
+          <p className="muted" style={{ marginTop: -4, fontSize: 12.5, lineHeight: 1.5 }}>
+            The password itself, not a <code>secrets.NAME</code> reference. That
+            spelling works in SLEP playbooks, which read the Secrets store;
+            Connect cannot and would type it at the prompt as text.
+          </p>
           <div style={{ marginBottom: 8 }}>
             {isSet
               ? <span className="ok-text">✓ A sudo password is stored{expires
@@ -833,6 +844,11 @@ function SudoModal({ isSet, onSet, onClose }) {
             placeholder={isSet ? 'Enter a new one to replace it' : 'your sudo password'}
             onChange={(e) => setPw(e.target.value)}
             onKeyDown={(e) => { if (e.key === 'Enter' && pw) save() }} />
+          {/^(secrets|vault)\./i.test(pw.trim()) && (
+            <div className="login-err" style={{ marginTop: 6 }}>
+              That is the name of a secret, not a password — Connect cannot look it up.
+            </div>
+          )}
           {err && <div className="login-err">{err}</div>}
           {msg && <div className="ok-text" style={{ marginTop: 8 }}>{msg}</div>}
           <div style={{ display: 'flex', gap: 6, marginTop: 10 }}>
