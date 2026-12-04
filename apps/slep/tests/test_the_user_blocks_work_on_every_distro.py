@@ -113,15 +113,55 @@ def test_no_block_names_a_group_that_is_missing_on_a_supported_distro():
         "run on the distros named:\n  " + "\n  ".join(bad))
 
 
-def test_the_portable_block_picks_the_group_from_the_hosts_own_facts():
-    """The fix has to be a run-time choice, not a second hard-coded guess."""
+ADMIN_GROUPS = {"sudo", "wheel", "admin", "adm", "root"}
+
+
+def test_creating_a_user_does_not_make_an_administrator():
+    """"why does it automatically put that user in the sudo or wheel group"
+
+    It should not, and it used to. `groups: sudo,wheel` was in this block from
+    the beginning, so the most ordinary thing in the palette -- make a user --
+    quietly handed out root. Most accounts are not administrators: a service
+    account, an app's own user, a login for one job. A block called "Create
+    user" granting admin as a side effect of its name is the wrong default, and
+    it is the kind of wrong that nobody notices until the account is already out
+    there.
+
+    Note this is a STRICTER rule than the portability one it replaced. Making
+    `sudo,wheel` pick the right name per distro fixed the task failing; it left
+    every created user an administrator, which is the worse half."""
     create = next(it for _g, it in _items() if it["name"] == "Create user")
-    body = create["yaml"]
-    assert "ansible_facts" in body and "os_family" in body, (
-        "Create user no longer chooses the admin group from the host's facts, so "
-        "it is hard-coding a name again")
-    assert "'sudo'" in body and "'wheel'" in body, \
-        "both names must still appear — one is right on each family"
+    for task in _tasks(create):
+        if not isinstance(task, dict):
+            continue
+        for key, args in task.items():
+            if not isinstance(args, dict) or key.split(".")[-1] != "user":
+                continue
+            named = set(_group_literals(args.get("groups")))
+            assert not (named & ADMIN_GROUPS), (
+                f"Create user puts the new account in {sorted(named & ADMIN_GROUPS)} "
+                f"-- creating a user must not make an administrator. Grant admin "
+                f"from a block that says so.")
+            # ...and not through a fact expression either: a computed admin group
+            # is still an admin group.
+            raw = str(args.get("groups") or "")
+            assert "os_family" not in raw, (
+                "Create user derives an admin group from facts. That fixes the "
+                "portability of a grant that should not be here at all.")
+
+
+def test_the_portable_admin_group_is_documented_where_someone_would_look():
+    """Removing the grant must not take the KNOWLEDGE with it. Someone who
+    genuinely wants the distro's admin group needs to be told it is `sudo` on
+    Debian and `wheel` elsewhere, and that naming one fails on the other -- in
+    the block they would reach for, not in a commit message."""
+    add = next(it for _g, it in _items() if it["name"] == "Add a user to group(s)")
+    body = add["yaml"]
+    assert "os_family" in body and "'sudo'" in body and "'wheel'" in body, (
+        "the facts-based admin group is no longer shown anywhere, so the next "
+        "person writes `groups: sudo,wheel` again")
+    assert "grants root" in body.lower() or "deliberately" in body.lower(), \
+        "it shows how to grant admin without saying that is what it does"
 
 
 def test_a_sudo_rule_names_a_group_something_actually_joins():

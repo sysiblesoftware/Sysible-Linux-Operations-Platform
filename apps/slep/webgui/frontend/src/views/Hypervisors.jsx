@@ -180,7 +180,7 @@ export default function Hypervisors() {
 }
 
 // Local vs remote decides the URI, exactly as the wizard's connection block does.
-function HypervisorForm({ hv, onClose, onDone }) {
+export function HypervisorForm({ hv, onClose, onDone }) {
   const remote = /^qemu\+/.test(hv?.uri || '')
   const [name, setName] = useState(hv?.name || '')
   const [mode, setMode] = useState(hv ? (remote ? 'remote' : 'local') : 'remote')
@@ -369,16 +369,32 @@ function HypervisorForm({ hv, onClose, onDone }) {
         {/* value falls back to '' when it is not among the options, so this can
             never paint one name while the form holds another. The same guard
             Infrastructure.jsx already uses.
-            THE COMMENT LIVES OUT HERE. Inside the ternary's parentheses
-            `{/* ... */}` is not a comment at all -- that position wants a single
-            expression, so it parses as an object literal and the file stops
-            compiling. It did, for two commits, while 1553 source-reading tests
-            stayed green. */}
+
+            THE COMMENT LIVES OUT HERE, not inside the ternary below. A JSX
+            comment in that position is not a comment: it is an object literal,
+            because the parentheses want a single expression. The file stopped
+            compiling for two commits while 1553 source-reading tests stayed
+            green.
+
+            And this comment itself then shipped the NEXT bug. It spelled that
+            construct out, braces and all -- and the closing star-slash inside
+            the prose ENDED THIS COMMENT THERE. Everything after it became a JSX
+            text node and rendered as a paragraph of commentary in the middle of
+            the Add hypervisor dialog, which is where it was reported from. Still
+            valid JSX, so no compiler catches it. Do not write that sequence
+            inside a comment; say "a JSX comment" instead. */}
         <Field label="Network">
           {nets.length ? (
             <select value={nets.some((n) => n.name === network) ? network : ''}
                     onChange={(e) => setNetwork(e.target.value)}>
-              <option value="">{network ? `${network} — not on this host` : '(pick one)'}</option>
+              {/* ONLY WHEN IT IS TRUE. This empty option rendered its text from
+                  `network` whatever the list said, so a host that HAS homelab showed
+                  "homelab — not on this host" directly above the selected "homelab".
+                  Asked as "what does not on this host mean?" -- it meant nothing. It
+                  is the placeholder, and a value that IS in the list needs none. */}
+              {!nets.some((n) => n.name === network) && (
+                <option value="">{network ? `${network} — not on this host` : '(pick one)'}</option>
+              )}
               {nets.map((n) => (
                 <option key={n.name} value={n.name}>{n.name}{n.active ? '' : ' (inactive)'}</option>
               ))}
@@ -391,7 +407,14 @@ function HypervisorForm({ hv, onClose, onDone }) {
           {pools.length ? (
             <select value={pools.some((n) => n.name === pool) ? pool : ''}
                     onChange={(e) => setPool(e.target.value)}>
-              <option value="">{pool ? `${pool} — not on this host` : '(pick one)'}</option>
+              {/* ONLY WHEN IT IS TRUE. This empty option rendered its text from
+                  `pool` whatever the list said, so a host that HAS homelab showed
+                  "homelab — not on this host" directly above the selected "homelab".
+                  Asked as "what does not on this host mean?" -- it meant nothing. It
+                  is the placeholder, and a value that IS in the list needs none. */}
+              {!pools.some((n) => n.name === pool) && (
+                <option value="">{pool ? `${pool} — not on this host` : '(pick one)'}</option>
+              )}
               {pools.map((n) => (
                 <option key={n.name} value={n.name}>{n.name}{n.active ? '' : ' (inactive)'}</option>
               ))}
@@ -566,8 +589,15 @@ const ACTIONS = [
 // actually matters before you press anything -- whether it CHANGES the host --
 // which is what the prose in each description was mostly spending itself saying.
 // Nothing moved, nothing was removed, and the modal is gone.
-function HypervisorActions({ hv }) {
+export function HypervisorActions({ hv }) {
   const [pw, setPw] = useState('')
+  // Collapsed by default. "All these options should be a drill down with a > or
+  // something. This for every hypervisor would be hard on the eyes" -- six cards,
+  // a password field and a result table, repeated down the page once per host.
+  const [open, setOpen] = useState(false)
+  // Typing a one-off password is now something you ASK for. See the note where
+  // this is rendered: a value sitting in that box silently beats the saved secret.
+  const [pwOverride, setPwOverride] = useState(false)
   const [busy, setBusy] = useState('')
   const [res, setRes] = useState(null)
   // Live output, for the one action that takes minutes. Kept separate from `res`
@@ -699,7 +729,10 @@ function HypervisorActions({ hv }) {
     } finally { setBusy('') }
   })
 
-  const fire = (a) => (a.kind === 'vms' ? listVms() : a.kind === 'stream' ? runStream(a.path) : run(a.path))
+  const fire = (a) => {
+    setOpen(true)                      // never run something into a collapsed panel
+    return a.kind === 'vms' ? listVms() : a.kind === 'stream' ? runStream(a.path) : run(a.path)
+  }
   // Everything but the VM list goes over SSH and needs sudo there.
   const needsPw = (a) => a.kind !== 'vms'
   // ONLY WHERE THEY CAN WORK. These run over SSH, so a record for THIS machine
@@ -712,21 +745,93 @@ function HypervisorActions({ hv }) {
   const local = !hv.host
 
   const savedSecret = (hv.sudo_secret || '').trim()
+
+  // The one line that survives collapsing: an outcome is worth seeing without
+  // opening anything, and a run in progress must not look like an idle card.
+  const summary = busy ? 'Working\u2026'
+    : res ? `${res.ok ? '\u2713' : '\u2717'} ${(res.output || '').split('\n')[0]}`
+    : ''
+
   return (
     <div style={{ marginTop: 10, borderTop: '1px solid var(--line)', paddingTop: 10 }}>
+      {/* A DRILL-DOWN, not six cards per host. Reported as "all these options
+          should be a drill down with a > or something. This for every hypervisor
+          would be hard on the eyes": the actions, their descriptions, the password
+          row and the result table all rendered inline under every card, so a page
+          of four hosts was four copies of this panel. Closed, a host is its name,
+          its address and the verdict of whatever last ran on it. */}
+      <button type="button" onClick={() => setOpen(!open)} aria-expanded={open}
+              className="row"
+              style={{ gap: 8, alignItems: 'center', width: '100%', textAlign: 'left',
+                       background: 'none', border: 0, font: 'inherit', padding: 0,
+                       cursor: 'pointer', color: 'inherit' }}>
+        <span aria-hidden="true" style={{ display: 'inline-block', width: 10, fontSize: 13,
+                                          transition: 'transform .12s ease',
+                                          transform: open ? 'rotate(90deg)' : 'none' }}>&#8250;</span>
+        <span style={{ fontSize: 12.5, fontWeight: 600 }}>Checks &amp; actions</span>
+        {!open && summary && (
+          <span style={{ fontSize: 12, minWidth: 0, overflow: 'hidden',
+                         textOverflow: 'ellipsis', whiteSpace: 'nowrap',
+                         color: busy ? 'var(--muted)'
+                                     : (res && res.ok ? 'var(--green-bright)' : 'var(--danger)') }}>
+            {summary}
+          </span>
+        )}
+      </button>
+      {open && (<div style={{ marginTop: 10 }}>
       {local ? (
         <div className="faint" style={{ fontSize: 11.5, marginTop: 6 }}>
           This record is <span className="mono">qemu:///system</span> on the machine SLEP runs
           on, so the SSH jobs below do not apply to it. Listing its VMs still works.
         </div>
       ) : (
-        <Field label={savedSecret
-                        ? `Host password — using ${savedSecret} (override for this one call)`
-                        : 'Host password (used once — for sudo; or secrets.NAME)'}>
-          <SecretInput value={pw} onChange={(e) => setPw(e.target.value)}
-                       placeholder={savedSecret ? `${savedSecret} (saved on this host)`
-                                                : 'a password, or secrets.NAME'} />
-        </Field>
+        /* NO EMPTY PASSWORD BOX WHEN THE HOST ALREADY HAS ITS SECRET.
+           Asked as "why show *** if you're just using a secret?", with a
+           screenshot of four dots in a field whose own label said it was using
+           secrets.service_account_password -- and, below it, "sudo refused the
+           password" on a host whose saved secret is correct.
+
+           Nothing here put those dots there: `pw` starts empty. But the server
+           prefers whatever is in this box over the saved secret (app.py, the
+           `if not body["password"] ... use hv["sudo_secret"]` line), and a
+           type=password input in a form is exactly what a browser fills from its
+           saved credentials -- autoComplete="off" is advisory and widely ignored.
+           So the box could acquire a value nobody typed, and that value quietly
+           replaced the right credential with the wrong one.
+
+           Proved by the same screen a minute later: with the reference in the
+           box, "Administrative access: password accepted" and every check green.
+
+           A field that is not rendered cannot be filled, so the override is now
+           something you ask for. (SecretInput also asks for new-password now,
+           which browsers do honour.) */
+        (savedSecret && !pwOverride ? (
+          <div className="row" style={{ gap: 8, alignItems: 'center', marginBottom: 2 }}>
+            <span className="faint" style={{ fontSize: 12.5 }}>
+              Sudo password — using <span className="mono">{savedSecret}</span>, saved on this host.
+            </span>
+            <button type="button" className="ghost sm" onClick={() => setPwOverride(true)}
+                    title="Use a different password for this one call. Nothing is saved.">
+              Use a different one once
+            </button>
+          </div>
+        ) : (
+          <>
+            <Field label={savedSecret
+                            ? `Sudo password — for this one call, instead of ${savedSecret}`
+                            : 'Sudo password (used once — a password, or secrets.NAME)'}>
+              <SecretInput value={pw} autoFocus={pwOverride}
+                           onChange={(e) => setPw(e.target.value)}
+                           placeholder="a password, or secrets.NAME" />
+            </Field>
+            {savedSecret && (
+              <button type="button" className="ghost sm" style={{ marginTop: 4 }}
+                      onClick={() => { setPwOverride(false); setPw('') }}>
+                Go back to {savedSecret}
+              </button>
+            )}
+          </>
+        ))
       )}
       {/* flexShrink: 0 IS WHAT MAKES THIS SCROLL. The modal is `card modal col`,
           and .col is display:flex — so every child is a flex item with the default
@@ -841,6 +946,7 @@ function HypervisorActions({ hv }) {
           ))}
         </div>
       )}
+    </div>)}
     </div>
   )
 }

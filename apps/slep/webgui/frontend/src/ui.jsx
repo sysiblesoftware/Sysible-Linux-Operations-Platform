@@ -47,7 +47,7 @@ export function SecretInput({ value, onChange, placeholder, autoFocus, ...rest }
       <input
         type={visible ? 'text' : 'password'}
         value={value}
-        autoComplete="off"
+        autoComplete="new-password"
         spellCheck={false}
         autoFocus={autoFocus}
         placeholder={placeholder}

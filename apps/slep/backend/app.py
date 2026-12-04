@@ -5183,8 +5183,14 @@ def infra_hypervisor_provision_stream(request: Request, body: dict = Body(...),
         table = dict(hypervisor.STEP_LABELS)
         yield _json.dumps({"type": "log",
                            "text": f"Connecting to {ssh_user}@{host}:{port}"}) + "\n"
-        for chunk in _stream_on_hypervisor(host, ssh_user, port, pw,
-                                           hypervisor.PROVISION_SH, timeout=900):
+        # The SAME names the check uses. Preparing a host for 'default'
+        # while the record says 'homelab' is how a correctly configured
+        # hypervisor got told it had no network.
+        _net, _pool = _check_names(request, body)
+        for chunk in _stream_on_hypervisor(
+                host, ssh_user, port, pw, hypervisor.PROVISION_SH,
+                env_prefix=f"SYSIBLE_NET={_sh_quote(_net)}\nSYSIBLE_POOL={_sh_quote(_pool)}",
+                timeout=900):
             for line in chunk.splitlines():
                 if line.startswith(hypervisor.MARK + "|"):
                     parts = line.split("|", 3)
@@ -5266,7 +5272,11 @@ def infra_hypervisor_provision(request: Request, body: dict = Body(...), user: s
     Refuses outright on a CPU with no hardware virtualisation — emulated VMs are
     too slow to be worth building, so this says so instead of building one."""
     host, ssh_user, port, pw = _hypervisor_ssh_target(request, body, user, "hypervisor_provision_vault_pw")
-    ok, out, err = _run_on_hypervisor(host, ssh_user, port, pw, hypervisor.PROVISION_SH, timeout=900)
+    net, pool = _check_names(request, body)
+    ok, out, err = _run_on_hypervisor(
+        host, ssh_user, port, pw, hypervisor.PROVISION_SH,
+        env_prefix=f"SYSIBLE_NET={_sh_quote(net)}\nSYSIBLE_POOL={_sh_quote(pool)}",
+        timeout=900)
     if not ok:
         return {"ok": False, "steps": [], "output": err}
     steps = hypervisor.parse_steps(out)

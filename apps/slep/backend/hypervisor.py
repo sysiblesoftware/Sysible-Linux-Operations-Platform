@@ -261,44 +261,69 @@ else
   S group failed "Could not add $me to a libvirt group. qemu+ssh can log in but every VM operation will be denied."
 fi
 
+# THE NAMES THIS HYPERVISOR IS SET TO, not "default".
+#
+# Reported with a card reading "network homelab · pool default" and a prepare
+# run that answered:
+#
+#   ✗ Network: No active 'default' network. Either define one on the host, or
+#     point the project at a bridge instead.
+#
+# on a host where `homelab` was defined and active -- the operator had chosen it,
+# and Test this host had already said "network 'homelab' is active" on the very
+# same screen. CHECK_SH was taught to read these names when that was first
+# reported ("Why is this trying to find a default network. I have designated the
+# network"); this script, which does the actual work, was left behind. So the
+# check passed on homelab and the prepare failed on default.
+_POOL="${SYSIBLE_POOL:-default}"
+_NET="${SYSIBLE_NET:-default}"
+
 # ----------------------------------------------------------------------- pool
 POOLDIR=/var/lib/libvirt/images
-if $SUDO virsh -c qemu:///system pool-info default >/dev/null 2>&1; then
+if $SUDO virsh -c qemu:///system pool-info "$_POOL" >/dev/null 2>&1; then
   pstate=already
 else
-  $SUDO virsh -c qemu:///system pool-define-as default dir --target "$POOLDIR" >/dev/null 2>&1 || true
+  $SUDO virsh -c qemu:///system pool-define-as "$_POOL" dir --target "$POOLDIR" >/dev/null 2>&1 || true
   pstate=defined
 fi
-$SUDO virsh -c qemu:///system pool-build default >/dev/null 2>&1 || true
-$SUDO virsh -c qemu:///system pool-start default >/dev/null 2>&1 || true
-$SUDO virsh -c qemu:///system pool-autostart default >/dev/null 2>&1 || true
-if $SUDO virsh -c qemu:///system pool-info default 2>/dev/null | grep -qi 'state: *running'; then
+$SUDO virsh -c qemu:///system pool-build "$_POOL" >/dev/null 2>&1 || true
+$SUDO virsh -c qemu:///system pool-start "$_POOL" >/dev/null 2>&1 || true
+$SUDO virsh -c qemu:///system pool-autostart "$_POOL" >/dev/null 2>&1 || true
+if $SUDO virsh -c qemu:///system pool-info "$_POOL" 2>/dev/null | grep -qi 'state: *running'; then
   # A VM's disk is a copy-on-write clone whose BACKING file is the base image, and
   # the qemu process (not libvirtd) opens that whole chain as its own unprivileged
   # user. If the pool directory is not traversable by it, every VM fails to start
   # with "Could not open <base>.qcow2: Permission denied" even though libvirtd,
   # being root, created the files perfectly well.
   $SUDO chmod o+x "$POOLDIR" 2>/dev/null || true
-  S pool ok "default -> $POOLDIR ($pstate, autostart on)"
+  S pool ok "$_POOL -> $POOLDIR ($pstate, autostart on)"
 else
-  S pool failed "The default storage pool is defined but will not start. On the host: virsh pool-start default"
+  S pool failed "The '$_POOL' storage pool is defined but will not start. On the host: virsh pool-start $_POOL"
 fi
 
 # -------------------------------------------------------------------- network
-if $SUDO virsh -c qemu:///system net-info default >/dev/null 2>&1; then
+if $SUDO virsh -c qemu:///system net-info "$_NET" >/dev/null 2>&1; then
   nstate=already
-else
+elif [ "$_NET" = default ]; then
+  # Only the STOCK network can be defined blind, and the name comes from inside
+  # the XML -- virsh net-define reads <name>default</name> out of the file, so
+  # this branch cannot conjure a 'homelab'. Trying it anyway would define a
+  # second 'default' on a host that wanted something else entirely.
   for x in /usr/share/libvirt/networks/default.xml /usr/share/libvirt/networks/default-network.xml; do
     [ -r "$x" ] && $SUDO virsh -c qemu:///system net-define "$x" >/dev/null 2>&1 && nstate=defined && break
   done
   nstate="${nstate:-missing}"
-fi
-$SUDO virsh -c qemu:///system net-start default >/dev/null 2>&1 || true
-$SUDO virsh -c qemu:///system net-autostart default >/dev/null 2>&1 || true
-if $SUDO virsh -c qemu:///system net-info default 2>/dev/null | grep -qi 'active: *yes'; then
-  S network ok "default is active ($nstate, autostart on)"
 else
+  nstate=missing
+fi
+$SUDO virsh -c qemu:///system net-start "$_NET" >/dev/null 2>&1 || true
+$SUDO virsh -c qemu:///system net-autostart "$_NET" >/dev/null 2>&1 || true
+if $SUDO virsh -c qemu:///system net-info "$_NET" 2>/dev/null | grep -qi 'active: *yes'; then
+  S network ok "$_NET is active ($nstate, autostart on)"
+elif [ "$_NET" = default ]; then
   S network failed "No active 'default' network. Either define one on the host, or point the project at a bridge instead."
+else
+  S network failed "No network called '$_NET' on this host. Define it there (virsh net-define), or point this hypervisor at a network the host does have."
 fi
 
 # --------------------------------------------------------------------- verify
