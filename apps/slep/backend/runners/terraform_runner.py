@@ -159,19 +159,51 @@ def _no_ip_worth_checking(project_id: int) -> list[str]:
     if not re.search(r"wait_for_lease[ \t]*=[ \t]*true", text):
         return []           # not waiting on a lease at all; this does not apply
     out = []
+    # THE CHEAPEST QUESTION, AND THE ONE NOBODY ASKS. A VM that was still booting
+    # when the provider's wait expired is INDISTINGUISHABLE, in this error, from a
+    # VM that failed -- and the remedy is the opposite of debugging the guest.
+    #
+    # Reported twice from one host. First time, one of two Arch VMs had no
+    # address; the lease table showed its twin at 192.168.100.90 and five others
+    # fine. Second time both Arch VMs timed out at 4m50s against a five-minute
+    # wait, while ubuntu, suse and rocky succeeded. Their qemu logs were clean,
+    # both domains were running, both had their cloud-init ISO attached, and
+    # -cpu host confirmed the CPU was passed through. Nothing had failed. They
+    # were slow -- eight VMs with one vCPU each, booting at once, on the image
+    # that does the most work on first boot.
+    #
+    # It is first because it costs one command and settles the whole question.
+    out.append("check whether the VM has an address NOW: virsh -c qemu:///system "
+               "net-dhcp-leases <network>. If it does, nothing failed -- the guest "
+               "was still booting when the provider's wait ran out, and what you "
+               "are looking at is a timeout, not a fault.")
+    out.append("that is likeliest when several VMs boot at once with one vCPU "
+               "each, and on whichever image does the most work on first boot; "
+               "'Still creating... [4m50s elapsed]' against a five-minute wait is "
+               "the shape of it.")
     # The one that has bitten this project twice. If it applies, it goes FIRST:
     # it explains a single VM failing out of several, which no network cause does.
     no_cpu = _domains_without_host_cpu(text)
     if no_cpu and "host-passthrough" in text:
-        out.append(f"these VMs have NO cpu block while others in this file do: "
+        # Ahead of the timeout note: a domain with no CPU block does not boot at
+        # all, so no amount of waiting would have helped it.
+        out.insert(0, f"these VMs have NO cpu block while others in this file do: "
                    f"{', '.join(no_cpu)}. On the default emulated QEMU CPU (x86-64-v1) "
                    f"Rocky/Alma 9+, Arch and openSUSE abort in glibc before networking "
                    f"starts -- so they never ask for an address and the provider reports "
                    f"it as DHCP. Debian and Ubuntu boot on v1 and look fine beside them.")
-        out.append("the fix is cpu { mode = \"host-passthrough\" } on each of those "
-                   "resources; re-generating the project adds it to every domain.")
-        out.append("qemu's own stderr names it outright: grep -i 'x86-64-v2\\|CPU does "
-                   "not support' /var/log/libvirt/qemu/<vm>.log on the hypervisor.")
+        out.insert(1, "the fix is cpu { mode = \"host-passthrough\" } on each of those "
+                      "resources; re-generating the project adds it to every domain.")
+        # NOT a way to rule it out. The glibc abort prints on the guest CONSOLE,
+        # which this generator makes a pty and does not retain -- so an empty
+        # grep here means nothing was captured, not that nothing happened.
+        # `virsh dumpxml <vm> | grep -A2 "<cpu"` is the check that settles it,
+        # and -cpu host in the qemu command line is the same answer.
+        out.insert(2, "confirm from the domain itself, not from a log: virsh "
+                      "dumpxml <vm> | grep -A2 '<cpu' -- or -cpu host in its qemu "
+                      "command line. The abort prints on the guest console, which "
+                      "is a pty here and is not retained, so grepping qemu's "
+                      "stderr for it proves nothing either way.")
     net = ""
     try:
         v = (db.project_dir(project_id) / "variables.tf").read_text()

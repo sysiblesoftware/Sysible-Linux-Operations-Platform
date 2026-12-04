@@ -217,8 +217,64 @@ def test_a_file_where_every_domain_has_the_cpu_is_still_cleared(tmp_path, monkey
         "a correct project is being told a domain is short a CPU"
 
 
-def test_it_says_where_qemu_admits_it(tmp_path, monkeypatch):
+def test_it_says_how_to_confirm_the_cpu_from_the_domain(tmp_path, monkeypatch):
+    """This test used to require the opposite, and was wrong.
+
+    It asserted the guidance point at `grep x86-64-v2 /var/log/libvirt/qemu/
+    <vm>.log` as the thing that "names this outright". An operator ran exactly
+    that, got nothing, and we both read it as the CPU being ruled out. It was
+    not: the glibc abort prints on the guest CONSOLE, which this generator makes
+    a pty and does not retain, so that grep can only ever find what qemu itself
+    said -- an empty result means nothing was captured.
+
+    The domain's own definition is the answer, and it was conclusive the moment
+    it was looked at: -cpu host in the qemu command line, which is exactly what
+    <cpu mode='host-passthrough'/> renders to."""
     pid = _project(tmp_path, monkeypatch, MIXED, VARS)
     said = " ".join(T._no_ip_worth_checking(pid))
-    assert "x86-64-v2" in said and "/var/log/libvirt/qemu/" in said, \
-        f"the one place that names this outright is not mentioned: {said}"
+    assert "dumpxml" in said and "-cpu host" in said, \
+        f"it does not point at the definition, which is what settles it: {said}"
+
+
+# ---------------------------------- a slow boot is not a failure, and reads as one
+
+def test_the_timeout_question_is_asked_first(tmp_path, monkeypatch):
+    """REPORTED twice off one host. First: one of two Arch VMs had no address,
+    its twin sat in the lease table at 192.168.100.90 with five others. Second:
+    both Arch VMs timed out at "Still creating... [4m50s elapsed]" against a
+    five-minute wait, while ubuntu, suse and rocky succeeded.
+
+    Their qemu logs were clean, both domains were RUNNING, both had their
+    cloud-init ISO attached, and -cpu host in the command line confirmed the CPU
+    was passed through. Nothing had failed. Eight VMs with one vCPU each, booting
+    at once, on the image that does the most work on first boot.
+
+    A VM still booting when the wait expires is indistinguishable, in this error,
+    from one that failed -- and the remedy is the opposite of debugging the
+    guest. One command settles it, so it is asked first."""
+    pid = _project(tmp_path, monkeypatch, NAT_WAIT, VARS)
+    first = T._no_ip_worth_checking(pid)[0].lower()
+    assert "now" in first and "net-dhcp-leases" in first, \
+        f"the cheapest check is not the first thing offered: {first}"
+    assert "timeout" in first or "wait ran out" in first, \
+        f"it does not name what that would mean: {first}"
+
+
+def test_a_missing_cpu_block_still_outranks_it(tmp_path, monkeypatch):
+    """A domain with no CPU block does not boot at all, so no amount of waiting
+    would have helped -- that has to come first when it applies."""
+    pid = _project(tmp_path, monkeypatch, MIXED, VARS)
+    assert "cpu block" in T._no_ip_worth_checking(pid)[0].lower()
+
+
+def test_it_no_longer_offers_the_qemu_grep_as_proof(tmp_path, monkeypatch):
+    """The grep was offered as the way to confirm the CPU abort. It is not: the
+    abort prints on the guest CONSOLE, which this generator makes a pty and does
+    not retain, so an empty grep means nothing was captured -- not that nothing
+    happened. Acting on that reading cost a round trip here."""
+    pid = _project(tmp_path, monkeypatch, MIXED, VARS)
+    said = " ".join(T._no_ip_worth_checking(pid))
+    assert "dumpxml" in said, \
+        "it does not offer the check that actually settles the CPU question"
+    assert "proves nothing" in said or "not retained" in said, \
+        f"it still presents qemu's stderr as evidence either way: {said}"
