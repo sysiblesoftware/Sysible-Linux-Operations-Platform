@@ -129,10 +129,23 @@ def test_the_destructive_action_is_marked_as_such(view):
     writes = re.findall(r"writes: (true|false)", view)
     assert writes.count("true") == 2, writes
     assert writes.count("false") == 4, writes
-    assert "ACTIONS.filter((a) => writable || !a.writes)" in view, (
+    # The filter now also splits the list into "changes nothing" and "changes
+    # this host", so the write gate is one clause of a longer expression. The
+    # gate is what this test is about, not how the list is grouped.
+    assert "writable || !a.writes" in view, (
         "the destructive actions are no longer gated on write access")
-    assert view.count("CHANGES THIS HOST") == writes.count("true"), (
-        "an action that changes the host does not say so in its own description")
+    # SAID ONCE, OVER THE GROUP. This counted "CHANGES THIS HOST" inside the
+    # per-action descriptions. The actions are now rendered under two headings
+    # built from this very flag, so each description repeating it was the screen
+    # saying the same thing twice -- six times over, on a screen whose complaint
+    # was that it looked bloated. What must hold is that the two kinds do not
+    # read alike, and the heading is what makes that true now.
+    assert "Changes this host" in view and "change nothing" in view, (
+        "the actions are no longer split into a group that changes the host and "
+        "a group that does not, so a destructive action reads like a check")
+    assert "a.writes === writes" in view, (
+        "the grouping is not driven by each action's own `writes` flag, so a new "
+        "action can be filed under the wrong heading by hand")
 
 
 def _button(form, label):
@@ -249,7 +262,7 @@ def test_a_failed_prepare_cannot_destroy_the_record(view):
 
     Now structural: preparing happens in Manage, which opens only on a saved host
     and never writes a hypervisor record at all."""
-    manage = view[view.index("function ManageHypervisor"):]
+    manage = view[view.index("function HypervisorActions"):]
     assert "api('hypervisors'" not in manage and "method: 'POST', json: body" not in manage, (
         "Manage writes hypervisor records, so a failed action there can damage one")
     assert "catch (e)" in manage, "a failed action is not caught"
@@ -278,7 +291,7 @@ def test_preparing_needs_a_saved_host_and_a_password(view):
     The id half is structural now -- Manage is reachable only from a row in the
     list -- so what is left to check is that it is not offered with no password,
     which cannot install anything."""
-    manage = view[view.index("function ManageHypervisor"):]
+    manage = view[view.index("function HypervisorActions"):]
     assert "hypervisor_id: hv.id" in manage, (
         "the actions do not identify the host they act on")
     assert "needsPw(a) && !pw.trim()" in manage, (
@@ -291,7 +304,7 @@ def test_the_result_of_preparing_is_shown_rather_than_dismissed(view):
     step-by-step provisioner. It must survive the run finishing."""
     assert "keepOpen" in view, (
         "the Add dialog closes as soon as the record is written")
-    manage = view[view.index("function ManageHypervisor"):]
+    manage = view[view.index("function HypervisorActions"):]
     assert "liveSteps" in manage and "st.status === 'failed'" in view, (
         "the steps are not rendered")
     assert "'Finished. '" in manage, (
@@ -303,7 +316,7 @@ def test_the_ssh_jobs_are_only_offered_where_they_can_work(view):
     has nothing for them to reach -- the server refuses them with "A host is
     required" and every outcome is that error. The old dialog gated its prepare
     on mode === 'remote'; moving the action to Manage must not drop the guard."""
-    manage = view[view.index("function ManageHypervisor"):]
+    manage = view[view.index("function HypervisorActions"):]
     assert "const local = !hv.host" in manage, (
         "Manage does not know whether this record is the local machine")
     assert "(local && overSsh(a))" in manage, (
@@ -319,7 +332,9 @@ def test_a_viewer_is_told_why_there_is_no_add_button(view):
     so a read-only session was instructed to use a control that was not on the
     page and nothing said why. A role check that fails quietly reads as a missing
     feature."""
-    empty = view[view.index("rows.length === 0"):view.index("<table>")]
+    # The host list is a grid of cards now, not a <table>; the empty state is
+    # still the branch before it.
+    empty = view[view.index("rows.length === 0"):view.index("{rows.map((h) => {")]
     assert "cannot add one" in empty, \
         "the empty state still tells every reader to add one, button or not"
     assert "getRole()" in empty, \
@@ -408,7 +423,13 @@ def test_an_unprepared_host_is_not_asked_for_what_it_has_not_got(view):
     assert "has no network or pool to list" in form, (
         "nothing tells the operator why an unprepared host lists nothing, so the "
         "button still looks broken rather than premature")
-    assert "Manage" in form, "it does not say where preparing is actually done"
+    # Preparing moved out of this dialog and onto the host's own card, where it
+    # is now a visible button rather than something behind a word that named no
+    # action ("it's not intuitive for the user to click manage to see those
+    # options"). The form must still SAY so -- a dialog that drops the job
+    # without saying where it went is the fault this assertion exists for.
+    assert "Make this a hypervisor" in form, \
+        "it does not say where preparing is actually done"
 
 
 def test_a_successful_prepare_reads_back_what_it_created(view):
@@ -416,7 +437,7 @@ def test_a_successful_prepare_reads_back_what_it_created(view):
     operator go and press another button to discover whether they are really
     there is the same question again -- so a successful prepare runs the
     read-only check and reports its verdict instead of its own."""
-    manage = view[view.index("function ManageHypervisor"):]
+    manage = view[view.index("function HypervisorActions"):]
     assert "if (ended && ended.ok)" in manage, (
         "a successful prepare does not read anything back")
     assert "infra/hypervisor-check" in manage.split("if (ended && ended.ok)")[1][:900], (

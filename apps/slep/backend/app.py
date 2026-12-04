@@ -1543,6 +1543,39 @@ def hypervisors_list(request: Request, user: str = Depends(current_user)):
     return {"hypervisors": db.list_hypervisors(_visible_org_ids(request))}
 
 
+def _validate_sudo_secret(request: Request, value) -> str:
+    """A hypervisor may remember WHICH secret holds its sudo password. Only the
+    pointer, never the password.
+
+    Reported as "there's no way to save the sudo password". The file-level
+    comment in Hypervisors.jsx explains why no password is saved, and that
+    reasoning stands: a store of SSH passwords to operator-chosen hosts is a much
+    bigger thing than saving some typing. SLEP already has the store -- Secrets --
+    so the record keeps a name and the secret stays where it belongs.
+
+    A literal is REFUSED rather than quietly written down, which is the only
+    thing standing between this field and becoming that password store.
+
+    Setting one needs the system admin role: the same authority
+    _hypervisor_ssh_target demands to use a stored secret in a request. Letting
+    an operator save what they could not use would just be a confusing 403 later.
+    """
+    raw = infra._one_line(str(value or "")).strip()
+    if not raw:
+        return ""                       # clearing it is always allowed
+    if not _secret_ref_name(raw):
+        raise HTTPException(
+            status_code=400,
+            detail="Enter a reference to a saved secret (secrets.NAME), not the password "
+                   "itself. Add the password under Secrets first; only its name is stored "
+                   "on the hypervisor.")
+    if not _is_system_admin(_session_or_401(request)["role"]):
+        raise HTTPException(
+            status_code=403,
+            detail="Only a system administrator may attach a saved secret to a hypervisor.")
+    return raw
+
+
 @app.post("/hypervisors")
 def hypervisors_create(request: Request, body: dict = Body(...),
                        user: str = Depends(require_operator)):
@@ -1577,6 +1610,7 @@ def hypervisors_create(request: Request, body: dict = Body(...),
         name, uri, host=host, username=ssh_user, port=port,
         network=infra._one_line(str(body.get("network") or "default")).strip() or "default",
         pool=infra._one_line(str(body.get("pool") or "default")).strip() or "default",
+        sudo_secret=_validate_sudo_secret(request, body.get("sudo_secret")),
         org_id=org_id)
     db.log_audit("hypervisor_created", user, f"#{hid} {name} {uri}")
     return db.get_hypervisor(hid)
@@ -1615,6 +1649,8 @@ def hypervisors_update(hid: int, request: Request, body: dict = Body(...),
     for key in ("network", "pool"):
         if key in body:
             fields[key] = infra._one_line(str(body.get(key) or "default")).strip() or "default"
+    if "sudo_secret" in body:
+        fields["sudo_secret"] = _validate_sudo_secret(request, body.get("sudo_secret"))
     if "org_id" in body:
         org_id = _coerce_org_id(body.get("org_id"))
         _require_org(request, org_id, "operator")
@@ -4895,6 +4931,17 @@ def _hypervisor_ssh_target(request: Request, body: dict, user: str, audit_tag: s
         body.setdefault("host", hv.get("host") or "")
         body.setdefault("user", hv.get("username") or "root")
         body.setdefault("port", str(hv.get("port") or 22))
+        # THE SAVED SECRET, when this call brought no password of its own. It is
+        # marked as coming from the record, because the two are not the same act:
+        # a reference in a REQUEST lets the caller choose the host and the secret
+        # together, which is the decryption oracle the admin gate below exists
+        # for. One saved on the record was chosen for this host, in advance, by
+        # someone who already held that authority -- and the record is org-guarded
+        # above. Gating it again would mean an administrator could set it up and
+        # nobody could use it.
+        if not str(body.get("password") or "").strip() and (hv.get("sudo_secret") or ""):
+            body["password"] = hv["sudo_secret"]
+            body["_password_from_record"] = True
     host = infra._one_line(str(body.get("host") or "")).strip()
     if host:
         # allow_bare_ipv6: this host goes to ssh as an argument, not into a URI.
@@ -4924,7 +4971,11 @@ def _hypervisor_ssh_target(request: Request, body: dict, user: str, audit_tag: s
     # The plaintext is discarded by the raise, and nothing has been sent anywhere.
     pw, used_secret = _resolve_secret_ref_named(
         raw, org_ids=_visible_org_ids(request)) if raw else ("", "")
-    if used_secret:
+    if used_secret and body.get("_password_from_record"):
+        # Still audited -- delegation is not an excuse to stop recording which
+        # secret was decrypted for which host.
+        db.log_audit(audit_tag, user, f"{used_secret} (saved on hypervisor) → {ssh_user}@{host}:{port}")
+    elif used_secret:
         if not _is_system_admin(_session_or_401(request)["role"]):
             raise HTTPException(status_code=403,
                                 detail="Only a system administrator may use a stored secret as the "

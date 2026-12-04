@@ -137,6 +137,12 @@ def init_db() -> None:
                 uri TEXT NOT NULL,
                 network TEXT NOT NULL DEFAULT 'default',
                 pool TEXT NOT NULL DEFAULT 'default',
+                -- A REFERENCE to the Secrets entry holding this host's sudo
+                -- password ("secrets.NAME"), never a password. Reported as
+                -- "there's no way to save the sudo password": the answer is to
+                -- stop retyping, not to start a store of SSH passwords, which
+                -- this file's header explains at length.
+                sudo_secret TEXT NOT NULL DEFAULT '',
                 org_id INTEGER,
                 created INTEGER NOT NULL
             );
@@ -370,6 +376,12 @@ def init_db() -> None:
         # Environment (dev / staging / prod / …) groups inventories in the list.
         if "environment" not in inv_cols:
             c.execute("ALTER TABLE inventories ADD COLUMN environment TEXT DEFAULT ''")
+        # CREATE TABLE IF NOT EXISTS does nothing to a table that already
+        # exists, so the column above reaches fresh installs ONLY. Without this
+        # every upgraded store would fail its next hypervisor write.
+        hv_cols = [r["name"] for r in c.execute("PRAGMA table_info(hypervisors)")]
+        if "sudo_secret" not in hv_cols:
+            c.execute("ALTER TABLE hypervisors ADD COLUMN sudo_secret TEXT NOT NULL DEFAULT ''")
         cred_cols = [r["name"] for r in c.execute("PRAGMA table_info(credentials)")]
         if "become_secret" not in cred_cols:
             c.execute("ALTER TABLE credentials ADD COLUMN become_secret TEXT DEFAULT ''")
@@ -1322,20 +1334,22 @@ def get_hypervisor(hid: int):
 
 
 def create_hypervisor(name, uri, host="", username="root", port=22,
-                      network="default", pool="default", org_id=None):
+                      network="default", pool="default", org_id=None,
+                      sudo_secret=""):
     with _connect() as c:
         cur = c.execute(
-            "INSERT INTO hypervisors(name,host,username,port,uri,network,pool,org_id,created) "
-            "VALUES(?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO hypervisors(name,host,username,port,uri,network,pool,sudo_secret,org_id,created) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?)",
             (name, host or "", username or "root", int(port or 22), uri,
-             network or "default", pool or "default", org_id, _now()))
+             network or "default", pool or "default", sudo_secret or "", org_id, _now()))
         return cur.lastrowid
 
 
 def update_hypervisor(hid: int, **fields):
     """Set only the columns given. Unknown keys are ignored rather than
     interpolated: these names reach SQL."""
-    allowed = ("name", "host", "username", "port", "uri", "network", "pool", "org_id")
+    allowed = ("name", "host", "username", "port", "uri", "network", "pool",
+               "sudo_secret", "org_id")
     sets, params = [], []
     for k in allowed:
         if k in fields:

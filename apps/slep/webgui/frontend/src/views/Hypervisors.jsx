@@ -92,7 +92,6 @@ export default function Hypervisors() {
   const [rows, setRows] = useState([])
   const [add, setAdd] = useState(false)
   const [edit, setEdit] = useState(null)
-  const [manage, setManage] = useState(null)
   const load = () => api('hypervisors').then((d) => setRows(d.hypervisors || [])).catch(() => {})
   useEffect(() => { load() }, [])
   const writable = canWrite()
@@ -101,9 +100,9 @@ export default function Hypervisors() {
       <h2>Hypervisors</h2>
       <div className="muted" style={{ marginBottom: 10 }}>
         The KVM/libvirt hosts this platform builds VMs on. Save one here and every project
-        can pick it instead of retyping the address — and the host-level jobs
-        (install libvirt, repair storage permissions, explain a VM that never got an address)
-        all run from <b>Manage</b>, without hunting through a project wizard.
+        can pick it instead of retyping the address. Every host-level job — test it, install
+        libvirt, repair storage permissions, explain a VM that never got an address — is on
+        the host's own card below, with the ones that change the host kept separate.
       </div>
       {writable && (
         <div className="row" style={{ marginBottom: 12 }}>
@@ -134,53 +133,48 @@ export default function Hypervisors() {
           </div>
         )
       ) : (
-        <table>
-          <thead>
-            <tr><th>Name</th><th>Connection</th><th>Network / Pool</th><th></th></tr>
-          </thead>
-          <tbody>
-            {rows.map((h) => (
-              <tr key={h.id}>
-                <td>{h.name}</td>
-                <td style={{ maxWidth: 360 }} title={h.uri}>
-                  {(() => {
-                    const c = describeConnection(h)
-                    return (
-                      <>
-                        <div className="mono" style={{ overflowWrap: 'anywhere' }}>{c.who}</div>
-                        {c.how && (
-                          <div className="muted" style={{ fontSize: 11.5, marginTop: 1 }}>{c.how}</div>
-                        )}
-                      </>
-                    )
-                  })()}
-                </td>
-                <td className="muted">{h.network} / {h.pool}</td>
-                <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
-                  <button className="ghost sm" onClick={() => setManage(h)}>Manage</button>
-                  {writable && <button className="ghost sm" style={{ marginLeft: 6 }} onClick={() => setEdit(h)}>Edit</button>}
-                  {writable && (
-                    <button className="danger ghost sm" style={{ marginLeft: 6 }}
-                      onClick={async () => {
-                        if (!confirm(`Forget hypervisor “${h.name}”?\n\nNothing on the host is touched and no project changes — `
-                          + `a project's connection URI lives in its own variables.tf, so an apply keeps working.`)) return
-                        await api('hypervisors/' + h.id, { method: 'DELETE' }); load()
-                      }}>Forget</button>
-                  )}
-                </td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
+        <div style={{ display: 'grid', gap: 10 }}>
+          {rows.map((h) => {
+            const c = describeConnection(h)
+            return (
+              <div key={h.id} className="card" style={{ padding: 12 }}>
+                <div className="row" style={{ alignItems: 'flex-start', gap: 10 }}>
+                  <div style={{ flex: 1, minWidth: 0 }}>
+                    <div style={{ fontWeight: 600 }}>{h.name}</div>
+                    <div className="mono muted" style={{ fontSize: 11.5, overflowWrap: 'anywhere' }}
+                         title={h.uri}>{c.who}</div>
+                    {c.how && <div className="faint" style={{ fontSize: 11 }}>{c.how}</div>}
+                    <div className="faint" style={{ fontSize: 11, marginTop: 2 }}>
+                      network <span className="mono">{h.network}</span>
+                      {' \u00b7 '}pool <span className="mono">{h.pool}</span>
+                      {h.sudo_secret ? <> {'\u00b7 '}sudo <span className="mono">{h.sudo_secret}</span></> : null}
+                    </div>
+                  </div>
+                  <div style={{ whiteSpace: 'nowrap' }}>
+                    {writable && <button className="ghost sm" onClick={() => setEdit(h)}>Edit</button>}
+                    {writable && (
+                      <button className="danger ghost sm" style={{ marginLeft: 6 }}
+                        onClick={async () => {
+                          if (!confirm(`Forget hypervisor \u201c${h.name}\u201d?\n\nNothing on the host is touched and no project changes \u2014 `
+                            + `a project's connection URI lives in its own variables.tf, so an apply keeps working.`)) return
+                          await api('hypervisors/' + h.id, { method: 'DELETE' }); load()
+                        }}>Forget</button>
+                    )}
+                  </div>
+                </div>
+                <HypervisorActions hv={h} />
+              </div>
+            )
+          })}
+        </div>
       )}
       {add && <HypervisorForm onClose={() => setAdd(false)}
         /* keepOpen: a save that goes on to PREPARE the host has a result worth
            reading -- which step installed what, and which one stopped. Closing
            the dialog the moment the record is written would throw that away and
-           leave "did it work?" answerable only by opening Manage again. */
+           leave "did it work?" answerable only by going back to the host card. */
         onDone={(o) => { if (!(o && o.keepOpen)) setAdd(false); load() }} />}
       {edit && <HypervisorForm hv={edit} onClose={() => setEdit(null)} onDone={() => { setEdit(null); load() }} />}
-      {manage && <ManageHypervisor hv={manage} onClose={() => setManage(null)} />}
     </>
   )
 }
@@ -209,8 +203,9 @@ function HypervisorForm({ hv, onClose, onDone }) {
   // but is NOT a hypervisor yet, and saying nothing about that is how a
   // connection to something that cannot run a VM ends up in the list looking
   // finished -- which is what the old in-dialog prepare was added to avoid, and
-  // what must not come back now that it has moved to Manage.
+  // what must not come back now that it has moved to the host's card.
   const [savedNote, setSavedNote] = useState('')
+  const [sudoSecret, setSudoSecret] = useState(hv?.sudo_secret || '')
   // ASK FOR THE PASSWORD EXACTLY WHEN ONE IS NEEDED, which is what the note under
   // the URI promises. "Refresh from the host" reaches libvirt over qemu+ssh, and
   // that authenticates with SLEP's managed KEY alone -- there is no password path
@@ -317,6 +312,20 @@ function HypervisorForm({ hv, onClose, onDone }) {
       <Field label="Connection URI (assembled)">
         <input value={uri} readOnly style={{ fontFamily: 'ui-monospace,monospace', fontSize: 12, opacity: 0.85 }} />
       </Field>
+      <Field label="Sudo password (optional) — the name of a saved secret">
+        <SecretInput value={sudoSecret} onChange={(e) => setSudoSecret(e.target.value)}
+                     placeholder="secrets.sudo" />
+      </Field>
+      {/* A POINTER, NOT A PASSWORD. Asked for as "there's no way to save the
+          sudo password". The answer is not to start storing SSH passwords --
+          see the note at the top of this file, which still holds -- it is to
+          stop retyping. The secret lives in Secrets; the hypervisor remembers
+          only which one to ask for, and the server refuses a literal here. */}
+      <div className="faint" style={{ fontSize: 11.5, marginTop: 2, marginBottom: 8 }}>
+        Add the password under <b>Secrets</b>, then name it here as
+        <span className="mono"> secrets.NAME</span>. Only the name is saved — never the
+        password — and the host-card jobs stop asking you for it.
+      </div>
       <div className="faint" style={{ fontSize: 11.5, marginTop: -4 }}>
         No password is stored. SLEP uses its managed key; you are asked for a password only
         when one is genuinely needed, and it is used once.
@@ -334,7 +343,7 @@ function HypervisorForm({ hv, onClose, onDone }) {
           the OLD address and reported the same failure again -- "This error isn't
           resolving when I correct the IP".
           So this dialog now does one thing: describe a host and save it. Preparing
-          and testing live in Manage, which is where every other host-level job
+          and testing live on the host's card, which is where every host-level job
           already is, and which always acts on the record as saved. */}
       {savedNote && (
         <div style={{ fontSize: 11.5, marginTop: 8, color: 'var(--green-bright)' }}>
@@ -352,16 +361,21 @@ function HypervisorForm({ hv, onClose, onDone }) {
           Free text stays as the fallback: virsh may not be installed on the SLEP
           host, and a host that has not been prepared yet has nothing to list. */}
       <div className="faint" style={{ fontSize: 11.5, marginTop: 6 }}>
-        A host that is not a hypervisor yet has no network or pool to list — preparing it
-        from <b>Manage</b> creates them. For one that is already a hypervisor, refresh to
-        list what it has.
+        A host that is not a hypervisor yet has no network or pool to list — <b>Make this a
+        hypervisor</b>, on the host's card, creates them. For one that is already a
+        hypervisor, refresh to list what it has.
       </div>
       <div className="row" style={{ gap: 10 }}>
+        {/* value falls back to '' when it is not among the options, so this can
+            never paint one name while the form holds another. The same guard
+            Infrastructure.jsx already uses.
+            THE COMMENT LIVES OUT HERE. Inside the ternary's parentheses
+            `{/* ... */}` is not a comment at all -- that position wants a single
+            expression, so it parses as an object literal and the file stops
+            compiling. It did, for two commits, while 1553 source-reading tests
+            stayed green. */}
         <Field label="Network">
           {nets.length ? (
-            {/* value falls back to '' when it is not among the options, so this
-                can never paint one name while the form holds another. The same
-                guard Infrastructure.jsx already uses. */}
             <select value={nets.some((n) => n.name === network) ? network : ''}
                     onChange={(e) => setNetwork(e.target.value)}>
               <option value="">{network ? `${network} — not on this host` : '(pick one)'}</option>
@@ -454,7 +468,7 @@ function HypervisorForm({ hv, onClose, onDone }) {
         </button>
         {/* ONE JOB, ONE BUTTON. See the note above: this dialog describes a host
             and saves it. Testing it and preparing it are host-level jobs and they
-            live in Manage, next to the other four, so there is one place per job
+            live on the host's card, next to the other four, so there is one place per job
             instead of two places that disagree about which address they act on. */}
         <button className="primary sm"
                 disabled={!!saving || !name.trim() || !uri || !!hostProblem(host)}
@@ -464,6 +478,7 @@ function HypervisorForm({ hv, onClose, onDone }) {
                 onClick={() => wrap(async () => {
           const body = {
             name: name.trim(), uri, network: network.trim() || 'default', pool: pool.trim() || 'default',
+            sudo_secret: sudoSecret.trim(),
             host: mode === 'remote' ? host.trim() : '',
             username: username.trim() || 'root', port: Number(port) || 22,
           }
@@ -486,8 +501,8 @@ function HypervisorForm({ hv, onClose, onDone }) {
             // not go back to recording a connection to something that cannot run a
             // VM and saying nothing about it.
             setSavedNote(isNew && mode === 'remote'
-              ? 'Saved. If this host is not a hypervisor yet, open Manage → Test this host to '
-                + 'check it, then Make this a hypervisor to install libvirt.'
+              ? 'Saved. If this host is not a hypervisor yet, use Test this host on its card '
+                + 'to check it, then Make this a hypervisor to install libvirt.'
               : 'Saved.')
           } finally { setSaving('') }
           onDone({ keepOpen: true })
@@ -513,31 +528,45 @@ const ACTIONS = [
   { path: 'infra/hypervisor-check', kind: 'post', writes: false,
     label: '\u{1F50C} Test this host',
     desc: 'Is it reachable, and is it a working hypervisor? Reports ssh, sudo, CPU '
-        + 'virtualisation, libvirt and the default pool and network. Changes nothing.' },
+        + 'virtualisation, libvirt and the default pool and network.' },
   { path: 'infra/list-vms', kind: 'vms', writes: false,
     label: '\u{1F5A5} VMs on this host',
     desc: 'List the domains defined here. Needs no password — it goes over the '
-        + 'connection URI, not SSH. Changes nothing.' },
+        + 'connection URI, not SSH.' },
   { path: 'infra/hypervisor-provision-stream', kind: 'stream', writes: true,
     label: '\u{1F6E0} Make this a hypervisor',
     desc: 'Install qemu-kvm, libvirt and virtinst for this host’s distribution, start '
         + 'the daemon, and define the default pool and network. Safe to re-run. '
-        + 'CHANGES THIS HOST, and can take several minutes.' },
+        + 'Can take several minutes.' },
   { path: 'infra/hypervisor-permissions', kind: 'post', writes: false,
     label: '\u{1F50E} Check storage permissions',
     desc: 'Report why a VM cannot open its own disk, probing as the VM process is '
-        + 'really credentialed rather than as root. Changes nothing.' },
+        + 'really credentialed rather than as root.' },
   { path: 'infra/hypervisor-why-no-ip', kind: 'post', writes: false,
     label: '\u{1F4A1} Why did a VM get no IP?',
     desc: 'Read each VM’s state, its DHCP lease, qemu’s own log and any security '
-        + 'denial, and say which one explains it. Changes nothing.' },
+        + 'denial, and say which one explains it.' },
   { path: 'infra/hypervisor-fix-permissions', kind: 'post', writes: true,
     label: '\u{1F527} Fix permissions',
     desc: 'Make the pool traversable and every volume readable by the VM process, clear '
-        + 'the owner libvirt saved, and allow qemu to read the pool. CHANGES THIS HOST.' },
+        + 'the owner libvirt saved, and allow qemu to read the pool.' },
 ]
 
-function ManageHypervisor({ hv, onClose }) {
+// INLINE, NOT BEHIND A BUTTON CALLED "Manage".
+//
+//   "All of the 'Manage' options should be displayed different. It's not
+//    intuitive for the user to click manage to see those options"
+//
+// Right: "Manage" names no action, so the only way to learn that this platform
+// can test a host, install libvirt on it, or explain a VM that never got an
+// address was to click a word that promised none of those and see what happened.
+// Six features with no advertisement anywhere.
+//
+// They are on the host's own card now, grouped by the one distinction that
+// actually matters before you press anything -- whether it CHANGES the host --
+// which is what the prose in each description was mostly spending itself saying.
+// Nothing moved, nothing was removed, and the modal is gone.
+function HypervisorActions({ hv }) {
   const [pw, setPw] = useState('')
   const [busy, setBusy] = useState('')
   const [res, setRes] = useState(null)
@@ -682,21 +711,21 @@ function ManageHypervisor({ hv, onClose }) {
   const overSsh = (a) => a.kind !== 'vms'
   const local = !hv.host
 
+  const savedSecret = (hv.sudo_secret || '').trim()
   return (
-    <Modal title={`Manage ${hv.name}`} onClose={onClose}>
-      <div className="muted" style={{ marginTop: 0, fontSize: 12.5 }}>
-        These run over SSH on <span className="mono">{(hv.username || 'root')}@{hv.host || 'this host'}</span>.
-        They need sudo there; the password is used for that one call and never saved.
-      </div>
+    <div style={{ marginTop: 10, borderTop: '1px solid var(--line)', paddingTop: 10 }}>
       {local ? (
         <div className="faint" style={{ fontSize: 11.5, marginTop: 6 }}>
           This record is <span className="mono">qemu:///system</span> on the machine SLEP runs
           on, so the SSH jobs below do not apply to it. Listing its VMs still works.
         </div>
       ) : (
-        <Field label="Host password (used once — for sudo; or secrets.NAME)">
+        <Field label={savedSecret
+                        ? `Host password — using ${savedSecret} (override for this one call)`
+                        : 'Host password (used once — for sudo; or secrets.NAME)'}>
           <SecretInput value={pw} onChange={(e) => setPw(e.target.value)}
-                       placeholder="a password, or secrets.NAME" />
+                       placeholder={savedSecret ? `${savedSecret} (saved on this host)`
+                                                : 'a password, or secrets.NAME'} />
         </Field>
       )}
       {/* flexShrink: 0 IS WHAT MAKES THIS SCROLL. The modal is `card modal col`,
@@ -707,29 +736,48 @@ function ManageHypervisor({ hv, onClose }) {
           row with no scrollbar anywhere. Reported as "I can't scroll through this
           menu". Refusing to shrink lets the modal exceed its cap, which is what
           .modal's own overflow:auto is for. */}
-      <div style={{ marginTop: 10, border: '1px solid var(--line)', borderRadius: 8,
-                    overflow: 'hidden', flexShrink: 0 }}>
-        {ACTIONS.filter((a) => writable || !a.writes).map((a, i) => (
-          <button key={a.path} onClick={() => fire(a)}
-            disabled={!!busy || (local && overSsh(a)) || (needsPw(a) && !pw.trim())}
-            title={local && overSsh(a)
-                     ? 'This record is for this machine, and these run over SSH'
-                     : (needsPw(a) && !pw.trim() ? 'Enter the host password first' : '')}
-            style={{
-              display: 'block', width: '100%', textAlign: 'left', background: 'none',
-              border: 'none', borderTop: i ? '1px solid var(--line)' : 'none',
-              padding: '10px 12px', cursor: busy ? 'default' : 'pointer', font: 'inherit',
-              opacity: busy && busy !== a.path ? 0.5 : 1,
-            }}>
-            <div style={{ fontSize: 13, fontWeight: 600 }}>
-              {busy === a.path ? 'Working… ' : ''}{a.label}
+      {/* GROUPED BY WHETHER IT TOUCHES THE HOST, because that is the only
+          thing an operator needs to know before pressing one, and it was
+          previously buried in the last sentence of each description. The
+          descriptions stay -- an earlier round of this screen was reported as
+          "unreadable and unscannable" when the labels stood alone. */}
+      {[[false, 'Checks \u2014 these change nothing'],
+        [true, 'Changes this host']].map(([writes, heading]) => {
+        const group = ACTIONS.filter((a) => a.writes === writes && (writable || !a.writes))
+        if (!group.length) return null
+        return (
+          <div key={String(writes)} style={{ marginTop: 10 }}>
+            <div className="faint" style={{ fontSize: 11, letterSpacing: 0.4,
+                                            textTransform: 'uppercase', marginBottom: 5 }}>
+              {heading}
             </div>
-            <div className="muted" style={{ fontSize: 11.5, marginTop: 2, whiteSpace: 'normal' }}>
-              {a.desc}
+            <div style={{ display: 'grid', gap: 6,
+                          gridTemplateColumns: 'repeat(auto-fill, minmax(236px, 1fr))' }}>
+              {group.map((a) => (
+                <button key={a.path} onClick={() => fire(a)}
+                  disabled={!!busy || (local && overSsh(a)) || (needsPw(a) && !pw.trim() && !savedSecret)}
+                  title={local && overSsh(a)
+                           ? 'This record is for this machine, and these run over SSH'
+                           : (needsPw(a) && !pw.trim() && !savedSecret
+                              ? 'Enter the host password first' : a.desc)}
+                  style={{
+                    textAlign: 'left', background: 'none', font: 'inherit',
+                    border: '1px solid var(--line)', borderRadius: 8, padding: '8px 10px',
+                    cursor: busy ? 'default' : 'pointer',
+                    opacity: busy && busy !== a.path ? 0.5 : 1,
+                  }}>
+                  <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                    {busy === a.path ? 'Working\u2026 ' : ''}{a.label}
+                  </div>
+                  <div className="muted" style={{ fontSize: 11, marginTop: 2, whiteSpace: 'normal' }}>
+                    {a.desc}
+                  </div>
+                </button>
+              ))}
             </div>
-          </button>
-        ))}
-      </div>
+          </div>
+        )
+      })}
       {/* A LOG, not a spinner. The step lines arrive as the host finishes each one,
           so this is both the progress indicator and the record of what happened. */}
       {(log || liveSteps.length > 0) && (
@@ -793,9 +841,6 @@ function ManageHypervisor({ hv, onClose }) {
           ))}
         </div>
       )}
-      <div className="row" style={{ marginTop: 12, justifyContent: 'flex-end' }}>
-        <button className="ghost sm" onClick={onClose}>Close</button>
-      </div>
-    </Modal>
+    </div>
   )
 }
