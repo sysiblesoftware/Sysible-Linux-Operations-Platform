@@ -97,9 +97,11 @@ _PY_INTERPRETER = {
     "type": "text", "default": "",
     "help": "Leave empty unless Ansible fails on this image with "
             "'future feature annotations is not defined' -- that means its "
-            "/usr/bin/python3 is older than 3.7. openSUSE Leap is the usual one: "
-            "install python311 in the image and put /usr/bin/python3.11 here. "
-            "Written as ansible_python_interpreter on every VM this makes.",
+            "/usr/bin/python3 is older than 3.7. openSUSE Leap is the one that "
+            "does: for it use /usr/local/bin/python3-sysible, which SLEP points "
+            "at whichever modern python it installed on the VM at first boot -- "
+            "naming a version instead means guessing which one that was. "
+            "Written as ansible_python_interpreter on every VM this group makes.",
 }
 _SSH_USER = {"key": "ssh_user", "label": "Login user", "type": "text", "default": "ubuntu"}
 _SSH_KEY = {"key": "ssh_public_key", "label": "Deploy SSH public key (for SLEP access)",
@@ -576,6 +578,38 @@ def _cloudinit(ssh_user: str, keys: list[str], password: str = "", hashed_passwo
         # these names do not exist elsewhere, and the other images already ship a
         # modern interpreter.
         "if command -v zypper >/dev/null 2>&1 && ! command -v python3.11 >/dev/null 2>&1 && ! command -v python3.12 >/dev/null 2>&1 && ! command -v python3.13 >/dev/null 2>&1; then for _p in python313 python312 python311; do zypper --non-interactive install -y \"$_p\" >/dev/null 2>&1 && break; done; fi || true",
+        # ONE PREDICTABLE PATH ON EVERY VM, whatever it turned out to have.
+        #
+        # Asked as "what about installing a specific version of python on all
+        # VMs". A specific VERSION cannot be installed uniformly: Arch has no
+        # python3.11 package (it ships 3.14), Ubuntu noble needs a PPA for
+        # anything but 3.12, Rocky 9 has it in AppStream, Leap calls it
+        # python311. Four images, four answers, and a field that has to be
+        # filled in differently for each.
+        #
+        # A specific PATH can. Newest first, down to plain python3 so the link
+        # always exists -- on Arch it lands on 3.14, Ubuntu 3.12, Rocky 3.9, and
+        # on Leap whichever the loop above installed. Set the group's "Python for
+        # Ansible" to /usr/local/bin/python3-sysible and it is correct on all of
+        # them, which is what asking for one version was really after.
+        #
+        # The loop stops at the first package that installs, so what it leaves
+        # behind is whatever that Leap release happened to carry -- 3.13 on one
+        # image, 3.11 on another. An operator filling in the group's "Python for
+        # Ansible" field then has to GUESS which, and guessing wrong fails
+        # identically to having no modern python at all:
+        #
+        #     The module interpreter '/usr/bin/python3.11' was not found
+        #
+        # on a VM that had 3.13 all along. That was reported, after the first
+        # report had already been chased to the end. A stable name removes the
+        # guess: point the field at /usr/local/bin/python3-sysible and it is
+        # right on every Leap image, now and later.
+        #
+        # /usr/local/bin, never /usr/bin/python3: the system python on SUSE is
+        # 3.6 and zypper runs on it, so repointing it would break the package
+        # manager of every VM this platform builds.
+        "mkdir -p /usr/local/bin; for _p in /usr/bin/python3.14 /usr/bin/python3.13 /usr/bin/python3.12 /usr/bin/python3.11 /usr/bin/python3.10 /usr/bin/python3.9 /usr/bin/python3.8 /usr/bin/python3; do [ -x \"$_p\" ] && ln -sf \"$_p\" /usr/local/bin/python3-sysible && break; done || true",
         # Map 127.0.1.1 to whatever hostname the VM actually booted with (set per-VM
         # via the cloud-init meta-data local-hostname, e.g. 'sysible') so sudo and
         # name resolution don't warn about an unresolvable host. Uses the runtime

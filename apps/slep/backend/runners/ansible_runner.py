@@ -568,7 +568,11 @@ def _old_python_hosts(line: str):
     m = _re.search(r'"discovered_interpreter_python"\s*:\s*"([^"]+)"', line)
     if m:
         interp = m.group(1)
-    return [(host or "a host", interp)] if _OLD_PYTHON_SIG in line else []
+    # BOTH conditions. The host guard was added to stop a bare [ERROR] summary
+    # becoming a bullet, and in doing so replaced the signature check -- which
+    # made every `fatal:` line of any kind look like this failure. Caught by the
+    # tests that were already here, which is what they are for.
+    return [(host, interp)] if (host and _OLD_PYTHON_SIG in line) else []
 
 
 def _missing_python_hosts(line: str):
@@ -584,7 +588,14 @@ def _missing_python_hosts(line: str):
     m = _re.search(r"The module interpreter '([^']+)' was not found", line)
     if m:
         interp = m.group(1)
-    return [(host or "a host", interp)] if interp else []
+    # NO HOST NAME, NO ROW. Ansible prints this error twice: once as the
+    # `fatal: [name]` line and once in a bare `[ERROR]: Task failed` summary
+    # that carries the interpreter but names nobody. Falling back to "a host"
+    # put a phantom bullet above the real ones -- reported from a live run as
+    #     * a host: /usr/bin/python3.11
+    #     * suse-lab-1: /usr/bin/python3.11
+    # which invents a machine that does not exist.
+    return [(host, interp)] if (host and interp) else []
 
 
 def _did_you_mean_python(path: str) -> str:

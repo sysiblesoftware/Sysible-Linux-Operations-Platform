@@ -264,3 +264,114 @@ def test_it_says_this_is_not_the_network():
 def test_the_signatures_are_present_in_the_reported_lines():
     assert A._STALE_APT_SIG in STALE and "Failed to fetch" in STALE
     assert A._NO_PYTHON_SIG in MISSING
+
+
+SUMMARY_LINE = (
+    "[ERROR]: Task failed: Action failed: The following modules failed to execute: "
+    "ansible.legacy.setup.\nThe module interpreter '/usr/bin/python3.11' was not "
+    "found. Consider overriding the configured interpreter path for this host.\n")
+
+
+def test_a_line_that_names_no_host_makes_no_bullet():
+    """REPORTED from a live run, in SLEP's own output:
+
+        * a host: /usr/bin/python3.11
+        * suse-lab-1: /usr/bin/python3.11
+        * suse-lab-2: /usr/bin/python3.11
+
+    Ansible prints this error twice -- the `fatal: [name]` line, and a bare
+    [ERROR] summary carrying the interpreter and naming nobody. The fallback
+    turned the second into a machine that does not exist."""
+    assert A._missing_python_hosts(SUMMARY_LINE) == []
+    assert "a host" not in str(A._missing_python_hosts(MISSING))
+
+
+def test_the_real_line_still_produces_its_row():
+    assert A._missing_python_hosts(MISSING) == [("suse-lab-1", "/usr/bin/python.311")]
+
+
+def test_the_old_python_detector_has_the_same_rule():
+    bare = ("[ERROR]: " + A._OLD_PYTHON_SIG + " somewhere, with no host named\n")
+    assert A._old_python_hosts(bare) == []
+    assert A._old_python_hosts(FATAL) == [("suse-lab-1", "/usr/bin/python3")]
+
+
+# ------------------- the path the operator is told to use must be stable
+
+def _cloudinit_text():
+    from backend import infra
+    return infra.generate("libvirt", {"count": 1, "name_prefix": "web",
+                                      "ssh_user": "admin"}, "")["cloudinit.cfg"]
+
+
+def test_the_installed_python_gets_one_predictable_name():
+    """REPORTED after the group field was set correctly:
+
+        The module interpreter '/usr/bin/python3.11' was not found
+
+    SLEP's first-boot script already installs a modern python on SUSE, but it
+    tries python313, then 312, then 311 and stops at the first that works -- so
+    what it leaves behind depends on the image, and the operator has to guess
+    which. Guessing wrong fails exactly like having none."""
+    ci = _cloudinit_text()
+    assert "python3-sysible" in ci, \
+        "nothing gives the installed interpreter a stable name"
+    assert "/usr/local/bin/python3-sysible" in ci, ci[:400]
+
+
+def test_it_does_not_touch_the_system_python():
+    """zypper itself runs on /usr/bin/python3 (3.6 on Leap). Repointing it would
+    break the package manager of every VM this platform builds."""
+    ci = _cloudinit_text()
+    assert "ln -sf" in ci and "/usr/bin/python3-sysible" not in ci
+    for bad in ("ln -sf /usr/bin/python3.13 /usr/bin/python3",
+                "ln -sf /usr/bin/python3.12 /usr/bin/python3"):
+        assert bad not in ci, bad
+
+
+def test_the_symlink_is_guarded_on_the_file_existing():
+    ci = _cloudinit_text()
+    line = [l for l in ci.splitlines() if "python3-sysible" in l][0]
+    assert '[ -x ' in line, f"it would link a path that may not exist: {line}"
+
+
+def test_the_help_points_at_the_stable_path():
+    """Advice that names a version is advice that will be wrong on some image."""
+    from backend import infra
+    assert "python3-sysible" in infra._PY_INTERPRETER["help"], \
+        infra._PY_INTERPRETER["help"]
+
+
+def test_the_cloud_init_is_still_valid_yaml():
+    import yaml
+    yaml.safe_load(_cloudinit_text())
+
+
+def test_the_stable_path_is_made_on_every_image_not_just_suse():
+    """ASKED as "what about installing a specific version of python on all VMs".
+
+    A specific VERSION cannot be installed uniformly -- Arch has no python3.11
+    package, Ubuntu noble needs a PPA for anything but 3.12, Rocky 9 has it in
+    AppStream, Leap calls it python311. A specific PATH can, and is what the
+    question was really after: one value that is correct on every image."""
+    ci = _cloudinit_text()
+    line = [l for l in ci.splitlines() if "python3-sysible" in l][0]
+    # Newest first, so the link prefers the best interpreter the image has.
+    for v in ("3.14", "3.13", "3.12", "3.11", "3.10", "3.9", "3.8"):
+        assert f"/usr/bin/python{v}" in line, f"{v} is not considered: {line}"
+    assert line.index("/usr/bin/python3.14") < line.index("/usr/bin/python3.8"), \
+        "the search is not newest-first"
+
+
+def test_it_always_leaves_a_link_even_with_no_versioned_binary():
+    """Plain python3 is the last resort, so the path an operator is told to use
+    exists on every VM rather than only the lucky ones."""
+    line = [l for l in _cloudinit_text().splitlines() if "python3-sysible" in l][0]
+    tail = line.split("for _p in", 1)[1].split(";", 1)[0]
+    assert tail.strip().split()[-1] == "/usr/bin/python3", tail
+
+
+def test_the_target_directory_is_created_first():
+    """Some minimal images have no /usr/local/bin, and ln would fail silently
+    under the `|| true` that keeps cloud-init from aborting."""
+    assert "mkdir -p /usr/local/bin" in _cloudinit_text()
