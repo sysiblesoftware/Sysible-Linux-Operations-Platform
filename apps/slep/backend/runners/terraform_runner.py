@@ -92,10 +92,42 @@ def _no_ip_already_excluded(project_id: int) -> list[str]:
     except OSError:
         return []
     out = []
-    if "host-passthrough" in text:
-        out.append("the VMs are given the host CPU, so this is not the glibc abort at boot "
-                   "that hits Rocky/Alma 9+, Arch and openSUSE on an emulated CPU")
+    # PER DOMAIN, not per file. `"host-passthrough" in text` reads the whole
+    # main.tf, and in groups mode that file holds one resource per group --
+    # vm_arch, vm_suse, vm_ubuntu. One domain carrying the CPU was enough to
+    # print "the VMs are given the host CPU" as a cause RULED OUT while the
+    # domain that actually failed had no cpu block at all.
+    #
+    # That is not hypothetical. The migration guard had the identical bug and was
+    # fixed; this copy of the same question was left reading the whole file. The
+    # symptom it hides is exact: Rocky/Alma 9+, Arch and openSUSE abort in glibc
+    # on the emulated QEMU v1 CPU before networking starts, so the provider waits
+    # for a lease that is never coming and reports a DHCP problem -- while Debian
+    # and Ubuntu boot on v1 and look perfectly healthy beside them. "Only one
+    # died", and it is the arch one, is what that looks like from outside.
+    if _domains_without_host_cpu(text) == []:
+        if "host-passthrough" in text:
+            out.append("every VM is given the host CPU, so this is not the glibc abort at "
+                       "boot that hits Rocky/Alma 9+, Arch and openSUSE on an emulated CPU")
     return out
+
+
+def _domains_without_host_cpu(text: str) -> list[str]:
+    """The libvirt_domain resources with no `cpu {` block of their own.
+
+    Returns names, so the caller can say WHICH -- when some domains have it and
+    others do not, which one failed is the entire question.
+    """
+    import re
+    missing = []
+    for blk in re.split(r'(?=resource "libvirt_domain")', text):
+        if not blk.startswith('resource "libvirt_domain"'):
+            continue
+        m = re.match(r'resource "libvirt_domain" "([^"]+)"', blk)
+        if re.search(r'^\s*cpu\s*\{', blk, re.M):
+            continue
+        missing.append(m.group(1) if m else "a VM")
+    return missing
 
 
 def _no_ip_worth_checking(project_id: int) -> list[str]:
@@ -126,6 +158,20 @@ def _no_ip_worth_checking(project_id: int) -> list[str]:
         return []           # the project already reads the address from the agent
     if not re.search(r"wait_for_lease[ \t]*=[ \t]*true", text):
         return []           # not waiting on a lease at all; this does not apply
+    out = []
+    # The one that has bitten this project twice. If it applies, it goes FIRST:
+    # it explains a single VM failing out of several, which no network cause does.
+    no_cpu = _domains_without_host_cpu(text)
+    if no_cpu and "host-passthrough" in text:
+        out.append(f"these VMs have NO cpu block while others in this file do: "
+                   f"{', '.join(no_cpu)}. On the default emulated QEMU CPU (x86-64-v1) "
+                   f"Rocky/Alma 9+, Arch and openSUSE abort in glibc before networking "
+                   f"starts -- so they never ask for an address and the provider reports "
+                   f"it as DHCP. Debian and Ubuntu boot on v1 and look fine beside them.")
+        out.append("the fix is cpu { mode = \"host-passthrough\" } on each of those "
+                   "resources; re-generating the project adds it to every domain.")
+        out.append("qemu's own stderr names it outright: grep -i 'x86-64-v2\\|CPU does "
+                   "not support' /var/log/libvirt/qemu/<vm>.log on the hypervisor.")
     net = ""
     try:
         v = (db.project_dir(project_id) / "variables.tf").read_text()
@@ -134,7 +180,7 @@ def _no_ip_worth_checking(project_id: int) -> list[str]:
     except OSError:
         pass
     named = f" '{net}'" if net else ""
-    return [
+    return out + [
         f"this project waits for a libvirt DHCP lease, so it assumes the network{named} "
         f"is one libvirt routes (nat/route/isolated).",
         f"if that network is BRIDGED, libvirt runs no DHCP on it and there is no lease "

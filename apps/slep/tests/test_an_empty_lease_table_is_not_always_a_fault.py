@@ -157,3 +157,68 @@ def test_every_step_the_script_emits_has_a_label():
     keys = set(re.findall(r"\bS ([a-z_]+) (?:ok|failed)\b", hypervisor.WHY_NO_IP_SH))
     missing = keys - set(hypervisor.BOOT_STEP_LABELS)
     assert not missing, f"steps with no label: {sorted(missing)}"
+
+
+# ------------------------------------------- and WHICH domain is missing a CPU
+
+MIXED = '''
+resource "libvirt_domain" "vm_ubuntu_lab" {
+  cpu { mode = "host-passthrough" }
+  network_interface { network_name = var.network
+    wait_for_lease = true }
+}
+resource "libvirt_domain" "vm_arch_lab" {
+  network_interface { network_name = var.network
+    wait_for_lease = true }
+}
+'''
+
+
+def test_one_domain_with_the_cpu_does_not_clear_the_others(tmp_path, monkeypatch):
+    """REPORTED as "ONly 1 died", on libvirt_domain.vm_arch_lab[0], with the run
+    log saying the host CPU was already ruled out.
+
+    `"host-passthrough" in text` reads the WHOLE main.tf, and in groups mode that
+    file holds one resource per group. One domain carrying the CPU printed "the
+    VMs are given the host CPU" as a cause ELIMINATED while the domain that
+    actually failed had no cpu block at all. The migration guard had exactly this
+    bug and was fixed per-domain; this second copy of the same question was left
+    reading the whole file.
+    """
+    pid = _project(tmp_path, monkeypatch, MIXED, VARS)
+    ruled = " ".join(T._no_ip_already_excluded(pid)).lower()
+    assert "host cpu" not in ruled, (
+        "a file where one domain has the CPU still clears every domain: " + ruled)
+
+
+def test_the_domain_without_a_cpu_is_named(tmp_path, monkeypatch):
+    pid = _project(tmp_path, monkeypatch, MIXED, VARS)
+    said = " ".join(T._no_ip_worth_checking(pid))
+    assert "vm_arch_lab" in said, f"it does not say which VM is short a CPU: {said}"
+    assert "vm_ubuntu_lab" not in said, \
+        f"the domain that HAS a cpu block is being named as missing one: {said}"
+
+
+def test_the_cpu_finding_comes_before_the_network_one(tmp_path, monkeypatch):
+    """It explains one VM failing out of several; no network cause does."""
+    pid = _project(tmp_path, monkeypatch, MIXED, VARS)
+    said = T._no_ip_worth_checking(pid)
+    assert "cpu block" in said[0].lower(), f"the CPU finding is not first: {said}"
+
+
+def test_a_file_where_every_domain_has_the_cpu_is_still_cleared(tmp_path, monkeypatch):
+    every = MIXED.replace(
+        'resource "libvirt_domain" "vm_arch_lab" {',
+        'resource "libvirt_domain" "vm_arch_lab" {\n  cpu { mode = "host-passthrough" }')
+    pid = _project(tmp_path, monkeypatch, every, VARS)
+    assert any("host CPU" in r for r in T._no_ip_already_excluded(pid)), \
+        "a project that really does give every VM the host CPU lost its rule-out"
+    assert not any("cpu block" in c.lower() for c in T._no_ip_worth_checking(pid)), \
+        "a correct project is being told a domain is short a CPU"
+
+
+def test_it_says_where_qemu_admits_it(tmp_path, monkeypatch):
+    pid = _project(tmp_path, monkeypatch, MIXED, VARS)
+    said = " ".join(T._no_ip_worth_checking(pid))
+    assert "x86-64-v2" in said and "/var/log/libvirt/qemu/" in said, \
+        f"the one place that names this outright is not mentioned: {said}"
