@@ -89,9 +89,15 @@ def host(tmp_path):
     logs = tmp_path / "qemu"
     logs.mkdir()
 
-    def run(doms="", logfiles=None, dmesg=None, **env):
+    def run(doms="", logfiles=None, dmesg=None, journal=None, **env):
         for name, body in (logfiles or {}).items():
             (logs / (name + ".log")).write_text(body)
+        # THE HOST'S JOURNAL, stubbed. Without this the "did the guest ever ask
+        # for an address" check reads whatever journalctl this machine happens to
+        # have -- usually none in a container -- so "it never asked" would pass by
+        # accident of environment and "it did ask" could not be driven at all.
+        (bin_ / "journalctl").write_text("#!/bin/sh\ncat <<'E'\n" + (journal or "") + "\nE\n")
+        (bin_ / "journalctl").chmod(0o755)
         if dmesg is not None:
             (bin_ / "dmesg").write_text("#!/bin/sh\ncat <<'E'\n" + dmesg + "\nE\n")
             (bin_ / "dmesg").chmod(0o755)
@@ -344,3 +350,44 @@ def test_a_routed_network_with_no_dhcp_range_is_named_as_that(host):
         f"a routed network with no range is being called bridged: {mode['detail']}"
     assert _one(steps, "lease")["status"] == "ok", \
         "there is no lease table to be absent from; that is not the VM's fault"
+
+
+# ------------------------------------------ did the guest ever ask for one?
+
+@root_only
+def test_a_vm_that_never_asked_is_said_to_have_never_asked(host):
+    """REPORTED by elimination: one VM of several had no address, the network was
+    NAT with leases, qemu's log was clean, and the diagnosis said "Look at the
+    guest, not the hypervisor" -- with nothing to look at, because the generated
+    domain's console is a pty and is not retained.
+
+    libvirt's dnsmasq logs every DHCPDISCOVER it hears, by MAC, and nothing was
+    reading it. Silence there is the finding: the guest never spoke."""
+    steps = host(doms="ubuntu-1", MAC_ubuntu_1="52:54:00:bb:bb:bb", LEASED_MAC="")
+    req = _one(steps, "dhcpreq")
+    assert req["status"] == "failed", req
+    assert "never asked" in req["detail"], req["detail"]
+    assert "inside the VM" in req["detail"], \
+        "it does not say which side of the wire to look at"
+
+
+@root_only
+def test_a_vm_that_did_ask_is_not_blamed(host):
+    """The other half, and the reason the question is worth asking: a request
+    that was made and never answered is a fault on THIS side, and reads
+    identically in the lease table."""
+    steps = host(doms="ubuntu-1", MAC_ubuntu_1="52:54:00:bb:bb:bb", LEASED_MAC="",
+                 journal="dnsmasq-dhcp[901]: DHCPDISCOVER(virbr1) 52:54:00:bb:bb:bb")
+    req = _one(steps, "dhcpreq")
+    assert req["status"] == "ok", req
+    assert "asked" in req["detail"].lower()
+
+
+@root_only
+def test_the_question_is_not_asked_where_it_has_no_meaning(host):
+    """A bridged network keeps no leases and libvirt hears no DHCP on it, so
+    silence proves nothing and must not be reported as the guest's fault."""
+    steps = host(doms="ubuntu-1", MAC_ubuntu_1="52:54:00:bb:bb:bb", LEASED_MAC="",
+                 NET_FORWARD="bridge")
+    assert not [x for x in steps if x["step"] == "dhcpreq"], \
+        "silence on a bridged network is being read as the guest never asking"

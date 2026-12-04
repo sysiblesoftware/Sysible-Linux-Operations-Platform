@@ -805,6 +805,7 @@ BOOT_STEP_LABELS = {
     "netmode": "How this network hands out addresses",
     "state": "VM state",
     "lease": "DHCP lease",
+    "dhcpreq": "Did the VM even ask?",
     "qemulog": "What qemu said",
     "denial": "Security denial",
     "hint": "Most likely cause",
@@ -891,6 +892,34 @@ for d in $doms; do
     S lease failed "$d ($mac) is running with no lease on '$NET', and this host would not say what kind of network that is -- so whether a lease was ever expected is unknown."
   elif [ -n "$mac" ]; then
     S lease failed "$d ($mac) is running but has no lease on network '$NET' -- it booted and never asked for an address. Look at the guest, not the hypervisor."
+  fi
+
+  # DID THE GUEST EVER ASK? The question the lease answer cannot settle.
+  #
+  # "it booted and never asked for an address. Look at the guest, not the
+  # hypervisor" was an ASSUMPTION: an absent lease is equally consistent with a
+  # request that was made and never answered. Told to look at the guest, an
+  # operator has nothing to look AT -- the generated domain's console is a pty
+  # and is not retained, so there is no record of the boot at all.
+  #
+  # libvirt's own dnsmasq logs every DHCPDISCOVER it hears, by MAC, to the host
+  # journal. That is the evidence, it already exists, and nothing was reading it.
+  # Heard = the guest is alive and asking, and the fault is this side. Not heard,
+  # on a network that does hand out leases = the guest never spoke, and the fault
+  # really is inside the VM -- now said as a finding rather than a guess.
+  if [ -n "$mac" ] && [ "$NETLEASES" = yes ]; then
+    heard=""
+    if command -v journalctl >/dev/null 2>&1; then
+      heard="$($SUDO journalctl --since '-6 hours' --no-pager 2>/dev/null | grep -i "$mac" | grep -iE 'dhcp' | tail -2)"
+    fi
+    if [ -z "$heard" ] && $SUDO test -r /var/log/syslog; then
+      heard="$($SUDO grep -i "$mac" /var/log/syslog 2>/dev/null | grep -iE 'dhcp' | tail -2)"
+    fi
+    if [ -n "$heard" ]; then
+      S dhcpreq ok "$d asked: $(printf '%s' "$heard" | tr '\n' ' ' | tail -c 300)"
+    else
+      S dhcpreq failed "Nothing in this host's logs shows $mac sending a DHCP request, so $d never asked for an address. The fault is inside the VM -- cloud-init or its network unit -- not on the hypervisor."
+    fi
   fi
 
   # qemu's own stderr. The one thing that is always kept, and the one place
