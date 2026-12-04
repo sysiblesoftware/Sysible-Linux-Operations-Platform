@@ -1543,37 +1543,83 @@ def hypervisors_list(request: Request, user: str = Depends(current_user)):
     return {"hypervisors": db.list_hypervisors(_visible_org_ids(request))}
 
 
-def _validate_sudo_secret(request: Request, value) -> str:
-    """A hypervisor may remember WHICH secret holds its sudo password. Only the
-    pointer, never the password.
+def _vault_name_for_hypervisor(request: Request, hv_name: str, org_id,
+                               current: str) -> str:
+    """A free, valid Ansible variable name to file this host's sudo password under.
 
-    Reported as "there's no way to save the sudo password". The file-level
-    comment in Hypervisors.jsx explains why no password is saved, and that
-    reasoning stands: a store of SSH passwords to operator-chosen hosts is a much
-    bigger thing than saving some typing. SLEP already has the store -- Secrets --
-    so the record keeps a name and the secret stays where it belongs.
+    Derived from the hypervisor's own name so the operator can find it again
+    under Secrets without being told what it was called. `sysible-virt` becomes
+    `sudo_sysible_virt`.
 
-    A literal is REFUSED rather than quietly written down, which is the only
-    thing standing between this field and becoming that password store.
+    It never OVERWRITES someone else's secret: a name already in use gets a
+    numeric suffix, unless the one in use is this very hypervisor's own, which is
+    the ordinary case of changing a password and must replace it.
+    """
+    slug = re.sub(r"[^A-Za-z0-9]+", "_", hv_name or "").strip("_").lower()
+    slug = slug or "hypervisor"
+    if slug[0].isdigit():
+        slug = "h_" + slug
+    base = ("sudo_" + slug)[:48]
+    taken = {sec["name"] for sec in db.list_secrets(_visible_org_ids(request))}
+    if base not in taken or base == _secret_ref_name(current or ""):
+        return base
+    for n in range(2, 200):
+        if f"{base}_{n}" not in taken:
+            return f"{base}_{n}"
+    raise HTTPException(status_code=400,
+                        detail="Could not find a free name under Secrets for this "
+                               "host's sudo password. Tidy up the sudo_* secrets, "
+                               "or name one here yourself as secrets.NAME.")
 
-    Setting one needs the system admin role: the same authority
-    _hypervisor_ssh_target demands to use a stored secret in a request. Letting
+
+def _validate_sudo_secret(request: Request, value, hv_name: str = "",
+                          org_id=None, current: str = "") -> str:
+    """What gets stored in the hypervisor's `sudo_secret` column: always a
+    POINTER, `secrets.NAME`, whichever of the two things the operator typed.
+
+    Originally this REFUSED a typed password outright, to stop the hypervisor
+    record becoming a store of SSH passwords. The record still never holds one --
+    but refusing was the wrong way to get there, and the form said so to its own
+    operator:
+
+        "This says optional but requires a secret name. Plaintext password
+         should be able to be used"
+
+    which is exactly right. The field was labelled optional and then rejected
+    everything except one spelling, and the remedy was to leave the dialog, go to
+    Secrets, add it there, come back, and type its name.
+
+    So a typed password is now accepted and PUT WHERE PASSWORDS GO: encrypted
+    into Secrets under a name derived from this host, with the reference saved on
+    the record. The property that mattered is kept -- nothing in the hypervisors
+    table is a password, and the value is encrypted at rest with the same key as
+    every other secret -- and the operator simply types a password into a field
+    that asks for one.
+
+    A `secrets.NAME` reference still works and is still stored as given; nothing
+    is created for it.
+
+    Either way needs the system admin role: the same authority
+    _hypervisor_ssh_target demands to USE a stored secret in a request. Letting
     an operator save what they could not use would just be a confusing 403 later.
     """
     raw = infra._one_line(str(value or "")).strip()
     if not raw:
         return ""                       # clearing it is always allowed
-    if not _secret_ref_name(raw):
-        raise HTTPException(
-            status_code=400,
-            detail="Enter a reference to a saved secret (secrets.NAME), not the password "
-                   "itself. Add the password under Secrets first; only its name is stored "
-                   "on the hypervisor.")
     if not _is_system_admin(_session_or_401(request)["role"]):
         raise HTTPException(
             status_code=403,
-            detail="Only a system administrator may attach a saved secret to a hypervisor.")
-    return raw
+            detail="Only a system administrator may attach a sudo password to a hypervisor.")
+    if _secret_ref_name(raw):
+        return raw
+    # A PASSWORD, not a reference. File it under Secrets and keep the pointer.
+    _require_org(request, org_id, "operator")
+    name = _vault_name_for_hypervisor(request, hv_name, org_id, current)
+    db.upsert_secret(name, vault.encrypt(raw), org_id=org_id)
+    db.log_audit("hypervisor_sudo_secret_saved",
+                 _session_or_401(request).get("user") or "",
+                 f"{hv_name or 'hypervisor'} -> secrets.{name}")
+    return f"secrets.{name}"
 
 
 @app.post("/hypervisors")
@@ -1610,7 +1656,8 @@ def hypervisors_create(request: Request, body: dict = Body(...),
         name, uri, host=host, username=ssh_user, port=port,
         network=infra._one_line(str(body.get("network") or "default")).strip() or "default",
         pool=infra._one_line(str(body.get("pool") or "default")).strip() or "default",
-        sudo_secret=_validate_sudo_secret(request, body.get("sudo_secret")),
+        sudo_secret=_validate_sudo_secret(request, body.get("sudo_secret"),
+                                          hv_name=name, org_id=org_id),
         org_id=org_id)
     db.log_audit("hypervisor_created", user, f"#{hid} {name} {uri}")
     return db.get_hypervisor(hid)
@@ -1650,7 +1697,14 @@ def hypervisors_update(hid: int, request: Request, body: dict = Body(...),
         if key in body:
             fields[key] = infra._one_line(str(body.get(key) or "default")).strip() or "default"
     if "sudo_secret" in body:
-        fields["sudo_secret"] = _validate_sudo_secret(request, body.get("sudo_secret"))
+        _cur = _hv_or_404(request, hid)
+        fields["sudo_secret"] = _validate_sudo_secret(
+            request, body.get("sudo_secret"),
+            hv_name=fields.get("name") or _cur.get("name") or "",
+            org_id=_cur.get("org_id"),
+            # The name already in use by THIS host, so changing its password
+            # replaces that secret instead of leaving sudo_x_2, _3, _4 behind.
+            current=_cur.get("sudo_secret") or "")
     if "org_id" in body:
         org_id = _coerce_org_id(body.get("org_id"))
         _require_org(request, org_id, "operator")
@@ -5751,6 +5805,19 @@ def infra_create(request: Request, body: dict = Body(...), user: str = Depends(r
         options = dict(options)
         options["ssh_password"] = _resolve_secret_ref(options["ssh_password"],
                                                       org_ids=_visible_org_ids(request))
+        # SAY SO, rather than building a VM with no password on it. A reference
+        # that names no readable secret resolves to '' -- deliberately, so that a
+        # typo is never baked into cloud-init as the literal text `secrets.foo`
+        # -- and the spec was then generated with the password simply absent.
+        # Password SSH silently off, nothing on screen, and the operator finds
+        # out at the login prompt. The project-settings path has refused this for
+        # a while; generation did not.
+        if pw_ref and not options["ssh_password"]:
+            raise HTTPException(
+                status_code=400,
+                detail=f"No secret called '{pw_ref}' could be read, so the login "
+                       f"password would be empty and password SSH would be off. "
+                       f"Add it under Secrets, or type the password itself.")
     try:
         files = infra.generate(provider, options, controller_key,
                                deploy_key=deploy_key, managed_key=managed_key)

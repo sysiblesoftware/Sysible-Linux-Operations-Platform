@@ -312,23 +312,31 @@ export function HypervisorForm({ hv, onClose, onDone }) {
       <Field label="Connection URI (assembled)">
         <input value={uri} readOnly style={{ fontFamily: 'ui-monospace,monospace', fontSize: 12, opacity: 0.85 }} />
       </Field>
-      <Field label="Sudo password (optional) — the name of a saved secret">
+      <Field label="Sudo password (optional)">
         <SecretInput value={sudoSecret} onChange={(e) => setSudoSecret(e.target.value)}
-                     placeholder="secrets.sudo" />
+                     placeholder="a password, or secrets.NAME" />
       </Field>
-      {/* A POINTER, NOT A PASSWORD. Asked for as "there's no way to save the
-          sudo password". The answer is not to start storing SSH passwords --
-          see the note at the top of this file, which still holds -- it is to
-          stop retyping. The secret lives in Secrets; the hypervisor remembers
-          only which one to ask for, and the server refuses a literal here. */}
+      {/* TYPE A PASSWORD INTO A FIELD THAT ASKS FOR ONE.
+          This said "(optional) -- the name of a saved secret" and then refused
+          everything except that one spelling, which is what the operator sent
+          back: "This says optional but requires a secret name. Plaintext
+          password should be able to be used". They were right. Optional next to
+          a hard refusal is a contradiction, and the remedy was to leave the
+          dialog, go to Secrets, add it, come back and type its name.
+
+          A typed password now goes into Secrets itself -- encrypted with the
+          same key as every other secret, under a name made from this host --
+          and the record keeps the reference. The thing that mattered is intact:
+          nothing in the hypervisors table is a password. The detour is gone. */}
       <div className="faint" style={{ fontSize: 11.5, marginTop: 2, marginBottom: 8 }}>
-        Add the password under <b>Secrets</b>, then name it here as
-        <span className="mono"> secrets.NAME</span>. Only the name is saved — never the
-        password — and the host-card jobs stop asking you for it.
+        Type the password and SLEP files it under <b>Secrets</b> for you, keeping only
+        its name here — so the hypervisor never holds a password. Or name one you
+        already have, as <span className="mono">secrets.NAME</span>. Either way the
+        host-card jobs stop asking you for it.
       </div>
       <div className="faint" style={{ fontSize: 11.5, marginTop: -4 }}>
-        No password is stored. SLEP uses its managed key; you are asked for a password only
-        when one is genuinely needed, and it is used once.
+        No password is kept on the hypervisor itself. SLEP uses its managed key; you are
+        asked for a password only when one is genuinely needed.
       </div>
       {/* PREPARING AND TESTING ARE NOT PART OF SAVING A RECORD.
           This dialog had a "Prepare this host now" CHECKBOX and the action row had

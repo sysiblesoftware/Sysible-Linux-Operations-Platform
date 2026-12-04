@@ -162,9 +162,27 @@ def _button(form, label):
 
 def test_no_password_is_ever_saved(view):
     """A saved hypervisor must not become a store of SSH passwords to hosts an
-    operator chose. The password is used for one call and never persisted."""
+    operator chose: the ROW holds a reference, never a password.
+
+    This used to require the dialog to say "No password is stored". That
+    sentence stopped being true when the field began accepting a typed password
+    and filing it under Secrets -- which is what its operator asked for:
+
+        "This says optional but requires a secret name. Plaintext password
+         should be able to be used"
+
+    A test that pins a sentence which is no longer true is worse than no test,
+    so this pins the property and the honesty of the wording instead. A password
+    IS stored now; it is stored where passwords go, and the hypervisor keeps
+    only its name.
+    """
     form = view[view.index("function HypervisorForm"):view.index("const ACTIONS")]
-    assert "password" not in form.lower() or "No password is stored" in form, form[:400]
+    assert "Secrets" in form, \
+        "the dialog never says where a typed password actually goes"
+    assert "No password is kept on the hypervisor itself" in form, \
+        "the dialog does not say what is true of the hypervisor record"
+    assert "No password is stored." not in form, \
+        "the dialog still claims nothing is stored, which is no longer true"
     # The save payload, wherever the save lives. Anchored on the payload itself
     # rather than on the shape of the call after it: the POST/PATCH decision moved
     # from `hv` to `savedId` when a second click stopped re-adding the host.

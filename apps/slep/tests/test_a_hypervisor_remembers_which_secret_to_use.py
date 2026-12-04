@@ -49,13 +49,25 @@ def test_a_reference_can_be_saved_on_the_record(client):
         "the record did not keep the reference it was given"
 
 
-def test_a_literal_password_is_refused_not_stored(client):
-    """THE WHOLE POINT. If this ever stores the literal, the platform has grown
-    the store of SSH passwords its own header says it will not have."""
+def test_a_literal_password_never_reaches_the_hypervisors_table(client):
+    """THE WHOLE POINT, and it is about the TABLE, not about the form.
+
+    This used to refuse a typed password with a 400. The operator's answer was
+    "This says optional but requires a secret name. Plaintext password should be
+    able to be used", and they were right -- so one is accepted now and filed
+    under Secrets, with the reference stored here.
+
+    What must not change is the row: if `sudo_secret` ever holds the password
+    itself, the platform has grown the store of SSH passwords its own file
+    header says it will not have.
+    """
     r = _mk(client, sudo_secret="hunter2")
-    assert r.status_code == 400, \
-        "a literal password was accepted into the hypervisors table"
-    assert "secret" in r.text.lower()
+    assert r.status_code == 200, r.text
+    saved = r.json()["sudo_secret"]
+    assert saved != "hunter2", \
+        "a literal password was written into the hypervisors table"
+    assert saved.startswith("secrets."), \
+        f"expected a reference to a saved secret, got {saved!r}"
 
 
 def test_the_reference_survives_an_edit(client):

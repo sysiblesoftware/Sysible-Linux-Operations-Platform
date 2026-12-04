@@ -397,7 +397,7 @@ export function PrepareJumpModal({ r, onClose }) {
       </p>
       <Field label="Jump host (hypervisor address)"><input value={host} onChange={(e) => setHost(e.target.value)} /></Field>
       <Field label="SSH username"><input value={user} onChange={(e) => setUser(e.target.value)} placeholder="admin" /></Field>
-      <Field label="Host password (used once)"><input type="password" value={pw} onChange={(e) => setPw(e.target.value)} autoComplete="off" /></Field>
+      <Field label="Host password (used once)"><input type="password" value={pw} onChange={(e) => setPw(e.target.value)} autoComplete="new-password" /></Field>
       {node}
       <div className="row" style={{ marginTop: 12, justifyContent: 'flex-end' }}>
         <button className="ghost sm" onClick={onClose}>Close</button>
@@ -612,9 +612,25 @@ export function CreateWizard({ onClose, onDone, project, editInfra }) {
               : o.type === 'textarea'
                 ? <textarea rows={2} value={values[o.key] ?? ''} onChange={(e) => set(o.key, e.target.value)}
                   style={{ fontFamily: 'ui-monospace,monospace', fontSize: 12 }} />
-                : <input type={o.type === 'number' ? 'number' : o.type === 'password' ? 'password' : 'text'}
-                  autoComplete={o.type === 'password' ? 'new-password' : undefined} value={values[o.key] ?? ''}
-                  onChange={(e) => set(o.key, o.type === 'number' ? Number(e.target.value) : e.target.value)} />}
+                : o.type === 'password'
+                  /* A SECRET REFERENCE IS NOT A SECRET, and this box hid the
+                     difference. Reported as "This field doesn't accept secrets".
+                     The server has accepted secrets.NAME here all along -- it
+                     resolves the reference and hashes the result into cloud-init
+                     -- but a plain type=password input stars out every character,
+                     so typing a NAME gave the same dots as typing a password and
+                     nothing on screen said the spelling was allowed. The same
+                     complaint was made once before, about the sudo field: "if I
+                     use secrets.sudo it **** stars it out so I can't see what I'm
+                     typing". SecretInput shows a reference in clear (it is a name,
+                     and the only way to check you typed it right) and masks a real
+                     password, with a toggle either way. */
+                  ? <SecretInput value={values[o.key] ?? ''}
+                                 onChange={(e) => set(o.key, e.target.value)}
+                                 placeholder="a password, or secrets.NAME" />
+                  : <input type={o.type === 'number' ? 'number' : 'text'}
+                    value={values[o.key] ?? ''}
+                    onChange={(e) => set(o.key, o.type === 'number' ? Number(e.target.value) : e.target.value)} />}
             {o.help && <div className="faint" style={{ fontSize: 11 }}>{o.help}</div>}
           </Field>
         ))}
@@ -923,6 +939,10 @@ function LibvirtConnect({ values, set }) {
   const [host, setHost] = useState(_m ? _m[2].split(':')[0] : '')
   const [user, setUser] = useState(_m ? _m[1] : 'root')
   const [pw, setPw] = useState('')             // one-time host password (or secrets.NAME)
+  // Typing one is something you ASK for when the chosen record already carries a
+  // secret. See where this is rendered: "I shouldn't have to enter this
+  // information if the hypervisor was already registered."
+  const [pwOverride, setPwOverride] = useState(false)
   const [installing, setInstalling] = useState(null)  // {ok, output} | 'installing'
   const [key, setKey] = useState(null)        // {public_key, keyfile}
   const [hvTest, setHvTest] = useState(null)   // {ok, output} | 'testing'
@@ -934,6 +954,14 @@ function LibvirtConnect({ values, set }) {
   // are offered in the selector above as a third kind of connection, and picking
   // one fills the fields from the record rather than from memory.
   const [saved, setSaved] = useState([])
+
+  // WHICH RECORD IS CHOSEN, in one place. `mode` is 'local', 'remote', or
+  // 'saved:<id>'; everything that should come from a registered hypervisor
+  // rather than from the operator's fingers reads these two.
+  const hvRecord = mode.startsWith('saved:')
+    ? saved.find((x) => String(x.id) === mode.slice(6)) || null
+    : null
+  const hvSecret = ((hvRecord && hvRecord.sudo_secret) || '').trim()
   useEffect(() => {
     let live = true
     api('hypervisors').then((d) => { if (live) setSaved(d.hypervisors || []) }).catch(() => {})
@@ -1101,19 +1129,58 @@ function LibvirtConnect({ values, set }) {
             <Field label="SSH user"><input value={user} onChange={(e) => setUser(e.target.value)} placeholder="root / admin" /></Field>
           </div>
           )}
-          {/* One-time password: let SLEP install its key for you, breaking the
-              chicken-and-egg (key auth can't work until the key is on the host).
-              The password is used once and never stored; it may be a Vault variable. */}
+          {/* ASK FOR WHAT THE RECORD DOES NOT ALREADY HAVE.
+              Reported as "I shouldn't have to enter this information if the
+              hypervisor was already registered", with a saved hypervisor chosen
+              above and an empty password box below it. The address, user,
+              network and pool were already coming from the record; the password
+              was the one thing still being asked for twice.
+
+              The server has done the right thing all along -- _hypervisor_ssh_target
+              falls back to the record's own sudo_secret when it is handed a
+              hypervisor_id and no password. This form simply never sent the id,
+              so the fallback could not fire and the box had to be filled by hand.
+
+              Same shape as the host card: no empty password box beside a saved
+              secret, because such a box is both a thing to fill in and something
+              a browser can fill in for you. */}
+          {hvSecret && !pwOverride ? (
+            <div className="row" style={{ gap: 8, alignItems: 'center', marginTop: 8 }}>
+              <span className="faint" style={{ fontSize: 12.5 }}>
+                Host password — using <span className="mono">{hvSecret}</span> from this hypervisor.
+              </span>
+              <button type="button" className="ghost sm" onClick={() => setPwOverride(true)}>
+                Use a different one once
+              </button>
+            </div>
+          ) : (
           <div className="row" style={{ gap: 10, marginTop: 8, alignItems: 'flex-end' }}>
-            <Field label="Host password (one-time — installs SLEP’s key; or secrets.NAME)">
-              <SecretInput value={pw} onChange={(e) => setPw(e.target.value)}
+            <Field label={hvSecret
+                            ? `Host password — for this one call, instead of ${hvSecret}`
+                            : 'Host password (one-time — installs SLEP’s key; or secrets.NAME)'}>
+              <SecretInput value={pw} autoFocus={pwOverride}
+                           onChange={(e) => setPw(e.target.value)}
                            placeholder="password or secrets.kvm_pw" />
             </Field>
-            <button className="primary sm" disabled={installing === 'installing' || !host || !pw}
+            {hvSecret && (
+              <button type="button" className="ghost sm"
+                      onClick={() => { setPwOverride(false); setPw('') }}>
+                Go back to {hvSecret}
+              </button>
+            )}
+          </div>
+          )}
+          <div className="row" style={{ gap: 10, marginTop: 8, alignItems: 'flex-end' }}>
+            <button className="primary sm"
+              disabled={installing === 'installing' || !host || (!pw && !hvSecret)}
               onClick={() => wrap(async () => {
                 setInstalling('installing')
                 try {
-                  const r = await api('infra/install-hypervisor-key', { method: 'POST', json: { host: host.trim(), user: user.trim(), password: pw.trim() } })
+                  const r = await api('infra/install-hypervisor-key', { method: 'POST', json: {
+                    host: host.trim(), user: user.trim(), password: pw.trim(),
+                    // The id is what lets the server fall back to this record's
+                    // own secret when the box above is deliberately empty.
+                    ...(hvRecord ? { hypervisor_id: hvRecord.id } : {}) } })
                   setInstalling(r)
                   // Point the qemu+ssh URI at the key we just installed — this is what
                   // was missing: the key was on the host but the URI never referenced it.

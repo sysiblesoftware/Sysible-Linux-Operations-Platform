@@ -45,7 +45,8 @@ _SSH_KEY = {"key": "ssh_public_key", "label": "Deploy SSH public key (for SLEP a
 _SSH_PASSWORD = {"key": "ssh_password", "label": "Login password (optional — enables password SSH)",
                  "type": "password", "default": "",
                  "help": "Set a password for the login user and turn ON password SSH. Leave blank for "
-                         "key-only. Stored hashed (SHA-512) in the VM's cloud-init, not in plaintext."}
+                         "key-only. A password, or secrets.NAME to take one from Secrets. Stored "
+                         "hashed (SHA-512) in the VM's cloud-init, not in plaintext."}
 # The CLOUD RESOURCE TAG, and nothing else. Terraform puts it in
 # `tags = [var.environment, "slep"]` and `Environment = var.environment` across
 # every renderer below — it names the resources in the cloud console, and has
