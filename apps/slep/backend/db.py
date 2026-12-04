@@ -169,6 +169,22 @@ def init_db() -> None:
                 FOREIGN KEY (inventory_id) REFERENCES inventories(id) ON DELETE CASCADE
             );
 
+            -- Ansible variables for a whole GROUP, rendered as [<group>:vars].
+            -- Host variables already existed (hosts.variables) and the renderer
+            -- has always written them; what was missing was the group level, so
+            -- a setting true of eight SUSE VMs had to be repeated eight times --
+            -- or, in practice, could not be set at all, because nothing in the
+            -- UI reached either level.
+            CREATE TABLE IF NOT EXISTS group_vars (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                inventory_id INTEGER NOT NULL,
+                group_name TEXT NOT NULL,
+                variables TEXT NOT NULL DEFAULT '{}',   -- JSON
+                created INTEGER NOT NULL,
+                UNIQUE(inventory_id, group_name),
+                FOREIGN KEY (inventory_id) REFERENCES inventories(id) ON DELETE CASCADE
+            );
+
             CREATE TABLE IF NOT EXISTS runs (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 project_id INTEGER NOT NULL,
@@ -1576,6 +1592,60 @@ def set_host_groups(host_id, groups: str):
     """
     with _connect() as c:
         c.execute("UPDATE hosts SET groups=? WHERE id=?", (groups or "", host_id))
+
+
+def set_host_variables(host_id, variables: dict):
+    """Replace a host's Ansible variables.
+
+    The column, and the renderer that writes these onto the host's inventory
+    line, both predate this -- but the only way to fill them in was to create the
+    host through the API with them already attached, or to let a
+    Build-infrastructure spec do it. So SLEP's own advice for an old interpreter,
+
+        set this host variable on the host in its inventory:
+            ansible_python_interpreter=/usr/bin/python3.11
+        SLEP writes host variables straight into the inventory
+
+    named a step the product did not offer. Reported as "ansible interpreters
+    can't be put into single ansible playbook runs on slep", which is exactly
+    right: the Build-infrastructure field only reaches VMs that SLEP builds, and
+    a plain playbook run against a registered inventory had nowhere to put it.
+    """
+    with _connect() as c:
+        c.execute("UPDATE hosts SET variables=? WHERE id=?",
+                  (json.dumps(variables or {}), host_id))
+
+
+def get_group_vars(inventory_id) -> dict:
+    """{group name: {var: value}} for an inventory. Rendered as [<group>:vars]."""
+    with _connect() as c:
+        rows = c.execute(
+            "SELECT group_name, variables FROM group_vars WHERE inventory_id=?"
+            " ORDER BY group_name", (inventory_id,)).fetchall()
+    out = {}
+    for r in rows:
+        try:
+            v = json.loads(r["variables"] or "{}")
+        except Exception:
+            v = {}
+        if isinstance(v, dict) and v:
+            out[r["group_name"]] = v
+    return out
+
+
+def set_group_vars(inventory_id, group_name: str, variables: dict):
+    """Set (or, with an empty dict, clear) one group's variables."""
+    if not variables:
+        with _connect() as c:
+            c.execute("DELETE FROM group_vars WHERE inventory_id=? AND group_name=?",
+                      (inventory_id, group_name))
+        return
+    with _connect() as c:
+        c.execute(
+            "INSERT INTO group_vars(inventory_id,group_name,variables,created)"
+            " VALUES(?,?,?,?)"
+            " ON CONFLICT(inventory_id,group_name) DO UPDATE SET variables=excluded.variables",
+            (inventory_id, group_name, json.dumps(variables), _now()))
 
 
 def upsert_host(inventory_id, name, address, groups="", variables=None, source="controller"):

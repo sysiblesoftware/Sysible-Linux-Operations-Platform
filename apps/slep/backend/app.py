@@ -2169,14 +2169,64 @@ def update_host(hid: int, request: Request, body: dict = Body(...),
     if not host:
         raise HTTPException(status_code=404, detail="Host not found.")
     _guard_inventory(request, host.get("inventory_id"), "operator")
+    changed = {}
     if "groups" in body:
         raw = str(body.get("groups") or "")
         clean = ",".join(
             ansible_runner._ansible_group(g) for g in raw.split(",") if g.strip())
         db.set_host_groups(hid, clean)
         db.log_audit("host_groups_set", user, f"#{hid} {host.get('name')} -> {clean or '(none)'}")
-        return {"status": "updated", "groups": clean}
-    return {"status": "unchanged", "groups": host.get("groups") or ""}
+        changed["groups"] = clean
+    # Host variables. The column and the renderer that writes them onto the host
+    # line both predate this; what was missing was any way to set them after the
+    # host existed, which is what made SLEP's own advice for an old interpreter
+    # ("set this host variable on the host in its inventory") impossible to
+    # follow. Validated by the same function POST /hosts uses, so a value that
+    # cannot sit in an INI inventory is refused here rather than silently dropped
+    # by the renderer later.
+    if "variables" in body:
+        vars_clean = _sanitize_host_vars(body.get("variables") or {})
+        db.set_host_variables(hid, vars_clean)
+        db.log_audit("host_vars_set", user,
+                     f"#{hid} {host.get('name')} -> {sorted(vars_clean)}")
+        changed["variables"] = vars_clean
+    if changed:
+        return {"status": "updated", **changed}
+    return {"status": "unchanged", "groups": host.get("groups") or "",
+            "variables": host.get("variables") or {}}
+
+
+@app.get("/inventories/{iid}/group-vars")
+def list_group_vars(iid: int, request: Request, user: str = Depends(current_user)):
+    """{group: {var: value}} for this inventory, rendered as [<group>:vars]."""
+    _guard_inventory(request, iid, "viewer")
+    return {"group_vars": db.get_group_vars(iid)}
+
+
+@app.put("/inventories/{iid}/group-vars/{group}")
+def set_group_vars(iid: int, group: str, request: Request, body: dict = Body(...),
+                   user: str = Depends(current_user)):
+    """Set one group's Ansible variables; an empty object clears them.
+
+    This is the level the reported problem actually lives at. An interpreter path
+    is true of every SUSE VM in the inventory, not of one of them, and the
+    Build-infrastructure field that could express it only reaches VMs SLEP builds
+    -- so for a plain playbook run there was nowhere to say it once. Setting it
+    per host would have meant repeating one value eight times and remembering to
+    do it again for the ninth.
+
+    The group name is sanitised the way the renderer sanitises it, because it is
+    written between brackets: a name holding a space or a bracket would break the
+    parse of the entire inventory, not just its own group.
+    """
+    _guard_inventory(request, iid, "operator")
+    g = ansible_runner._ansible_group(str(group))
+    if not g:
+        raise HTTPException(status_code=400, detail="Group name is empty after sanitising.")
+    vars_clean = _sanitize_host_vars(body.get("variables") or {})
+    db.set_group_vars(iid, g, vars_clean)
+    db.log_audit("group_vars_set", user, f"inv#{iid} [{g}] -> {sorted(vars_clean)}")
+    return {"status": "updated", "group": g, "variables": vars_clean}
 
 
 @app.delete("/hosts/{hid}")

@@ -112,12 +112,14 @@ function InventoryDetail({ inv, onBack, onChanged }) {
         <button className="ghost sm" onClick={() => setModal('import')}>Import from Controller</button>
         <button className="ghost sm" disabled={hosts.length === 0}
           title="Check SSH reachability of these hosts" onClick={() => setModal('test')}>◉ Test connection</button>
+        <button className="ghost sm" title="ansible_python_interpreter and friends, per group"
+          onClick={() => setModal('groupvars')}>Group variables</button>
         <button className="ghost sm" onClick={() => setModal('host')}>+ Host</button>
         <button className="danger ghost sm" onClick={async () => { if (confirm('Delete inventory ' + inv.name + '?')) { await api('inventories/' + inv.id, { method: 'DELETE' }); onChanged() } }}>Delete</button>
       </div>
       {hosts.length > 0 && (
         <table>
-          <thead><tr><th>Name</th><th>Address</th><th>Groups</th><th>Source</th><th></th></tr></thead>
+          <thead><tr><th>Name</th><th>Address</th><th>Groups</th><th>Vars</th><th>Source</th><th></th></tr></thead>
           <tbody>
             {hosts.map((h) => (
               <tr key={h.id}>
@@ -133,6 +135,17 @@ function InventoryDetail({ inv, onBack, onChanged }) {
                     same function the renderer uses, so what is saved is exactly
                     what appears between the brackets. */}
                 <td><GroupsCell host={h} onSaved={load} /></td>
+                {/* Host variables, editable. hosts.variables and the renderer
+                    that writes them onto the host's inventory line both predate
+                    this -- the gap was that nothing could PUT anything there
+                    after the host existed. So SLEP's own advice for an old
+                    interpreter ("set this host variable on the host in its
+                    inventory") named a step the product did not offer, which is
+                    what "ansible interpreters can't be put into single ansible
+                    playbook runs on slep" reported. For a value true of a whole
+                    group, use Group variables instead of filling this in once
+                    per row. */}
+                <td><VarsCell host={h} onSaved={load} /></td>
                 <td className="muted">{h.source}</td>
                 <td><button className="danger ghost sm" onClick={async () => { await api('hosts/' + h.id, { method: 'DELETE' }); load() }}>✕</button></td>
               </tr>
@@ -140,6 +153,7 @@ function InventoryDetail({ inv, onBack, onChanged }) {
           </tbody>
         </table>
       )}
+      {modal === 'groupvars' && <GroupVars inv={inv} hosts={hosts} onClose={() => setModal(null)} />}
       {modal === 'host' && <AddHost inv={inv} onClose={() => setModal(null)} onDone={() => { setModal(null); load(); onChanged() }} />}
       {modal === 'import' && <ImportController inv={inv} onClose={() => setModal(null)} onDone={() => { setModal(null); load(); onChanged() }} />}
       {modal === 'bastion' && <SetBastion inv={inv} onClose={() => setModal(null)} onDone={() => { setModal(null); onChanged() }} />}
@@ -493,6 +507,136 @@ function ImportController({ inv, onClose, onDone }) {
   )
 }
 
+
+// `key=value` per line <-> {key: value}. One line per variable is the shape
+// Ansible's own group_vars files have, and it sidesteps the question of what
+// separates two variables on one line: an INI inventory cannot carry a value
+// with whitespace in it anyway, so the server drops such a value rather than
+// quote it, and the editor should not imply otherwise.
+export function parseVars(text) {
+  const out = {}
+  for (const raw of String(text || '').split('\n')) {
+    const line = raw.trim()
+    if (!line || line.startsWith('#')) continue
+    const eq = line.indexOf('=')
+    if (eq <= 0) continue
+    out[line.slice(0, eq).trim()] = line.slice(eq + 1).trim()
+  }
+  return out
+}
+
+export function formatVars(obj) {
+  return Object.entries(obj || {}).map(([k, v]) => `${k}=${v}`).join('\n')
+}
+
+// Shared by a host's row and by a group, because they are the same editor over
+// the same validation -- only the endpoint differs.
+function VarsEditor({ title, hint, initial, onSave, onClose }) {
+  const [text, setText] = useState(formatVars(initial))
+  const { wrap, node } = useErr()
+  return (
+    <Modal title={title} onClose={onClose}>
+      <div className="muted" style={{ margin: '4px 0' }}>{hint}</div>
+      <Field label="One key=value per line">
+        <textarea value={text} rows={6} autoFocus spellCheck={false}
+          style={{ width: '100%', fontFamily: 'monospace' }}
+          placeholder={'ansible_python_interpreter=/usr/local/bin/python3-sysible'}
+          onChange={(e) => setText(e.target.value)} />
+      </Field>
+      {node}
+      <button className="primary" onClick={() => wrap(async () => {
+        await onSave(parseVars(text)); onClose()
+      })}>Save</button>
+    </Modal>
+  )
+}
+
+function VarsCell({ host, onSaved }) {
+  const [open, setOpen] = useState(false)
+  const vars = host.variables || {}
+  const keys = Object.keys(vars)
+  // The interpreter is the one almost everybody is here for, so show its value
+  // rather than a count that says nothing about whether it is the right path.
+  const interp = vars.ansible_python_interpreter
+  return (
+    <>
+      <button className="ghost sm" style={{ font: 'inherit', padding: '1px 4px' }}
+        title={keys.length ? formatVars(vars) : 'Ansible variables for this host alone'}
+        onClick={() => setOpen(true)}>
+        {interp
+          ? <code>{String(interp).split('/').pop()}</code>
+          : keys.length
+            ? `${keys.length} var${keys.length > 1 ? 's' : ''}`
+            : <span className="faint">set…</span>}
+      </button>
+      {open && <VarsEditor
+        title={`Variables — ${host.name}`}
+        hint="Written onto this host's line in the generated inventory. Host variables beat group variables, which is Ansible's own precedence."
+        initial={vars}
+        onSave={async (variables) => { await api('hosts/' + host.id, { method: 'PATCH', json: { variables } }); onSaved() }}
+        onClose={() => setOpen(false)} />}
+    </>
+  )
+}
+
+// Variables for a whole group, written as [<group>:vars].
+//
+// This is the level the reported problem lives at. An interpreter path is true
+// of every SUSE VM in an inventory, not of one of them, and the only field that
+// could express it -- "Python for Ansible" in Build infrastructure -- reaches
+// only VMs that SLEP builds. For a plain playbook run there was nowhere to say
+// it once, so it would have meant editing eight host rows and remembering the
+// ninth.
+function GroupVars({ inv, hosts, onClose }) {
+  const [gv, setGv] = useState(null)
+  const [editing, setEditing] = useState(null)
+  const load = () => api(`inventories/${inv.id}/group-vars`).then((d) => setGv(d.group_vars || {}))
+  useEffect(() => { load() }, [])
+  // Every group that exists on a host, plus any that already carries variables
+  // (a group whose last host was deleted still has its settings, and hiding
+  // them would make them unremovable).
+  const fromHosts = new Set()
+  for (const h of hosts) for (const g of String(h.groups || '').split(',')) if (g.trim()) fromHosts.add(g.trim())
+  const groups = [...new Set([...fromHosts, ...Object.keys(gv || {})])].sort()
+  return (
+    <Modal title={`Group variables — ${inv.name}`} onClose={onClose}>
+      <div className="muted" style={{ margin: '4px 0' }}>
+        Applied to every host in the group, as <code>[group:vars]</code>. A host's own
+        variables win over these.
+      </div>
+      {gv === null
+        ? <div className="muted">Loading…</div>
+        : groups.length === 0
+          ? <div className="muted">No groups yet — give a host some groups first.</div>
+          : (
+            <table>
+              <thead><tr><th>Group</th><th>Variables</th><th></th></tr></thead>
+              <tbody>
+                {groups.map((g) => (
+                  <tr key={g}>
+                    <td><code>[{g}]</code></td>
+                    <td className="muted" style={{ whiteSpace: 'pre', fontFamily: 'monospace', fontSize: '0.9em' }}>
+                      {formatVars((gv || {})[g]) || <span className="faint">none</span>}
+                    </td>
+                    <td><button className="ghost sm" onClick={() => setEditing(g)}>Edit</button></td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+      {editing && <VarsEditor
+        title={`Variables — [${editing}]`}
+        hint={`Applied to every host in [${editing}]. Clearing the box removes them.`}
+        initial={(gv || {})[editing] || {}}
+        onSave={async (variables) => {
+          await api(`inventories/${inv.id}/group-vars/${encodeURIComponent(editing)}`,
+                    { method: 'PUT', json: { variables } })
+          await load()
+        }}
+        onClose={() => setEditing(null)} />}
+    </Modal>
+  )
+}
 
 function GroupsCell({ host, onSaved }) {
   const [editing, setEditing] = React.useState(false)

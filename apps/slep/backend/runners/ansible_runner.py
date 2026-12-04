@@ -455,10 +455,39 @@ def _ini_safe_val(s) -> bool:
     return bool(_RE_VAL.fullmatch(str(s)))
 
 
-def _render_inventory(hosts, credential, dest: Path, bastion: str = "", bastion_key: str = "") -> None:
+def _ini_vars(variables) -> list:
+    """`key=value` lines for an INI vars block, dropping anything that could not
+    sit there safely.
+
+    Shared by the host line and the [<group>:vars] blocks so one definition of
+    "safe" covers both. A var becomes a connection setting the moment Ansible
+    reads it (ansible_ssh_common_args -> ProxyCommand -> arbitrary commands on
+    the control node), so a value carrying whitespace or quotes is dropped rather
+    than quoted: an INI inventory has no escaping that survives Ansible's own
+    parse, and a half-quoted value would break every host in the group instead of
+    just that line.
+    """
+    out = []
+    for k, v in (variables or {}).items():
+        if not re.fullmatch(r"[A-Za-z0-9_]+", str(k)):
+            continue
+        vs = v if isinstance(v, str) else json.dumps(v)
+        if not _ini_safe_val(vs):
+            continue
+        out.append(f"{k}={vs}")
+    return out
+
+
+def _render_inventory(hosts, credential, dest: Path, bastion: str = "", bastion_key: str = "",
+                      group_vars: dict | None = None) -> None:
     """Write an Ansible INI inventory from SLEP hosts. Hosts are grouped by their
     comma-separated `groups`; every host also lands in the implicit `all`. SSH
-    connection vars come from the attached credential."""
+    connection vars come from the attached credential.
+
+    `group_vars` is {group: {var: value}} and is written as [<group>:vars], the
+    level Ansible provides for "true of every host in this group". Host variables
+    still win over it, which is Ansible's own precedence and the behaviour you
+    want: a group sets the rule and one host overrides it."""
     # group name -> list of "hostline"
     groups: dict[str, list[str]] = {}
     ungrouped: list[str] = []
@@ -485,13 +514,7 @@ def _render_inventory(hosts, credential, dest: Path, bastion: str = "", bastion_
         if credential and credential.get("kind") == "ssh_password" and credential.get("secret"):
             parts.append(f"ansible_password={credential['secret']}")
             parts.append(f"ansible_become_password={credential['secret']}")
-        for k, v in (h.get("variables") or {}).items():
-            if not re.fullmatch(r"[A-Za-z0-9_]+", str(k)):
-                continue
-            vs = v if isinstance(v, str) else json.dumps(v)
-            if not _ini_safe_val(vs):
-                continue   # a value with whitespace/quotes can't sit safely on an INI host line
-            parts.append(f"{k}={vs}")
+        parts.extend(_ini_vars(h.get("variables")))
         line = " ".join(parts)
         if bhost and h["address"] == bhost:
             direct_names.append(h["name"])
@@ -508,6 +531,24 @@ def _render_inventory(hosts, credential, dest: Path, bastion: str = "", bastion_
             f.write(line + "\n")
         for g, lines in groups.items():
             f.write(f"\n[{g}]\n")
+            for line in lines:
+                f.write(line + "\n")
+        # [<group>:vars]. Sanitised group names only -- a name is written between
+        # brackets, so one carrying a space or a bracket would not break that
+        # group but the PARSE OF THE WHOLE FILE, taking every host with it.
+        for g, gv in sorted((group_vars or {}).items()):
+            g = _ansible_group(str(g))
+            if not g:
+                continue
+            lines = _ini_vars(gv)
+            if not lines:
+                continue
+            # A group with variables but no hosts here still gets its header, so
+            # the file says plainly that the group exists and is empty rather
+            # than leaving a :vars block attached to nothing.
+            if g not in groups:
+                f.write(f"\n[{g}]\n")
+            f.write(f"\n[{g}:vars]\n")
             for line in lines:
                 f.write(line + "\n")
         # Optional SSH jump host (bastion): reach every host through it. Native
@@ -630,7 +671,8 @@ def _emit_missing_python_help(emit, hosts: dict) -> None:
     emit("")
     emit("!! THE PYTHON INTERPRETER SLEP WAS TOLD TO USE IS NOT ON THE HOST.")
     emit("   This is the value from the group's \"Python for Ansible\" field in")
-    emit("   Build infrastructure, or an ansible_python_interpreter host variable:")
+    emit("   Build infrastructure, or an ansible_python_interpreter variable set on")
+    emit("   the host's row or its group under Inventories:")
     for name in sorted(hosts):
         path = hosts[name]
         hint = _did_you_mean_python(path)
@@ -692,10 +734,14 @@ def _emit_old_python_help(emit, hosts: dict) -> None:
     emit("     1. POINT IT AT A NEWER PYTHON the host already has. Check with")
     emit("        `ls /usr/bin/python3.*` on the host; openSUSE Leap ships 3.6 as")
     emit("        /usr/bin/python3 while a python311 package puts 3.11 beside it.")
-    emit("        Then set this host variable on the host in its inventory:")
-    emit("            ansible_python_interpreter=/usr/bin/python3.11")
-    emit("        SLEP writes host variables straight into the inventory, so that")
-    emit("        is all it takes -- no change to the playbook.")
+    emit("        Then set it in Inventories -> open the inventory, and either:")
+    emit("          - the Vars cell on the host's row, for one host, or")
+    emit("          - Group variables, for every host in a group at once")
+    emit("              [suse]  ansible_python_interpreter=/usr/bin/python3.11")
+    emit("        On a VM SLEP built, use /usr/local/bin/python3-sysible: SLEP")
+    emit("        points that at whichever modern python it installed at first")
+    emit("        boot, so it is right without knowing which version that was.")
+    emit("        No change to the playbook either way.")
     emit("     2. INSTALL a newer python on the image and rebuild, if you would")
     emit("        rather the default interpreter be the right one.")
     emit("")
@@ -871,7 +917,9 @@ def launch(run_id: int) -> None:
             # The jump hop authenticates with SLEP's managed key (installed on the
             # bastion by 'Prepare jump host' / 'Distribute SSH key').
             _render_inventory(hosts, credential, inv_file, bastion=bastion,
-                              bastion_key=keydist.managed_key_path())
+                              bastion_key=keydist.managed_key_path(),
+                              group_vars=db.get_group_vars(run["inventory_id"])
+                              if run.get("inventory_id") else {})
 
             # Freshly-applied VMs may still be booting — wait for :22 so the cadence
             # (apply → inventory → configure) doesn't race the boot. No-op delay when
