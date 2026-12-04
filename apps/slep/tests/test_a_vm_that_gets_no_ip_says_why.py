@@ -54,6 +54,10 @@ case "$cmd" in
     # NET_FORWARD=bridge drops the <dhcp> block, as libvirt really does.
     if [ "${NET_FORWARD:-nat}" = bridge ]; then
       echo "<network><name>$1</name><forward mode='bridge'/><bridge name='br0'/></network>"
+    elif [ "${NET_NODHCP:-0}" = 1 ]; then
+      # Routed, but with no <dhcp> range -- a real and legal configuration whose
+      # symptom is identical to the bridged one and whose remedy is not.
+      echo "<network><name>$1</name><forward mode='${NET_FORWARD:-nat}'/><ip address='192.168.122.1'/></network>"
     else
       echo "<network><name>$1</name><forward mode='${NET_FORWARD:-nat}'/><ip address='192.168.122.1'><dhcp><range start='192.168.122.2' end='192.168.122.254'/></dhcp></ip></network>"
     fi
@@ -323,3 +327,20 @@ def test_a_routed_network_says_a_lease_was_expected(host):
     mode = _one(steps, "netmode")
     assert mode["status"] == "ok", mode
     assert "dhcp" in mode["detail"].lower()
+
+
+@root_only
+def test_a_routed_network_with_no_dhcp_range_is_named_as_that(host):
+    """forward mode='nat' only says libvirt ROUTES it. The <dhcp><range> block is
+    what makes dnsmasq hand out addresses, and it is optional -- without it the
+    lease table is empty for a different reason, with a different remedy."""
+    steps = host(doms="ubuntu-1", MAC_ubuntu_1="52:54:00:bb:bb:bb", LEASED_MAC="",
+                 NET_NODHCP="1")
+    mode = _one(steps, "netmode")
+    assert mode["status"] == "failed", mode
+    assert "dhcp" in mode["detail"].lower() and "range" in mode["detail"].lower(), \
+        f"it does not say what is actually missing: {mode['detail']}"
+    assert "bridge" not in mode["detail"].lower(), \
+        f"a routed network with no range is being called bridged: {mode['detail']}"
+    assert _one(steps, "lease")["status"] == "ok", \
+        "there is no lease table to be absent from; that is not the VM's fault"

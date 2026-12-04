@@ -855,9 +855,17 @@ printf '%s' "$netxml" | grep -q '<dhcp>' && NETDHCP=1
 if [ -z "$netxml" ]; then
   NETLEASES=unknown
   S netmode failed "Could not read network '$NET' on this host, so there is no telling where its addresses come from."
-elif [ "$NETFWD" = bridge ] || [ "$NETDHCP" -eq 0 ]; then
+elif [ "$NETFWD" = bridge ]; then
   NETLEASES=no
-  S netmode failed "Network '$NET' is ${NETFWD:-bridged//no DHCP} -- libvirt runs no DHCP on it, so it has no lease table and never will. A VM here gets its address from the LAN, and the only way to READ that address is the QEMU guest agent. Terraform's wait_for_lease can never succeed against this network: set the project's network mode to 'bridge' in Build infrastructure so the domain carries qemu_agent = true."
+  S netmode failed "Network '$NET' is bridged (forward mode='bridge') -- the VMs are on the host LAN and the LAN's DHCP server answers them, so libvirt keeps no lease table for this network and never will. The only way to READ a VM's address here is the QEMU guest agent, so Terraform's wait_for_lease can never succeed: set the project's network mode to 'bridge' in Build infrastructure, which gives the domain qemu_agent = true."
+elif [ "$NETDHCP" -eq 0 ]; then
+  # A ROUTED NETWORK CAN STILL HAVE NO DHCP. forward mode='nat' only says libvirt
+  # routes it; the <dhcp><range> block is what makes dnsmasq hand out addresses,
+  # and it is optional. Without it the VMs are expected to be configured
+  # statically, there is no lease to wait for, and the symptom is identical to
+  # the bridged case -- so it is named separately, because the remedy is not.
+  NETLEASES=no
+  S netmode failed "Network '$NET' is ${NETFWD:-routed} but has no <dhcp> range defined, so libvirt hands out no addresses on it and keeps no leases. Either add a range to the network (virsh net-edit '$NET') or give the VMs static addresses -- Terraform's wait_for_lease cannot succeed as things stand."
 else
   NETLEASES=yes
   S netmode ok "Network '$NET' is ${NETFWD:-routed} with its own DHCP, so a missing lease really is a missing lease."
