@@ -4912,16 +4912,24 @@ def _hypervisor_ssh_target(request: Request, body: dict, user: str, audit_tag: s
     raw = str(body.get("password") or "").strip()
     # Defense in depth: a Vault plaintext resolved here is offered as the SSH password
     # to an operator-CHOSEN external host — a cross-org decryption oracle in the wrong
-    # hands. Restrict Vault refs to a system admin and audit-log the secret name; a
+    # hands. Restrict stored secrets to a system admin and audit-log the secret name; a
     # literal password is unchanged (any operator). Resolution is org-scoped besides.
-    ref_name = _secret_ref_name(raw)
-    if ref_name:
+    #
+    # ON WHAT WAS RESOLVED, not on how it was spelled. This asked
+    # _secret_ref_name(), which knew only `vault.NAME`, while the plaintext came
+    # from the resolver, which also takes `secrets.NAME` and a bare name — so the
+    # spelling the field's own placeholder recommends skipped both the 403 and the
+    # audit line and decrypted anyway. Resolving first and gating on the answer
+    # cannot drift: anything that yields a stored secret is a stored secret.
+    # The plaintext is discarded by the raise, and nothing has been sent anywhere.
+    pw, used_secret = _resolve_secret_ref_named(
+        raw, org_ids=_visible_org_ids(request)) if raw else ("", "")
+    if used_secret:
         if not _is_system_admin(_session_or_401(request)["role"]):
             raise HTTPException(status_code=403,
-                                detail="Only a system administrator may use a Vault variable as the "
+                                detail="Only a system administrator may use a stored secret as the "
                                        "password here — enter the host password directly instead.")
-        db.log_audit(audit_tag, user, f"{ref_name} → {ssh_user}@{host}:{port}")
-    pw = _resolve_secret_ref(raw, org_ids=_visible_org_ids(request)) if raw else ""
+        db.log_audit(audit_tag, user, f"{used_secret} → {ssh_user}@{host}:{port}")
     if raw and not pw:
         raise HTTPException(status_code=400,
                             detail=f"Vault variable '{raw}' not found — add it under Secrets first, "
@@ -5394,12 +5402,22 @@ def infra_options(project_id: int, request: Request, user: str = Depends(current
     return {"provider": meta.get("provider"), "options": opts}
 
 
-def _resolve_secret_ref(value: str, org_ids=None) -> str:
-    """Resolve a Vault-variable reference to its plaintext, so an operator can set a
-    login password without pasting it in the clear. Accepts the same spellings a
-    playbook uses — `vault.NAME`, `{{ vault.NAME }}`, `$vault.NAME` — as well as a
-    bare secret name; anything that isn't a known secret is returned unchanged and
-    treated as a literal password. Returns '' for an empty/blank input.
+def _resolve_secret_ref_named(value: str, org_ids=None):
+    """Resolve a secret reference and say WHICH secret answered: (plaintext, name).
+
+    `name` is non-empty only when a stored secret was really found, whatever
+    spelling reached here. That is the whole point of this function existing.
+
+    _hypervisor_ssh_target restricts Vault references to a system admin and
+    audit-logs the secret name, because a plaintext resolved there is handed to an
+    operator-CHOSEN external host. It used to decide both from _secret_ref_name(),
+    which matched `vault.NAME` only, while the plaintext came from this resolver,
+    which also accepts `secrets.NAME` and a bare name. So the spelling the console
+    itself tells operators to use -- `secrets.sudo` -- skipped the 403 and the
+    audit line and still decrypted. Two functions, two regexes, one question.
+
+    Now there is one function and it reports what it did, so a spelling added here
+    is gated and audited by construction rather than by remembering to.
 
     `org_ids` scopes which secrets are visible: a request-driven caller MUST pass the
     caller's authorized orgs (`_visible_org_ids(request)`) so resolution can never
@@ -5408,7 +5426,7 @@ def _resolve_secret_ref(value: str, org_ids=None) -> str:
     import re
     s = (value or "").strip()
     if not s:
-        return ""
+        return "", ""
     # secrets.NAME is what the console shows; vault.NAME is what older setups
     # stored. Both must resolve, or renaming the label would silently break every
     # saved host-password reference.
@@ -5418,12 +5436,21 @@ def _resolve_secret_ref(value: str, org_ids=None) -> str:
     for n, ct in db.all_secret_ciphertexts(org_ids=org_ids):
         if n == name:
             try:
-                return vault.decrypt(ct)
+                return vault.decrypt(ct), n
+            # A secret that is present but will not decrypt was still an ATTEMPT to
+            # use one, so it is reported as such: the caller gets no plaintext and
+            # the gate still applies.
             except Exception:  # noqa: BLE001
-                return ""
+                return "", n
     # Not a Vault variable — treat the literal, unless it *looked* like a vault ref
     # (then it's a typo'd variable name; don't bake `vault.foo` into cloud-init).
-    return "" if m else s
+    return ("" if m else s), ""
+
+
+def _resolve_secret_ref(value: str, org_ids=None) -> str:
+    """The plaintext alone, for the callers that do not need to know whether a
+    stored secret was involved. Thin wrapper on purpose: one implementation."""
+    return _resolve_secret_ref_named(value, org_ids=org_ids)[0]
 
 
 def _set_infra_login_user(project_id: int, su: str):
@@ -5486,8 +5513,12 @@ def _secret_ref_name(value: str) -> str:
     persisted for later re-resolution."""
     import re
     s = (value or "").strip()
-    m = re.fullmatch(r"\{\{\s*vault\.([A-Za-z0-9_.-]+)\s*\}\}", s) \
-        or re.fullmatch(r"\$?vault\.([A-Za-z0-9_.-]+)", s)
+    # BOTH LABELS. This matched `vault.` only, while the console has said
+    # `secrets.` since the rename — so the two call sites that persist the result
+    # stored '' for a secrets.NAME password and simply forgot the reference the
+    # operator gave, leaving a later "Fix SSH" nothing to re-resolve.
+    m = re.fullmatch(r"\{\{\s*(?:secrets|vault)\.([A-Za-z0-9_.-]+)\s*\}\}", s) \
+        or re.fullmatch(r"\$?(?:secrets|vault)\.([A-Za-z0-9_.-]+)", s)
     return m.group(1) if m else ""
 
 
