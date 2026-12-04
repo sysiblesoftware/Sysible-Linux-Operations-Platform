@@ -4988,6 +4988,33 @@ def _hypervisor_ssh_target(request: Request, body: dict, user: str, audit_tag: s
     return host, ssh_user, port, pw
 
 
+def _sh_quote(v: str) -> str:
+    """One POSIX single-quoted word. env_prefix is PREPENDED to the script as
+    shell assignments and the result is run as root on a remote host, so a value
+    carrying a quote would close the assignment and execute whatever followed.
+    The usual trick: end the quote, an escaped quote, reopen."""
+    return "'" + str(v or "").replace("'", "'\\''") + "'"
+
+
+def _check_names(request: Request, body: dict):
+    """(network, pool) for a readiness check: the saved hypervisor's own names,
+    overridable per call, falling back to 'default' for a record written before
+    those fields existed."""
+    net = infra._one_line(str(body.get("network") or "")).strip()
+    pool = infra._one_line(str(body.get("pool") or "")).strip()
+    hid = body.get("hypervisor_id")
+    if (not net or not pool) and hid not in (None, "", 0, "0"):
+        try:
+            hv = db.get_hypervisor(int(hid)) or {}
+        except (TypeError, ValueError):
+            hv = {}
+        if hv:
+            _guard_object_org(request, hv.get("org_id"), "operator")
+            net = net or (hv.get("network") or "")
+            pool = pool or (hv.get("pool") or "")
+    return (net or "default"), (pool or "default")
+
+
 def _run_on_hypervisor(host: str, ssh_user: str, port: str, pw: str, script: str,
                        env_prefix: str = "", timeout: int = 600):
     """Run a POSIX sh script on a hypervisor over SSH. Returns (ok, stdout, error).
@@ -5204,7 +5231,17 @@ def infra_hypervisor_check(request: Request, body: dict = Body(...), user: str =
 
     Asked for as "there's no way to test the hypervisor from here"."""
     host, ssh_user, port, pw = _hypervisor_ssh_target(request, body, user, "hypervisor_check_vault_pw")
-    ok, out, err = _run_on_hypervisor(host, ssh_user, port, pw, hypervisor.CHECK_SH, timeout=120)
+    # THE NAMES THIS HOST IS SET TO. The script used to run `virsh net-info
+    # default` with nothing passed in, so an operator who had designated
+    # `homelab` was told the host was NOT READY because a network they do not
+    # use was missing -- "Why is this trying to find a default network. I have
+    # designated the network". infra/test-hypervisor beside it has always posted
+    # {uri, network, pool}; this one simply never did.
+    net, pool = _check_names(request, body)
+    ok, out, err = _run_on_hypervisor(
+        host, ssh_user, port, pw, hypervisor.CHECK_SH,
+        env_prefix=f"SYSIBLE_NET={_sh_quote(net)}\nSYSIBLE_POOL={_sh_quote(pool)}",
+        timeout=120)
     if not ok:
         return {"ok": False, "steps": [], "output": err}
     steps = hypervisor.parse_steps(out, hypervisor.CHECK_STEP_LABELS)

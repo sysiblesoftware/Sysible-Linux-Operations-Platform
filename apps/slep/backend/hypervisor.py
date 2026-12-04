@@ -30,8 +30,11 @@ STEP_LABELS = {
     "packages": "Install KVM and libvirt",
     "daemon": "Start the libvirt daemon",
     "group": "Grant the account libvirt access",
-    "pool": "Default storage pool",
-    "network": "Default network",
+    # NOT "Default storage pool" / "Default network". The check reads the names
+    # the hypervisor record carries, so a host set to `homelab` was being told it
+    # was not ready because a network it deliberately does not use was absent.
+    "pool": "Storage pool",
+    "network": "Network",
     "verify": "Verify",
 }
 
@@ -410,15 +413,20 @@ else
     S libvirt failed "libvirtd is not answering: $(printf '%s' "$V_OUT" | head -1)"
   fi
   if [ "$V_OK" -eq 1 ]; then
-    PST="$($SUDO virsh -c qemu:///system pool-info default 2>/dev/null | sed -n 's/^State: *//p' | head -1)"
-    if [ -n "$PST" ]; then S pool ok "default pool is $PST"
-    else S pool failed 'no default storage pool -- there is nowhere to create disks'; fi
-    NST="$($SUDO virsh -c qemu:///system net-info default 2>/dev/null | sed -n 's/^Active: *//p' | head -1)"
+    # THE NAMES THIS HYPERVISOR IS SET TO, not "default". The caller passes
+    # SYSIBLE_POOL / SYSIBLE_NET from the saved record; the fallback keeps a
+    # record written before those fields existed checking what it always did.
+    _POOL="${SYSIBLE_POOL:-default}"
+    _NET="${SYSIBLE_NET:-default}"
+    PST="$($SUDO virsh -c qemu:///system pool-info "$_POOL" 2>/dev/null | sed -n 's/^State: *//p' | head -1)"
+    if [ -n "$PST" ]; then S pool ok "pool '$_POOL' is $PST"
+    else S pool failed "no storage pool called '$_POOL' -- there is nowhere to create disks"; fi
+    NST="$($SUDO virsh -c qemu:///system net-info "$_NET" 2>/dev/null | sed -n 's/^Active: *//p' | head -1)"
     if [ -n "$NST" ]; then
-      if [ "$NST" = "yes" ]; then S network ok 'default network is active'
-      else S network failed 'the default network is defined but not active -- VMs will get no address'; fi
+      if [ "$NST" = "yes" ]; then S network ok "network '$_NET' is active"
+      else S network failed "network '$_NET' is defined but not active -- VMs will get no address"; fi
     else
-      S network failed 'no default network -- VMs will have nothing to attach to'
+      S network failed "no network called '$_NET' on this host -- VMs will have nothing to attach to"
     fi
     NVM="$($SUDO virsh -c qemu:///system list --all --name 2>/dev/null | grep -c '[^[:space:]]' || true)"
     S vms ok "${NVM:-0} defined on this host"

@@ -230,6 +230,18 @@ def _heartbeat(label: str, every: float | None = None):
             t.join(timeout=2)
 
 
+_LAST_OUTPUT: list[str] = []
+_LAST_OUTPUT_KEEP = 40
+
+
+def _looks_like_dns(lines) -> bool:
+    """git could not turn the remote's hostname into an address."""
+    blob = " ".join(lines).lower()
+    return ("could not resolve host" in blob
+            or "name or service not known" in blob
+            or "temporary failure in name resolution" in blob)
+
+
 def _run(argv: list[str], cwd: Path) -> int:
     """Run one step, streaming its output into the job log. Returns the exit code."""
     # The argv tables here name `docker compose`; this image may only have the
@@ -257,8 +269,15 @@ def _run(argv: list[str], cwd: Path) -> int:
         return 127
     try:
         assert p.stdout is not None
+        _LAST_OUTPUT.clear()
         for line in p.stdout:
             _log(line)
+            # Kept so a caller can tell WHICH failure this was. The exit code
+            # alone cannot: git answers 128 for a dead credential, a diverged
+            # branch and a name that would not resolve alike, and those need
+            # three different things done about them.
+            _LAST_OUTPUT.append(line)
+            del _LAST_OUTPUT[:-_LAST_OUTPUT_KEEP]
         return p.wait(timeout=STEP_TIMEOUT)
     except subprocess.TimeoutExpired:
         p.kill()
@@ -341,6 +360,33 @@ def _update_one(key: str, root: Path, compose: Path) -> tuple[bool, str]:
     # have fetched.
     git.forget_remote(root)
     if rc != 0:
+        # NAME IT, because this one is not what it looks like. Reported as the
+        # update failing with
+        #     Could not resolve host: github.com
+        # on a host whose own shell answered `getent hosts github.com` fine.
+        #
+        # Docker does not share /etc/resolv.conf with a container; it COPIES it,
+        # once, when the container is CREATED, and that copy never changes --
+        # not on a lease renewal, not when the host's file is rewritten, not on
+        # a restart of the container. This updater is `restart: unless-stopped`,
+        # so it is created at install and never again: if the host's resolver
+        # list was wrong or empty in that moment, this container keeps it for
+        # good while every shell on the box resolves perfectly.
+        #
+        # So the useful instruction is to RECREATE this container, not to check
+        # the network -- the network is usually fine, which is exactly why the
+        # raw git error sent people looking in the wrong place.
+        if _looks_like_dns(_LAST_OUTPUT):
+            return False, (
+                "the update could not resolve the git host from inside this "
+                "container. The machine itself may well resolve it fine: Docker "
+                "copies /etc/resolv.conf into a container when the container is "
+                "CREATED and never refreshes it, and this updater is long-lived, "
+                "so it can still be holding a resolver list from install time. "
+                "Recreate it to pick up the host's current one — "
+                "`docker compose up -d --force-recreate updater` in the SLOP "
+                "checkout — then run the update again. If the host itself cannot "
+                "resolve the name either, that is a network fault and not this.")
         return False, ("git pull failed — the checkout may have local changes, "
                        "its branch may have diverged, or a credential may be "
                        "configured for a remote that needs none (these "
