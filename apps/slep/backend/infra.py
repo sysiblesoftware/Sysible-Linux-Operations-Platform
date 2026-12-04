@@ -57,7 +57,10 @@ _SSH_PASSWORD = {"key": "ssh_password", "label": "Login password (optional — e
 # environment picker's value, or with "" when enrolment was off. Two different
 # things were sharing one key and the label pointed at the wrong one. The group
 # to enroll into is `controller_environment` now.
-_ENV = {"key": "environment", "label": "Environment tag (names the resources in your cloud)",
+# "in your cloud" was wrong for half the providers it is shown to: libvirt is a
+# hypervisor on your own network and Proxmox is a box in the rack. One option,
+# six providers, so the wording has to hold for all of them.
+_ENV = {"key": "environment", "label": "Environment tag (names the resources this run creates)",
         "type": "text", "default": "production",
         "help": "Tags the created resources, e.g. dev / staging / production. "
                 "Not the Controller environment — that is chosen further down."}

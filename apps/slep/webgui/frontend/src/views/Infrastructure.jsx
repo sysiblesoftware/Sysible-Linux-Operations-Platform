@@ -593,7 +593,16 @@ export function CreateWizard({ onClose, onDone, project, editInfra }) {
       {provider === 'libvirt' && groupsOn && <LibvirtGroups values={values} set={set} catalog={cloudImages} />}
 
       <div className="task-palette" style={{ gridTemplateColumns: '1fr 1fr', gap: 12 }}>
+        {/* EVERY OPTION THAT HAS ITS OWN CONTROL IS SKIPPED HERE, or the dialog
+            asks the same question twice. network and pool were missing from this
+            list: NetworkPoolPicker writes set('network') and set('pool'), which
+            are the very keys libvirt's schema declares, so the wizard drew each
+            one twice -- once as a dropdown of what the hypervisor really has,
+            once as free text several inches away, both moving together under
+            different labels. Measured at 25 labelled fields with two "Storage
+            pool" and two networks among them. */}
         {opts.filter((o) => !(provider === 'libvirt' && (o.key === 'uri' || o.key === 'base_volume' || o.key === 'base_image'
+          || o.key === 'network' || o.key === 'pool'
           || (groupsOn && hiddenInGroups.includes(o.key))))).map((o) => (
           <Field key={o.key} label={o.label}>
             {o.type === 'select'
