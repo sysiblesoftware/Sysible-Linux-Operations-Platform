@@ -243,7 +243,25 @@ function HypervisorForm({ hv, onClose, onDone }) {
     setDisc('busy'); setDiscNote('')
     try {
       const d = await api('infra/hypervisor-networks', { method: 'POST', json: { uri: target } })
-      setNets(d.networks || []); setPools(d.pools || [])
+      const foundNets = d.networks || []
+      const foundPools = d.pools || []
+      setNets(foundNets); setPools(foundPools)
+      // ADOPT WHAT WAS FOUND when the saved value is not on this host and there
+      // is exactly one candidate. Reported as "SLEP isn't saving the found
+      // network ... should be homelab but says default": the refresh listed
+      // homelab, the select PAINTED homelab, and the save wrote default -- a
+      // controlled <select> whose value is not among its options renders the
+      // first one while the state keeps the old value, and onChange never fires
+      // because nobody touched it. So the dialog showed one thing and saved
+      // another. One candidate is not a guess; it is the only answer the host
+      // has.
+      const adopt = (found, cur, setter) => {
+        if (!found.length) return
+        if (found.some((x) => x.name === cur)) return
+        if (found.length === 1) setter(found[0].name)
+      }
+      adopt(foundNets, network, setNetwork)
+      adopt(foundPools, pool, setPool)
       if (!(d.networks || []).length && !(d.pools || []).length) {
         setDiscNote(d.output || 'Nothing to list yet — prepare the host first, then refresh.')
       }
@@ -341,7 +359,12 @@ function HypervisorForm({ hv, onClose, onDone }) {
       <div className="row" style={{ gap: 10 }}>
         <Field label="Network">
           {nets.length ? (
-            <select value={network} onChange={(e) => setNetwork(e.target.value)}>
+            {/* value falls back to '' when it is not among the options, so this
+                can never paint one name while the form holds another. The same
+                guard Infrastructure.jsx already uses. */}
+            <select value={nets.some((n) => n.name === network) ? network : ''}
+                    onChange={(e) => setNetwork(e.target.value)}>
+              <option value="">{network ? `${network} — not on this host` : '(pick one)'}</option>
               {nets.map((n) => (
                 <option key={n.name} value={n.name}>{n.name}{n.active ? '' : ' (inactive)'}</option>
               ))}
@@ -352,7 +375,9 @@ function HypervisorForm({ hv, onClose, onDone }) {
         </Field>
         <Field label="Storage pool">
           {pools.length ? (
-            <select value={pool} onChange={(e) => setPool(e.target.value)}>
+            <select value={pools.some((n) => n.name === pool) ? pool : ''}
+                    onChange={(e) => setPool(e.target.value)}>
+              <option value="">{pool ? `${pool} — not on this host` : '(pick one)'}</option>
               {pools.map((n) => (
                 <option key={n.name} value={n.name}>{n.name}{n.active ? '' : ' (inactive)'}</option>
               ))}
