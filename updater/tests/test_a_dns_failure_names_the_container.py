@@ -64,13 +64,30 @@ def test_the_message_sends_the_operator_at_the_container():
         "it is still offering the generic causes, which are not this one"
 
 
-def test_an_ordinary_failure_still_gets_the_ordinary_message():
+def test_a_diverged_branch_is_named_as_one():
+    """This used to fall through to the generic list of three maybes. It is a
+    recognisable failure with a recognisable remedy, so it gets said."""
     jobs._LAST_OUTPUT[:] = ["fatal: Not possible to fast-forward, aborting."]
     ok, msg = _pull_failure()
     assert ok is False
-    assert "diverged" in msg, "the generic explanation was lost"
-    assert "recreate" not in msg.lower(), \
+    low = msg.lower()
+    assert "fast-forward" in low or "commits that the remote does not" in low, \
+        f"a diverged branch is not explained: {msg}"
+    assert "recreate" not in low, \
         "a diverged branch is being blamed on the container's resolver"
+    assert "not possible to fast-forward" in low, \
+        "git's own words are missing -- a diagnosis is a claim, the quote is evidence"
+
+
+def test_an_unrecognised_failure_quotes_git_rather_than_inventing_a_cause():
+    jobs._LAST_OUTPUT[:] = ["fatal: the remote end hung up unexpectedly"]
+    ok, msg = _pull_failure()
+    assert ok is False
+    low = msg.lower()
+    assert "hung up unexpectedly" in low, \
+        f"the one line that would have told the operator anything is missing: {msg}"
+    assert "recreate" not in low and "fast-forward" not in low, \
+        f"an unrecognised error is being given a confident wrong cause: {msg}"
 
 
 def _pull_failure():

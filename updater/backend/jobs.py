@@ -235,11 +235,13 @@ _LAST_OUTPUT_KEEP = 40
 
 
 def _looks_like_dns(lines) -> bool:
-    """git could not turn the remote's hostname into an address."""
-    blob = " ".join(lines).lower()
-    return ("could not resolve host" in blob
-            or "name or service not known" in blob
-            or "temporary failure in name resolution" in blob)
+    """git could not turn the remote's hostname into an address.
+
+    Kept as a name, delegating: the phrases live with the rest of the git
+    diagnosis in git.py so this module and the detached helper's reporting
+    cannot drift apart on what counts as a DNS failure.
+    """
+    return "resolve the git host" in (git.explain_pull_failure(lines) or "")
 
 
 def _run(argv: list[str], cwd: Path) -> int:
@@ -360,38 +362,27 @@ def _update_one(key: str, root: Path, compose: Path) -> tuple[bool, str]:
     # have fetched.
     git.forget_remote(root)
     if rc != 0:
-        # NAME IT, because this one is not what it looks like. Reported as the
-        # update failing with
-        #     Could not resolve host: github.com
-        # on a host whose own shell answered `getent hosts github.com` fine.
+        # ONE READING OF GIT'S WORDS, shared with the detached self-update.
+        # git.explain_pull_failure holds the cases (DNS, a diverged branch,
+        # local edits, an expired credential) and the reasoning behind each --
+        # notably that "could not resolve host" here is usually Docker holding
+        # a resolv.conf copied at container creation, not a broken network.
         #
-        # Docker does not share /etc/resolv.conf with a container; it COPIES it,
-        # once, when the container is CREATED, and that copy never changes --
-        # not on a lease renewal, not when the host's file is rewritten, not on
-        # a restart of the container. This updater is `restart: unless-stopped`,
-        # so it is created at install and never again: if the host's resolver
-        # list was wrong or empty in that moment, this container keeps it for
-        # good while every shell on the box resolves perfectly.
-        #
-        # So the useful instruction is to RECREATE this container, not to check
-        # the network -- the network is usually fine, which is exactly why the
-        # raw git error sent people looking in the wrong place.
-        if _looks_like_dns(_LAST_OUTPUT):
-            return False, (
-                "the update could not resolve the git host from inside this "
-                "container. The machine itself may well resolve it fine: Docker "
-                "copies /etc/resolv.conf into a container when the container is "
-                "CREATED and never refreshes it, and this updater is long-lived, "
-                "so it can still be holding a resolver list from install time. "
-                "Recreate it to pick up the host's current one — "
-                "`docker compose up -d --force-recreate updater` in the SLOP "
-                "checkout — then run the update again. If the host itself cannot "
-                "resolve the name either, that is a network fault and not this.")
+        # It lived in this function alone, so the SELF-update -- which runs in a
+        # helper container and comes back through detached.status() -- reported
+        # "the update exited 1 — see the log" for the very same failures. Two
+        # standards of explanation for one git error, and an operator updating
+        # the platform itself got the worse one.
+        why = git.explain_pull_failure(_LAST_OUTPUT)
+        said = git.last_words(_LAST_OUTPUT, keep=1)
+        quoted = f' git said: "{said[0]}"' if said else ""
+        if why:
+            return False, f"git pull failed — {why}{quoted}"
         return False, ("git pull failed — the checkout may have local changes, "
                        "its branch may have diverged, or a credential may be "
                        "configured for a remote that needs none (these "
-                       "repositories are public). The job log above has git's "
-                       "own words for it.")
+                       "repositories are public)." + (quoted or
+                       " The job log above has git's own words for it."))
     # The integrated profile goes into the .env BEFORE the build, not after:
     # compose reads it there, and without it this very command rebuilds the
     # platform's six services and silently leaves the Controller, SLEP and

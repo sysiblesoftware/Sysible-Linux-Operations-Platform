@@ -35,7 +35,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from . import compose
+from . import compose, git
 
 # One name, reused: a helper from a previous run is removed before a new one
 # starts, so its log survives exactly until the next job needs the name.
@@ -233,6 +233,7 @@ def status(max_log: int = 600) -> dict | None:
         return None
     act = info.get("action") or "update"
     verb = "update" if act == "update" else act
+    tail = logs(max_log)
     if info["running"]:
         state = "running"
         message = f"the {verb} is running in a detached helper — this service restarts as part of it"
@@ -242,14 +243,22 @@ def status(max_log: int = 600) -> dict | None:
                    else f"slop {act}ed.")
     else:
         state = "failed"
-        message = f"the {verb} exited {info['exit_code']} — see the log."
+        # NOT just the exit code. This used to read "the update exited 1 — see
+        # the log", with the log behind a button, while the in-process updater
+        # next to it diagnosed the very same git failures in sentences. A self
+        # update runs detached (SLOP restarts as part of it) so all this process
+        # gets back is `docker inspect`; reading the helper's log here is what
+        # puts the two paths back on the same footing. git.failure_message always
+        # carries git's own last line, recognised cause or not.
+        message = git.failure_message(verb, info["exit_code"], tail,
+                                      git.last_step(tail))
 
     job = {"app": "slop", "actor": "", "state": state, "detached": True,
            "self_update": True, "message": message,
            "action": None if act == "update" else act,
            "started": _epoch(info["started_at"]), "finished":
                None if info["running"] else _epoch(info["finished_at"]),
-           "log": logs(max_log)}
+           "log": tail}
     # A long-finished helper is history, not news: reporting it forever would put
     # last week's update on the console of someone who just opened the page.
     if not info["running"] and job["finished"] and (now - job["finished"]) > RESULT_TTL:
