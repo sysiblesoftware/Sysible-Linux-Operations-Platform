@@ -73,6 +73,34 @@ _BOOT_WAIT = {"key": "boot_wait", "label": "Wait for first boot (minutes)",
                       "exceed -- the apply then fails on a VM that was only slow. "
                       "Raising it also means a genuinely broken VM takes this long "
                       "to report."}
+# WHICH PYTHON ANSIBLE SHOULD USE ON THESE VMs, chosen BEFORE the build.
+#
+# Reported as "I get this error all the time", on VMs this platform had just
+# created: every task on the openSUSE pair died with a SyntaxError on
+# `from __future__ import annotations` in AnsiballZ_setup.py, while the Rocky
+# box was fine. That import needs Python 3.7+, every module Ansible ships starts
+# with it, and Leap's /usr/bin/python3 is 3.6 -- so on those images EVERY task
+# fails identically, before the playbook does anything.
+#
+# The remedy is one Ansible host variable, and SLEP already writes host
+# variables into the inventory. But the answer to "just set it on the host" was
+# "I wouldn't be able to do that during the build", which is exactly right: the
+# VMs do not exist until the apply runs, and the inventory is generated from its
+# output. There is no host to set anything on until it is too late.
+#
+# So it is set on the GROUP, before the build, and every VM that group creates
+# carries it. Empty keeps Ansible's own discovery, which is right for images
+# whose default python is new enough.
+_PY_INTERPRETER = {
+    "key": "python_interpreter",
+    "label": "Ansible Python interpreter (optional)",
+    "type": "text", "default": "",
+    "help": "Leave empty unless Ansible fails on this image with "
+            "'future feature annotations is not defined' -- that means its "
+            "/usr/bin/python3 is older than 3.7. openSUSE Leap is the usual one: "
+            "install python311 in the image and put /usr/bin/python3.11 here. "
+            "Written as ansible_python_interpreter on every VM this makes.",
+}
 _SSH_USER = {"key": "ssh_user", "label": "Login user", "type": "text", "default": "ubuntu"}
 _SSH_KEY = {"key": "ssh_public_key", "label": "Deploy SSH public key (for SLEP access)",
             "type": "textarea", "default": "", "help": "Paste an ssh-ed25519/ssh-rsa public key. Optional."}
@@ -299,7 +327,8 @@ PROVIDERS = {
                      "hypervisor — to use an image on the hypervisor, name it under “Existing pool volume”."},
             {"key": "network", "label": "Network name", "type": "text", "default": "default"},
             _NET_MODE,
-            _HOSTNAME, _BOOT_WAIT, _SSH_USER, _SSH_KEY, _SSH_PASSWORD, _ENV,
+            _HOSTNAME, _BOOT_WAIT, _SSH_USER, _PY_INTERPRETER, _SSH_KEY,
+            _SSH_PASSWORD, _ENV,
         ],
     },
     "proxmox": {
@@ -1674,3 +1703,30 @@ def scaffold(stage: str, project_name: str = "") -> tuple:
         raise ValueError(f"unknown stage '{stage}'")
     fname, render = entry
     return fname, render(project_name)
+
+
+def python_interpreters(spec) -> dict:
+    """{VM-name prefix: ansible_python_interpreter} for this spec.
+
+    The Terraform output carries only name, ip and user, so a built VM is matched
+    back to the group that made it by its NAME -- which is exactly what the
+    renderer builds it from (`_hostslug(group name)` + "-" + index). One function,
+    so the inventory builder cannot drift from the generator on how that name is
+    spelled.
+
+    Groups mode gives a prefix per group; the single-image path gives one for its
+    own prefix. Empty values are left out, so a spec that sets nothing produces
+    nothing and Ansible's own discovery stands.
+    """
+    out = {}
+    groups = spec.get("groups")
+    if isinstance(groups, list) and groups:
+        for i, g in enumerate(groups):
+            interp = _one_line(str((g or {}).get("python_interpreter") or "")).strip()
+            if interp:
+                out[_hostslug((g or {}).get("name"), f"vm{i + 1}")] = interp
+        return out
+    interp = _one_line(str(_opt(spec, "python_interpreter", "") or "")).strip()
+    if interp:
+        out[_one_line(str(_opt(spec, "name_prefix", "") or "")).strip() or "app"] = interp
+    return out

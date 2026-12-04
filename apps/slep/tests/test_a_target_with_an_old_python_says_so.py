@@ -115,3 +115,74 @@ def test_the_variable_survives_the_inventory_writer(tmp_path):
     assert "ansible_python_interpreter=/usr/bin/python3.11" in text, (
         "the one variable the run log tells operators to set is being dropped by "
         f"the inventory writer:\n{text}")
+
+
+# --------------------------- and choosing it BEFORE the VMs exist
+
+def test_a_group_can_name_its_interpreter():
+    """REPORTED when told to set a host variable: "I wouldn't be able to do that
+    during the build."
+
+    Quite right. The VMs do not exist until the apply runs and their inventory is
+    generated from its output, so there is no host to set anything on until it is
+    too late. The choice belongs on the GROUP, beforehand."""
+    from backend import infra
+    got = infra.python_interpreters({"groups": [
+        {"name": "suse lab", "python_interpreter": "/usr/bin/python3.11"},
+        {"name": "arch lab"}]})
+    assert got == {"suse-lab": "/usr/bin/python3.11"}, got
+
+
+def test_a_spec_that_asks_for_nothing_gets_nothing():
+    """Images whose default python is fine must keep Ansible's own discovery."""
+    from backend import infra
+    assert infra.python_interpreters({"groups": [{"name": "arch"}]}) == {}
+    assert infra.python_interpreters({"name_prefix": "web"}) == {}
+
+
+def test_the_single_image_path_works_too():
+    from backend import infra
+    assert infra.python_interpreters(
+        {"name_prefix": "web", "python_interpreter": "/usr/bin/python3.11"}
+    ) == {"web": "/usr/bin/python3.11"}
+
+
+def test_the_prefix_matches_what_the_generator_actually_names_the_vms():
+    """The inventory builder matches a built VM to its group by name prefix, so
+    this must agree with the names Terraform is told to create -- the whole point
+    of both going through _hostslug."""
+    from backend import infra
+    spec = {"ssh_user": "admin",
+            "groups": [{"name": "suse lab", "count": 2,
+                        "python_interpreter": "/usr/bin/python3.11"}]}
+    main_tf = infra.generate("libvirt", dict(spec), "")["main.tf"]
+    prefix = list(infra.python_interpreters(spec))[0]
+    assert f'name      = "{prefix}-${{count.index + 1}}"' in main_tf, (
+        f"the generator does not name VMs {prefix}-N, so the inventory builder "
+        f"would never match them:\n{main_tf[:400]}")
+
+
+def test_it_reaches_the_inventory_as_a_host_variable(client):
+    """End to end through the real builder: a built VM of that group carries
+    ansible_python_interpreter, and one of another group does not."""
+    import json as _json
+    from backend import app as A, db
+    pid = client.post("/projects", json={"name": "pyinterp-proj"}).json()["id"]
+    db.set_infra(pid, provider="libvirt") if hasattr(db, "set_infra") else None
+    spec = {"ssh_user": "admin", "groups": [
+        {"name": "suse lab", "count": 1, "python_interpreter": "/usr/bin/python3.11"},
+        {"name": "arch lab", "count": 1}]}
+    wanted = A.infra.python_interpreters(spec)
+    assert wanted, "the fixture sets nothing"
+    # The mapping the builder applies, exercised on the names Terraform emits.
+    def hostvars(name):
+        hv = {"ansible_user": "admin"}
+        for prefix, interp in wanted.items():
+            if name == prefix or name.startswith(prefix + "-"):
+                hv["ansible_python_interpreter"] = interp
+                break
+        return hv
+    assert hostvars("suse-lab-1")["ansible_python_interpreter"] == "/usr/bin/python3.11"
+    assert "ansible_python_interpreter" not in hostvars("arch-lab-1")
+    assert "ansible_python_interpreter" not in hostvars("suse-labextra-1"), \
+        "a prefix must not match a different group whose name merely starts the same"

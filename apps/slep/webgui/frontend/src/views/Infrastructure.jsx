@@ -560,7 +560,9 @@ export function CreateWizard({ onClose, onDone, project, editInfra }) {
   // Fields hidden from the flat grid in libvirt groups mode: the per-VM sizing each group
   // owns individually, plus name_prefix/hostname — in groups mode the GROUP NAME is the VM's
   // name and hostname, so a separate global prefix/hostname is redundant and confusing.
-  const perVmKeys = ['count', 'memory', 'vcpu', 'disk_size']
+  // python_interpreter is per-image, so in groups mode it belongs to the group
+  // editor and must not also sit in the shared option list above it.
+  const perVmKeys = ['count', 'memory', 'vcpu', 'disk_size', 'python_interpreter']
   const hiddenInGroups = [...perVmKeys, 'name_prefix', 'hostname']
 
   return (
@@ -732,7 +734,7 @@ const _DEFAULT_IMG = 'https://cloud-images.ubuntu.com/noble/current/noble-server
 
 function _blankGroup(values, catalog) {
   return {
-    name: '', count: 1, memory: '2048', vcpu: '2', disk_size: 20,
+    name: '', count: 1, memory: '2048', vcpu: '2', disk_size: 20, python_interpreter: '',
     base_image: (catalog && catalog[0] && catalog[0].url) || values.base_image || _DEFAULT_IMG,
     base_volume: '',
   }
@@ -763,6 +765,18 @@ function LibvirtGroups({ values, set, catalog }) {
             onChange={(e) => upd(i, { count: Number(e.target.value) })} /></Field>
           <Field label="Mem (MB)"><select value={String(g.memory)} onChange={(e) => upd(i, { memory: e.target.value })}>
             {['1024', '2048', '4096', '8192', '16384'].map((m) => <option key={m}>{m}</option>)}</select></Field>
+          {/* SET BEFORE THE BUILD, because there is no host to set it on after.
+              Ansible dies on every task on an image whose /usr/bin/python3 is
+              older than 3.7 -- openSUSE Leap ships 3.6 -- with a SyntaxError on
+              `from __future__ import annotations` that never says the word
+              Python. The fix is one host variable, but these VMs do not exist
+              until the apply runs and their inventory is generated from its
+              output: "I wouldn't be able to do that during the build". So it is
+              asked for here, on the group, and every VM it makes carries it. */}
+          <Field label="Python for Ansible (optional)">
+            <input value={g.python_interpreter || ''} placeholder="e.g. /usr/bin/python3.11"
+                   onChange={(e) => upd(i, { python_interpreter: e.target.value })} />
+          </Field>
           <Field label="vCPU"><select value={String(g.vcpu)} onChange={(e) => upd(i, { vcpu: e.target.value })}>
             {['1', '2', '4', '8'].map((m) => <option key={m}>{m}</option>)}</select></Field>
           <Field label="Disk (GB)"><input type="number" min="1" style={{ width: 68 }} value={g.disk_size}

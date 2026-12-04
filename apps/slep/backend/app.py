@@ -5980,13 +5980,31 @@ def _build_infra_inventory(project, meta, target_inventory_id=None):
         if inv_row and not (inv_row.get("environment") or "").strip():
             db.set_inventory_environment(iid, env_tag)
     group = ansible_runner._ansible_group(meta.get("environment", "")) if meta.get("environment") else ""
+    # THE INTERPRETER THE GROUP ASKED FOR, carried onto every VM it made.
+    #
+    # "I wouldn't be able to do that during the build" -- quite right: these VMs
+    # did not exist until the apply, and this inventory is generated from its
+    # output, so there was no host to set a variable on until too late. The choice
+    # is made on the group beforehand and lands here, where the host row is
+    # actually written. Terraform's output carries only name/ip/user, so the VM is
+    # matched back to its group by name prefix -- the same prefix the generator
+    # built the name from, via one shared function so the two cannot drift.
+    try:
+        wanted = infra.python_interpreters(json.loads(meta.get("options_json") or "{}"))
+    except (ValueError, TypeError):
+        wanted = {}
     n = 0
     for h in hosts:
         nm, ip = str(h.get("name") or ""), str(h.get("ip") or "")
         huser = str(h.get("user") or meta.get("ssh_user") or "root")
         if not nm or not ip:
             continue
-        db.upsert_host(iid, nm, ip, groups=group, variables={"ansible_user": huser}, source="infra")
+        hvars = {"ansible_user": huser}
+        for prefix, interp in wanted.items():
+            if nm == prefix or nm.startswith(prefix + "-"):
+                hvars["ansible_python_interpreter"] = interp
+                break
+        db.upsert_host(iid, nm, ip, groups=group, variables=hvars, source="infra")
         n += 1
     return iid, db.get_inventory(iid)["name"], n
 
