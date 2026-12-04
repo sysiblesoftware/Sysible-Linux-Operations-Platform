@@ -95,10 +95,56 @@ def _no_ip_already_excluded(project_id: int) -> list[str]:
     if "host-passthrough" in text:
         out.append("the VMs are given the host CPU, so this is not the glibc abort at boot "
                    "that hits Rocky/Alma 9+, Arch and openSUSE on an emulated CPU")
-    if not re.search(r"\n[ \t]*qemu_agent[ \t]*=[ \t]*true", text):
-        out.append("no VM forces address detection through the QEMU guest agent, so the "
-                   "DHCP lease is being read the way it should be")
     return out
+
+
+def _no_ip_worth_checking(project_id: int) -> list[str]:
+    """Causes this project's Terraform makes LIKELY -- the opposite list.
+
+    The absence of `qemu_agent = true` used to be printed as a cause RULED OUT:
+    "no VM forces address detection through the QEMU guest agent, so the DHCP
+    lease is being read the way it should be". That is an assumption dressed as
+    an exclusion, and on one kind of network it names the actual cause.
+
+    libvirt runs dnsmasq only for a network it ROUTES (nat/route/isolated). For
+    <forward mode='bridge'/> the VMs sit on the host LAN, the LAN's DHCP server
+    answers them, and libvirt's lease table stays empty forever -- for a
+    completely healthy VM with a completely good address. wait_for_lease can then
+    never return, which is this exact timeout, and the only way to read the
+    address is the guest agent, which this project is not asking for.
+
+    So it is a candidate, named with the one command that settles it, and never
+    asserted: whether the network is bridged is a fact about the HOST, which this
+    function cannot see. "Why did a VM get no IP?" now reads it directly.
+    """
+    import re
+    try:
+        text = (db.project_dir(project_id) / "main.tf").read_text()
+    except OSError:
+        return []
+    if re.search(r"\n[ \t]*qemu_agent[ \t]*=[ \t]*true", text):
+        return []           # the project already reads the address from the agent
+    if not re.search(r"wait_for_lease[ \t]*=[ \t]*true", text):
+        return []           # not waiting on a lease at all; this does not apply
+    net = ""
+    try:
+        v = (db.project_dir(project_id) / "variables.tf").read_text()
+        m = re.search(r'variable\s+"network"\s*\{[^}]*?default\s*=\s*"([^"]+)"', v, re.S)
+        net = m.group(1) if m else ""
+    except OSError:
+        pass
+    named = f" '{net}'" if net else ""
+    return [
+        f"this project waits for a libvirt DHCP lease, so it assumes the network{named} "
+        f"is one libvirt routes (nat/route/isolated).",
+        f"if that network is BRIDGED, libvirt runs no DHCP on it and there is no lease "
+        f"table to appear in -- the wait can never succeed, however healthy the VM is.",
+        f"on the hypervisor: virsh net-dumpxml{' ' + net if net else ' <network>'} "
+        f"| grep -i forward",
+        f"if it says mode='bridge', set this project's network mode to 'bridge' in Build "
+        f"infrastructure -- the VM then carries qemu_agent = true and the address is read "
+        f"from the guest agent instead.",
+    ]
 
 
 def _no_ip_guidance(project_id: int) -> list[str]:
@@ -117,6 +163,11 @@ def _no_ip_guidance(project_id: int) -> list[str]:
         "--   open its own disk — “Check storage permissions” reports it (read-only) and",
         "--   “Fix permissions” repairs it.",
     ]
+    check = _no_ip_worth_checking(project_id)
+    if check:
+        lines.append("--")
+        lines.append("--   Worth checking FIRST, from this project's own Terraform:")
+        lines += [f"--     • {c}" for c in check]
     ruled = _no_ip_already_excluded(project_id)
     if ruled:
         lines.append("--")

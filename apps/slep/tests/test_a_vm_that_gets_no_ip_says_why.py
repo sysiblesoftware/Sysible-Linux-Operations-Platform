@@ -47,6 +47,17 @@ case "$cmd" in
     echo '------------------------------------------------------------------------------------------------------'
     [ -n "$LEASED_MAC" ] && echo " 2026-11-27 21:30:00   $LEASED_MAC   ipv4       192.168.122.45/24     leaseholder   01:$LEASED_MAC"
     exit 0;;
+  net-dumpxml)
+    # WHAT KIND OF NETWORK THIS IS. The diagnostic reads it before deciding what
+    # an empty lease table means, so a stub that cannot answer leaves it unable
+    # to tell a broken VM from a bridged network -- which is the whole point.
+    # NET_FORWARD=bridge drops the <dhcp> block, as libvirt really does.
+    if [ "${NET_FORWARD:-nat}" = bridge ]; then
+      echo "<network><name>$1</name><forward mode='bridge'/><bridge name='br0'/></network>"
+    else
+      echo "<network><name>$1</name><forward mode='${NET_FORWARD:-nat}'/><ip address='192.168.122.1'><dhcp><range start='192.168.122.2' end='192.168.122.254'/></dhcp></ip></network>"
+    fi
+    exit 0;;
   domstate) eval "echo \${STATE_$(printf '%s' "$1" | tr -c 'A-Za-z0-9' '_'):-running}";;
   domiflist)
     echo ' Interface   Type      Source     Model    MAC'
@@ -278,3 +289,37 @@ def test_a_missing_virsh_is_said_not_crashed_through(host, tmp_path):
     steps = h.parse_steps(p.stdout, h.BOOT_STEP_LABELS)
     assert _one(steps, "domains")["status"] == "failed"
     assert "not installed" in _one(steps, "domains")["detail"]
+
+
+# --------------------------------------------- and the network it is reading
+
+@root_only
+def test_a_bridged_network_is_not_blamed_on_the_guest(host):
+    """REPORTED: an apply died on "couldn't retrieve IP address of domain", and
+    both this diagnostic and the run log read the empty lease table as a fault.
+
+    libvirt runs dnsmasq only for a network it ROUTES. For forward mode='bridge'
+    the VMs are on the host LAN, the LAN answers their DHCP, and this table is
+    empty forever -- for a healthy VM with a good address. Telling the operator
+    "it never asked for an address, look at the guest" sends them to search a
+    guest that is fine."""
+    steps = host(doms="ubuntu-1", MAC_ubuntu_1="52:54:00:bb:bb:bb", LEASED_MAC="",
+                 NET_FORWARD="bridge")
+    mode = _one(steps, "netmode")
+    assert mode["status"] == "failed", mode
+    assert "qemu" in mode["detail"].lower() and "agent" in mode["detail"].lower(), \
+        f"it does not say where the address can actually be read: {mode['detail']}"
+    lease = _one(steps, "lease")
+    assert lease["status"] == "ok", \
+        f"an empty lease table on a bridged network is not a fault: {lease}"
+    assert "never asked for an address" not in lease["detail"], \
+        "the guest is still being blamed for a lease that was never going to exist"
+
+
+@root_only
+def test_a_routed_network_says_a_lease_was_expected(host):
+    steps = host(doms="ubuntu-1", MAC_ubuntu_1="52:54:00:bb:bb:bb",
+                 LEASED_MAC="52:54:00:bb:bb:bb")
+    mode = _one(steps, "netmode")
+    assert mode["status"] == "ok", mode
+    assert "dhcp" in mode["detail"].lower()

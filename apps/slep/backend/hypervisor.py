@@ -802,6 +802,7 @@ REPAIR_SH = _PREAMBLE_SH + _QEMU_ID_SH + _REPAIR_BODY
 # So: state, lease, that log, and any security denial naming the domain. Read-only.
 BOOT_STEP_LABELS = {
     "domains": "VMs found",
+    "netmode": "How this network hands out addresses",
     "state": "VM state",
     "lease": "DHCP lease",
     "qemulog": "What qemu said",
@@ -836,6 +837,32 @@ else
   S domains ok "$(printf '%s' "$doms" | tr '\n' ' ')"
 fi
 
+# WHICH KIND OF NETWORK THIS IS, before reading anything into an empty lease
+# table. libvirt only runs dnsmasq for a network it routes (nat/route/isolated).
+# For <forward mode='bridge'/> the VMs sit on the host LAN, the LAN's DHCP server
+# answers them, and `net-dhcp-leases` is empty FOREVER -- for a perfectly healthy
+# VM with a perfectly good address.
+#
+# Everything below used to read that emptiness as a fault and say "it booted and
+# never asked for an address. Look at the guest, not the hypervisor", which sends
+# the operator to search a guest that is fine. And it is the same mistake the run
+# log made, listing "no VM forces address detection through the QEMU guest agent"
+# as a cause RULED OUT -- on a bridged network that is the cause.
+netxml="$($V net-dumpxml "$NET" 2>/dev/null || true)"
+NETFWD="$(printf '%s' "$netxml" | sed -n "s/.*<forward[^>]*mode='\([a-z]*\)'.*/\1/p" | head -1)"
+NETDHCP=0
+printf '%s' "$netxml" | grep -q '<dhcp>' && NETDHCP=1
+if [ -z "$netxml" ]; then
+  NETLEASES=unknown
+  S netmode failed "Could not read network '$NET' on this host, so there is no telling where its addresses come from."
+elif [ "$NETFWD" = bridge ] || [ "$NETDHCP" -eq 0 ]; then
+  NETLEASES=no
+  S netmode failed "Network '$NET' is ${NETFWD:-bridged//no DHCP} -- libvirt runs no DHCP on it, so it has no lease table and never will. A VM here gets its address from the LAN, and the only way to READ that address is the QEMU guest agent. Terraform's wait_for_lease can never succeed against this network: set the project's network mode to 'bridge' in Build infrastructure so the domain carries qemu_agent = true."
+else
+  NETLEASES=yes
+  S netmode ok "Network '$NET' is ${NETFWD:-routed} with its own DHCP, so a missing lease really is a missing lease."
+fi
+
 leases="$($V net-dhcp-leases "$NET" 2>/dev/null || true)"
 
 for d in $doms; do
@@ -849,6 +876,11 @@ for d in $doms; do
   elif [ -n "$mac" ] && [ "$st" != "running" ]; then
     # Not a separate problem: it follows from the state above. Said, not crossed.
     S lease ok "$d ($mac) has no lease, which follows from it not running."
+  elif [ -n "$mac" ] && [ "$NETLEASES" = no ]; then
+    # Not a fault. There is no lease table on this network for anything to be in.
+    S lease ok "$d ($mac) has no lease because network '$NET' keeps none -- see above. Its address, if it has one, is on the LAN and only the guest agent can report it."
+  elif [ -n "$mac" ] && [ "$NETLEASES" = unknown ]; then
+    S lease failed "$d ($mac) is running with no lease on '$NET', and this host would not say what kind of network that is -- so whether a lease was ever expected is unknown."
   elif [ -n "$mac" ]; then
     S lease failed "$d ($mac) is running but has no lease on network '$NET' -- it booted and never asked for an address. Look at the guest, not the hypervisor."
   fi
