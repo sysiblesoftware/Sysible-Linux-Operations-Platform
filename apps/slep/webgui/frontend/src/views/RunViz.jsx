@@ -1,8 +1,8 @@
 import { CopyButton } from '../ui.jsx'
 import React, { useState, useMemo } from 'react'
 import {
-  TF_COLOR, compKind, machinesOf, machineLabel, sharedOf, isDestroy as isTeardown,
-  runGrid, HOLLOW, ENDED_STEP,
+  TF_COLOR, TF_COMP_ORDER, compKind, machinesOf, machineLabel, sharedOf,
+  isDestroy as isTeardown, runGrid, HOLLOW, ENDED_STEP,
 } from '../fleet.js'
 
 // AAP-style run visualizations. Each takes the parsed model from runParse.js and
@@ -315,7 +315,10 @@ function TerraformViz({ model }) {
   const mlist = machinesOf(model)
   const shared = sharedOf(model)
   const mlabel = machineLabel
-  const compOrder = { disk: 0, 'cloud-init': 1, NIC: 2, machine: 3 }
+  // The SAME order the grid above uses. This was a second copy of that object,
+  // so the columns and these cards were free to disagree about what happens
+  // first -- and when the order was wrong, it was wrong in two places.
+  const compOrder = TF_COMP_ORDER
   const sortComps = (cs) => [...cs].sort((a, b) => (compOrder[a.kind] ?? 5) - (compOrder[b.kind] ?? 5))
 
   return (

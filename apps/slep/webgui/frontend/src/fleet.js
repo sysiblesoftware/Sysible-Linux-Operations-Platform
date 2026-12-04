@@ -111,15 +111,31 @@ export function sharedOf(model) {
 }
 
 // Terraform's own sub-steps. A VM is not one action: it is a disk, a cloud-init
-// image, a NIC and the domain itself, created in that order, and a build that
-// stalls does it on ONE of them -- almost always the disk, while the base image
-// copies. Collapsing all four into a single dot threw that away.
+// image, a NIC and the domain itself, and a build that stalls does it on ONE of
+// them. Collapsing all four into a single dot threw that away.
+//
+// THE ORDER IS THE DEPENDENCY ORDER, and it is not the order you would guess.
+// This said "almost always the disk, while the base image copies", which
+// confused the SHARED base volume with the per-machine disk. In the HCL this
+// generates (backend/infra.py):
+//
+//   libvirt_cloudinit_disk.ci   pool + a file -- NO volume dependency at all
+//   libvirt_volume.disk         base_volume_id -> waits for the shared base
+//   libvirt_domain.vm           references both -> waits for the two above
+//
+// So cloud-init is the one with nothing to wait for and it finishes FIRST; the
+// per-machine disk is a fast copy-on-write clone that cannot start until the
+// shared base image has downloaded, which is the slow part and has its own row
+// under SHARED INFRASTRUCTURE. Drawing disk first made the live run look broken:
+// the middle dot lit while the one to its left still said "planned", in a row
+// that reads left to right as a sequence. Reported twice before this was read
+// properly.
 //
 // Reported as "the whole pipeline should be displayed from start to finish",
 // clarified as "not just the playbooks, terraform, controller enrollment
 // inventory enrollment etc": Ansible had a column per task and every other step
 // had one dot for everything it did.
-const TF_COMP_ORDER = { disk: 0, 'cloud-init': 1, NIC: 2, machine: 3 }
+export const TF_COMP_ORDER = { 'cloud-init': 0, disk: 1, NIC: 2, machine: 3 }
 
 export function terraformComps(model) {
   // The component kinds THIS run has, in build order. Derived from the run

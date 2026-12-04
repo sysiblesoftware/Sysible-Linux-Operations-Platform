@@ -25,6 +25,7 @@ real parser output rather than hand-built models.
 
 Run: pytest tests/test_one_graph_for_the_whole_run.py
 """
+import io
 import json
 import os
 import re
@@ -435,16 +436,47 @@ def test_terraform_draws_a_column_per_component():
             f"terraform is still one undifferentiated column: {labels}"
 
 
-def test_the_components_are_in_build_order():
-    """disk before cloud-init before NIC before the machine. Sorted by name they
-    would read cloud-init, disk, machine, NIC -- which is not how anything is
-    built, and the column order is the only thing saying what happens first."""
+def test_the_components_are_in_dependency_order():
+    """cloud-init, then the disk, then the NIC, then the machine.
+
+    THIS USED TO ASSERT disk FIRST, and it was wrong in the way that matters:
+    the row reads left to right as a sequence, so a live run lit the MIDDLE dot
+    while the one to its left still said "planned", and it looked broken.
+    Reported twice.
+
+    The order is the dependency order, and the generated HCL settles it
+    (backend/infra.py):
+
+        libvirt_cloudinit_disk.ci   pool + a file -- NO volume dependency
+        libvirt_volume.disk         base_volume_id -> waits for the shared base
+        libvirt_domain.vm           references both -> waits for those two
+
+    So cloud-init has nothing to wait for and finishes first. The per-machine
+    disk is a copy-on-write clone that cannot start until the shared base image
+    has downloaded -- and THAT is the slow step people see, which has its own row
+    under SHARED INFRASTRUCTURE rather than this one. The old comment said
+    "almost always the disk, while the base image copies", which is those two
+    confused for each other.
+
+    Sorted by name these would read cloud-init, disk, machine, NIC: the NIC and
+    the machine would still be wrong, so this is not alphabetical by accident.
+    """
     got = _node("F.terraformComps({resources:{"
                 "'libvirt_domain.vm_a[0]':{status:'planned'},"
                 "'libvirt_network_interface.nic_a[0]':{status:'planned'},"
                 "'libvirt_volume.disk_a[0]':{status:'planned'},"
                 "'libvirt_cloudinit_disk.ci_a[0]':{status:'planned'}}})")
-    assert got == ["disk", "cloud-init", "NIC", "machine"], got
+    assert got == ["cloud-init", "disk", "NIC", "machine"], got
+
+
+def test_the_grid_and_the_cards_cannot_disagree_about_the_order():
+    """RunViz.jsx kept its own copy of the order object, so the columns and the
+    per-machine cards were free to drift -- and while the order was wrong, it was
+    wrong in both places at once. One definition now, imported."""
+    src = io.open(os.path.join(SRC, "views", "RunViz.jsx"), encoding="utf-8").read()
+    assert "TF_COMP_ORDER" in src, "the cards no longer use the shared order"
+    assert not re.search(r"compOrder\s*=\s*\{", src), \
+        "a second hardcoded component order is back in RunViz.jsx"
 
 
 def test_a_machine_without_a_component_is_not_called_pending():
