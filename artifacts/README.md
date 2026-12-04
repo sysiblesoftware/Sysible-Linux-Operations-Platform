@@ -65,6 +65,31 @@ A terraform `libvirt_volume` or a `virt-install --location` takes a URL, so
 these stay plain files. Putting a qcow2 in the registry as an OCI artifact is
 possible and would please nobody holding a `virt-install` command.
 
+## Pointing SLEP at it
+
+    SYSIBLE_ARTIFACTS_URL=http://<slop-host>:8900
+
+Set that on SLEP and the Terraform it generates takes its base images from here
+instead of upstream. Unset, every project generates byte-identical Terraform to
+what it does today -- this is opt-in, and nothing changes until you opt in.
+
+**It must be reachable from the HYPERVISOR, not from SLEP.** `source` on a
+`libvirt_volume` is a URL that libvirtd opens itself, on the hypervisor host, so
+SLEP being able to reach the cache proves nothing about whether the build will
+work. That is why the setting is a full base URL you choose rather than a flag:
+only you know what that host can reach. `127.0.0.1` will pass every check SLEP
+can make and then fail at apply time on the hypervisor.
+
+A URL that is not one of the hosts below is left exactly as it is, so an operator
+who pastes their own image URL is unaffected. Rewriting is idempotent -- a saved
+spec comes back through it on the next generate and does not nest.
+
+Covered: Ubuntu, Debian, Arch, Rocky, AlmaLinux, CentOS, Fedora, openSUSE, and
+HashiCorp releases. That is every image host SLEP's picker offers; a test asserts
+the two lists against each other, and against the locations nginx actually
+serves, because a rewrite to a path the cache does not front is a 404 at apply
+time, on the hypervisor, half way through a build.
+
 ## Decisions already made, and why
 
 **Checksums are not optional and not inferred.** `catalog.yaml` names, per

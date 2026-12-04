@@ -52,7 +52,7 @@ server {
 
     location = / {
         default_type text/plain;
-        return 200 "Sysible Artifacts\n\nUpstream (cached):\n  /ubuntu/  /arch/  /rocky/  /fedora/  /opensuse/  /hashicorp/\nFirst-party:\n  /local/\n\nContainer images: see README.md (ports 5000 pull-through, 5001 local).\n";
+        return 200 "Sysible Artifacts\n\nUpstream (cached):\n  /ubuntu/ /debian/ /arch/ /rocky/ /alma/ /centos/ /fedora/ /opensuse/ /hashicorp/\nFirst-party:\n  /local/\n\nContainer images: see README.md (ports 5000 pull-through, 5001 local).\n";
     }
 
     # --- first-party: the only copy of something we built --------------------
@@ -67,32 +67,52 @@ server {
         proxy_cache off;
     }
 
-    # --- upstreams that serve the bytes themselves ---------------------------
-    # These answer directly, so slicing and caching work as written above.
+    # --- upstream mirrors ----------------------------------------------------
+    # EVERY one of these follows redirects, not just the ones known to send them.
+    # download.rockylinux.org, download.fedoraproject.org and
+    # download.opensuse.org are mirror redirectors: they answer 302 with a
+    # Location on some mirror, and proxy_pass does NOT follow a redirect -- it
+    # hands it to the client, which then fetches from the mirror DIRECTLY and
+    # never touches this cache. The symptom is a cache that appears to work and
+    # never fills.
+    #
+    # The others are believed to serve the bytes themselves, but "believed" is
+    # the problem: it could not be checked from where this was written, and a
+    # wrong guess fails in the silent direction. error_page only fires on a 3xx,
+    # so carrying the handler everywhere costs a server that never redirects
+    # exactly nothing, and removes the guess.
+    #
+    # Caveat, stated where it applies: a followed request caches under the
+    # MIRROR's URL, so two clients sent to different mirrors cache the same image
+    # twice. Name one concrete mirror instead of the redirector and that goes
+    # away with it.
     location /ubuntu/ {
         proxy_pass https://cloud-images.ubuntu.com/;
+        proxy_intercept_errors on;
+        error_page 301 302 307 308 = @follow_mirror;
+    }
+    location /debian/ {
+        proxy_pass https://cloud.debian.org/;
+        proxy_intercept_errors on;
+        error_page 301 302 307 308 = @follow_mirror;
     }
     location /arch/ {
         proxy_pass https://geo.mirror.pkgbuild.com/images/;
+        proxy_intercept_errors on;
+        error_page 301 302 307 308 = @follow_mirror;
     }
-    location /hashicorp/ {
-        proxy_pass https://releases.hashicorp.com/;
-    }
-
-    # --- upstreams that REDIRECT to a mirror ---------------------------------
-    # download.rockylinux.org, download.fedoraproject.org and
-    # download.opensuse.org are mirror redirectors: they answer 302 with a
-    # Location on some mirror. proxy_pass does NOT follow a redirect, it hands it
-    # to the client — which then fetches from the mirror DIRECTLY and never
-    # touches this cache. The symptom is a cache that appears to work and never
-    # fills, so it is worth the extra five lines.
-    #
-    # Caveat, deliberately not hidden: the followed request is cached under the
-    # MIRROR's URL, so two clients sent to different mirrors cache the same image
-    # twice. If that matters, name one concrete mirror here instead of the
-    # redirector and the caveat goes away with it.
     location /rocky/ {
         proxy_pass https://download.rockylinux.org/pub/rocky/;
+        proxy_intercept_errors on;
+        error_page 301 302 307 308 = @follow_mirror;
+    }
+    location /alma/ {
+        proxy_pass https://repo.almalinux.org/;
+        proxy_intercept_errors on;
+        error_page 301 302 307 308 = @follow_mirror;
+    }
+    location /centos/ {
+        proxy_pass https://cloud.centos.org/;
         proxy_intercept_errors on;
         error_page 301 302 307 308 = @follow_mirror;
     }
@@ -103,6 +123,11 @@ server {
     }
     location /opensuse/ {
         proxy_pass https://download.opensuse.org/;
+        proxy_intercept_errors on;
+        error_page 301 302 307 308 = @follow_mirror;
+    }
+    location /hashicorp/ {
+        proxy_pass https://releases.hashicorp.com/;
         proxy_intercept_errors on;
         error_page 301 302 307 308 = @follow_mirror;
     }

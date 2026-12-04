@@ -12,6 +12,7 @@ the IDE and is easy to tweak by hand afterwards.
 """
 from __future__ import annotations
 
+import os
 import re
 import shutil
 import subprocess
@@ -118,6 +119,62 @@ def normalize_arch(name: str) -> str:
 # Rather than add eight more by pattern-matching the x86_64 paths and calling them
 # checked, they are left out: an operator on aarch64 pastes a URL, and
 # image_arch() + the hypervisor check still protect them if it is the wrong one.
+# ------------------------------------------------------------- artifact cache
+# Base images are big and get fetched again on every fresh apply. artifacts/ in
+# this repo runs a caching mirror; when it is configured, a known upstream URL is
+# rewritten to it here.
+#
+# THE HYPERVISOR FETCHES THE IMAGE, NOT SLEP. `source` on a libvirt_volume is a
+# URL libvirtd opens itself, on the hypervisor host. So the cache has to be
+# reachable FROM THERE, and SLEP being able to reach it proves nothing -- which is
+# why this is a full base URL the operator sets, not a flag that turns on a guess.
+#
+# OFF unless SYSIBLE_ARTIFACTS_URL is set, so every project that exists today
+# generates byte-identical Terraform until somebody opts in.
+#
+# One entry per host in CLOUD_IMAGES below, plus HashiCorp's releases. A host
+# that is offered in the picker but missing here would quietly keep downloading
+# from upstream while appearing to be covered, so a test checks the two lists
+# against each other -- and against the locations the cache actually serves,
+# because a path with no nginx location behind it is a 404 at apply time.
+_ARTIFACT_PREFIXES = (
+    ("https://cloud-images.ubuntu.com/", "/ubuntu/"),
+    ("https://cloud.debian.org/", "/debian/"),
+    ("https://geo.mirror.pkgbuild.com/images/", "/arch/"),
+    ("https://download.rockylinux.org/pub/rocky/", "/rocky/"),
+    ("https://repo.almalinux.org/", "/alma/"),
+    ("https://cloud.centos.org/", "/centos/"),
+    ("https://download.fedoraproject.org/pub/fedora/linux/", "/fedora/"),
+    ("https://download.opensuse.org/", "/opensuse/"),
+    ("https://releases.hashicorp.com/", "/hashicorp/"),
+)
+
+
+def artifact_cache_url(url: str, base: str = None) -> str:
+    """Rewrite a known upstream image URL to the local artifact cache.
+
+    Returns the URL UNCHANGED when no cache is configured, when it is not one the
+    cache fronts, or when it already points at the cache. Safe to apply to
+    anything, including a URL an operator typed by hand -- which matters, because
+    this runs over whatever is in the spec, not over a vetted list.
+
+    Idempotent on purpose: a spec saved after one rewrite comes back through here
+    on the next generate, and a second pass must not nest the path inside itself.
+    """
+    if base is None:
+        base = os.getenv("SYSIBLE_ARTIFACTS_URL", "")
+    base = (base or "").strip().rstrip("/")
+    url = (url or "").strip()
+    if not base or not url:
+        return url
+    if url.startswith(base + "/"):
+        return url
+    for upstream, path in _ARTIFACT_PREFIXES:
+        if url.startswith(upstream):
+            return base + path + url[len(upstream):]
+    return url
+
+
 CLOUD_IMAGES = [
     {"label": "Ubuntu 24.04 LTS (Noble)", "url": "https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-amd64.img", "arch": "x86_64"},
     {"label": "Ubuntu 22.04 LTS (Jammy)", "url": "https://cloud-images.ubuntu.com/jammy/current/jammy-server-cloudimg-amd64.img", "arch": "x86_64"},
@@ -807,7 +864,7 @@ resource "libvirt_domain" "vm" {{
         "memory": ("number", int(spec.get("memory", 2048))),
         "vcpu": ("number", int(spec.get("vcpu", 2))),
         "pool": ("string", spec.get("pool", "default")),
-        "base_image": ("string", spec.get("base_image", "")),
+        "base_image": ("string", artifact_cache_url(spec.get("base_image", ""))),
         "base_volume": ("string", base_volume),
         "disk_size": ("number", int(spec.get("disk_size", 20))),   # GB; grows the CoW clone
         "network": ("string", spec.get("network", "default")),
@@ -856,7 +913,8 @@ def _render_libvirt_groups(spec, keys, groups):
         vcpu = int(g.get("vcpu", 2) or 2)
         disk_gb = int(g.get("disk_size", 20) or 20)
         base_volume = _one_line(g.get("base_volume", "")).strip()
-        base_image = _one_line(g.get("base_image", "")).strip()
+        base_image = artifact_cache_url(
+            _one_line(g.get("base_image", "")).strip())
         # Per-VM disk: clone an existing pool volume, or a base volume pulled from a URL.
         if base_volume:
             disk_res = (f'resource "libvirt_volume" "disk_{slug}" {{\n'
