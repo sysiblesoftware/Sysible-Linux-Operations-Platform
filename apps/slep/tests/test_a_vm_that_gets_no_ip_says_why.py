@@ -217,13 +217,21 @@ def test_a_stopped_vm_is_not_crossed_twice_for_one_cause(host):
 
 @root_only
 def test_a_running_vm_with_no_lease_is_a_real_fault(host):
-    """The other half: if it IS up and has no address, that is the guest's doing
-    and must still be reported -- the fix above must not silence it."""
+    """The other half: if it IS up and has no address, that must still be
+    reported -- the stopped-VM fix must not silence it.
+
+    This used to also require the words "never asked for an address" here. That
+    was the line's own GUESS about which side of the wire the fault was on, made
+    with nothing to support it; the question is answered with evidence by the
+    "Did the VM even ask?" step now, so the lease line states the fact and stops
+    there. The fault is still reported, which is what this test is for."""
     steps = host(doms="ubuntu-1", MAC_ubuntu_1="52:54:00:bb:bb:bb", LEASED_MAC="")
     assert _one(steps, "state")["status"] == "ok"
     lease = _one(steps, "lease")
     assert lease["status"] == "failed", lease
-    assert "never asked for an address" in lease["detail"]
+    assert "no lease" in lease["detail"] and "ubuntu-1" in lease["detail"]
+    assert _one(steps, "dhcpreq")["status"] == "failed", \
+        "the fault is reported but nothing says which side of the wire it is on"
 
 
 @root_only
@@ -391,3 +399,66 @@ def test_the_question_is_not_asked_where_it_has_no_meaning(host):
                  NET_FORWARD="bridge")
     assert not [x for x in steps if x["step"] == "dhcpreq"], \
         "silence on a bridged network is being read as the guest never asking"
+
+
+# ------------------------------------- what the VMs that DO work already prove
+
+@root_only
+def test_a_working_sibling_is_used_to_rule_things_out(host):
+    """REPORTED by the operator pasting the lease table:
+
+        arch-lab-2    192.168.100.90
+        ubuntu-lab-1  192.168.100.141   ... and five more
+
+    while the apply had died on libvirt_domain.vm_arch_lab[0] -- arch-lab-1, the
+    only VM in the table without an address. Same image, same spec, same network,
+    same host as arch-lab-2, which was fine.
+
+    Everything shared is therefore innocent, and that is the most informative
+    fact on the screen. The diagnostic reported each VM on its own and left the
+    operator to notice it, after an evening spent on the network, the distro and
+    the CPU -- every one of which was ruled out by a VM sitting two rows away.
+    """
+    steps = host(doms="arch-lab-1 arch-lab-2",
+                 MAC_arch_lab_1="52:54:00:aa:aa:aa",
+                 MAC_arch_lab_2="52:54:00:d2:14:dc",
+                 LEASED_MAC="52:54:00:d2:14:dc")
+    sib = _one(steps, "siblings")
+    assert sib["status"] == "failed", sib
+    assert "arch-lab-1" in sib["detail"], \
+        f"the VM that failed is not named: {sib['detail']}"
+    assert "arch-lab-2" not in sib["detail"].split("(")[-1], \
+        "the working VM is listed among the failures"
+    assert "ruled out" in sib["detail"], \
+        f"it does not say what the working VMs exonerate: {sib['detail']}"
+
+
+@root_only
+def test_when_none_of_them_work_it_says_the_opposite(host):
+    """The other direction matters just as much: if nothing has an address, the
+    shared things are exactly where to look, not where to stop looking."""
+    steps = host(doms="arch-lab-1 arch-lab-2",
+                 MAC_arch_lab_1="52:54:00:aa:aa:aa",
+                 MAC_arch_lab_2="52:54:00:d2:14:dc", LEASED_MAC="")
+    sib = _one(steps, "siblings")
+    assert sib["status"] == "failed"
+    assert "not one guest" in sib["detail"], sib["detail"]
+    assert "what they share" in sib["detail"], sib["detail"]
+
+
+@root_only
+def test_nothing_is_compared_when_everything_works(host):
+    steps = host(doms="arch-lab-2", MAC_arch_lab_2="52:54:00:d2:14:dc",
+                 LEASED_MAC="52:54:00:d2:14:dc")
+    assert not [x for x in steps if x["step"] == "siblings"], \
+        "a healthy host is being given a comparison it does not need"
+
+
+@root_only
+def test_the_lease_line_no_longer_guesses_at_the_guest(host):
+    """It used to end "it booted and never asked for an address. Look at the
+    guest, not the hypervisor" -- which is now a separate check with evidence
+    behind it, so the lease line must stop asserting it."""
+    steps = host(doms="ubuntu-1", MAC_ubuntu_1="52:54:00:bb:bb:bb", LEASED_MAC="")
+    assert "never asked for an address" not in _one(steps, "lease")["detail"], \
+        "the lease line still guesses at the guest"

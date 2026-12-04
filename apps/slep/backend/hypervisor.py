@@ -806,6 +806,7 @@ BOOT_STEP_LABELS = {
     "state": "VM state",
     "lease": "DHCP lease",
     "dhcpreq": "Did the VM even ask?",
+    "siblings": "Compared with the others",
     "qemulog": "What qemu said",
     "denial": "Security denial",
     "hint": "Most likely cause",
@@ -873,6 +874,7 @@ else
 fi
 
 leases="$($V net-dhcp-leases "$NET" 2>/dev/null || true)"
+HAVE=0; LACK=0; LACKING=''
 
 for d in $doms; do
   st="$($V domstate "$d" 2>/dev/null || echo unknown)"
@@ -881,6 +883,7 @@ for d in $doms; do
 
   mac="$($V domiflist "$d" 2>/dev/null | awk 'NR>2 && $5 ~ /:/ {print $5; exit}')"
   if [ -n "$mac" ] && printf '%s' "$leases" | grep -qi "$mac"; then
+    HAVE=$((HAVE+1))
     S lease ok "$d has a lease: $(printf '%s' "$leases" | grep -i "$mac" | awk '{print $5}')"
   elif [ -n "$mac" ] && [ "$st" != "running" ]; then
     # Not a separate problem: it follows from the state above. Said, not crossed.
@@ -891,7 +894,8 @@ for d in $doms; do
   elif [ -n "$mac" ] && [ "$NETLEASES" = unknown ]; then
     S lease failed "$d ($mac) is running with no lease on '$NET', and this host would not say what kind of network that is -- so whether a lease was ever expected is unknown."
   elif [ -n "$mac" ]; then
-    S lease failed "$d ($mac) is running but has no lease on network '$NET' -- it booted and never asked for an address. Look at the guest, not the hypervisor."
+    LACK=$((LACK+1)); LACKING="$LACKING $d"
+    S lease failed "$d ($mac) is running but has no lease on network '$NET'."
   fi
 
   # DID THE GUEST EVER ASK? The question the lease answer cannot settle.
@@ -935,6 +939,23 @@ for d in $doms; do
     S qemulog failed "$d has no $log -- it may never have been started."
   fi
 done
+
+# WHAT THE WORKING VMs RULE OUT. The single most informative fact on the screen,
+# and the diagnostic never said it: it reported each VM on its own and left the
+# operator to notice that six of seven were fine.
+#
+# Reported exactly that way -- an apply failed on libvirt_domain.vm_arch_lab[0],
+# the lease table held arch-lab-2 at 192.168.100.90, and five other VMs besides.
+# Same image, same spec, same network, same host: one instance of a pair had an
+# address and the other did not. Everything shared is therefore innocent, which
+# is worth saying OUT LOUD, because the alternative is an evening spent on the
+# network, the distro and the CPU -- all of which were ruled out by a VM sitting
+# in the same table.
+if [ "$HAVE" -gt 0 ] && [ "$LACK" -gt 0 ]; then
+  S siblings failed "$HAVE VM(s) here have addresses and $LACK do not ($(printf '%s' "$LACKING" | sed 's/^ //')). Whatever is wrong is specific to those: the network '$NET', this hypervisor, and any image or spec shared with a working VM are all ruled out by the ones that work. Compare the failing VM's own qemu log and cloud-init with a working sibling's."
+elif [ "$LACK" -gt 0 ] && [ "$HAVE" -eq 0 ]; then
+  S siblings failed "No VM here has an address, so this is not one guest misbehaving -- look at what they share: the network '$NET', the image, and this host."
+fi
 
 # A denial naming any of these domains. AppArmor logs to dmesg, the kernel journal
 # or auditd depending on the host -- tonight dmesg was empty while auditd had every
