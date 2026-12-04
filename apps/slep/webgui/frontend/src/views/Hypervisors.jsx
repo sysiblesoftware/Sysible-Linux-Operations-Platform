@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react'
 import { api, apiUrl, canWrite, getRole, getToken } from '../api.js'
-import { Field, Modal, useErr, CopyButton } from '../ui.jsx'
+import { Field, Modal, useErr, CopyButton, SecretInput } from '../ui.jsx'
 
 // A hypervisor is a HOST, not a property of one project.
 //
@@ -414,8 +414,8 @@ function HypervisorForm({ hv, onClose, onDone }) {
           </div>
           <div className="row" style={{ gap: 10, marginTop: 8, alignItems: 'flex-end' }}>
             <Field label="Host password (used once; or secrets.NAME)">
-              <input type="password" value={keyPw} autoComplete="off"
-                     onChange={(e) => setKeyPw(e.target.value)} />
+              <SecretInput value={keyPw} onChange={(e) => setKeyPw(e.target.value)}
+                           placeholder="a password, or secrets.NAME" />
             </Field>
             <button className="primary sm" style={{ whiteSpace: 'nowrap' }}
                     disabled={saving === 'key' || !keyPw.trim()}
@@ -695,7 +695,8 @@ function ManageHypervisor({ hv, onClose }) {
         </div>
       ) : (
         <Field label="Host password (used once — for sudo; or secrets.NAME)">
-          <input type="password" value={pw} onChange={(e) => setPw(e.target.value)} autoComplete="off" />
+          <SecretInput value={pw} onChange={(e) => setPw(e.target.value)}
+                       placeholder="a password, or secrets.NAME" />
         </Field>
       )}
       {/* flexShrink: 0 IS WHAT MAKES THIS SCROLL. The modal is `card modal col`,

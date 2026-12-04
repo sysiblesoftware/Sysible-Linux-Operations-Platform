@@ -1,7 +1,7 @@
 import React, { useEffect, useState, useCallback, useRef } from 'react'
 import Editor from '@monaco-editor/react'
 import { api, getTheme } from '../api.js'
-import { Field, Modal, useErr, CopyButton } from '../ui.jsx'
+import { Field, Modal, useErr, CopyButton, SecretInput } from '../ui.jsx'
 import { SNIPPET_GROUPS as ANSIBLE_SNIPPETS, PLAY_GROUPS } from '../ansibleSnippets.js'
 import CollectionsInstall from '../components/CollectionsInstall.jsx'
 import { SNIPPET_GROUPS as TERRAFORM_SNIPPETS } from '../terraformSnippets.js'
@@ -1159,10 +1159,10 @@ export function RunModal({ project, currentFile, onClose, onLaunched, initial })
       </Field>
       {engine === 'ansible' && (
         <Field label="Sudo (become) password — optional">
-          <input type="password" value={becomePw} autoComplete="off" onChange={(e) => setBecomePw(e.target.value)}
-                 placeholder={(creds.find((c) => String(c.id) === String(cred))?.has_become)
-                   ? 'credential already has one — leave blank to use it'
-                   : 'for become tasks on password-sudo hosts'} />
+          <SecretInput value={becomePw} onChange={(e) => setBecomePw(e.target.value)}
+                       placeholder={(creds.find((c) => String(c.id) === String(cred))?.has_become)
+                         ? 'credential already has one — leave blank to use it'
+                         : 'a password, or secrets.NAME'} />
         </Field>
       )}
       {engine === 'ansible' && (
@@ -1482,7 +1482,7 @@ export function PipelineModal({ project, currentFile, initialSteps, initialName,
               <div className="row" style={{ gap: 8 }}>
                 <Field label="Limit (--limit)"><input value={st.limit} onChange={(e) => upd(i, { limit: e.target.value })} placeholder="web-01, db-*" /></Field>
                 <Field label="Start at task"><input value={st.startAt} onChange={(e) => upd(i, { startAt: e.target.value })} placeholder="exact task name" /></Field>
-                <Field label="Become (sudo) password"><input type="password" value={st.becomePw} autoComplete="off" onChange={(e) => upd(i, { becomePw: e.target.value })} /></Field>
+                <Field label="Become (sudo) password"><SecretInput value={st.becomePw} onChange={(e) => upd(i, { becomePw: e.target.value })} placeholder="a password, or secrets.NAME" /></Field>
               </div>
             )}
           </div>

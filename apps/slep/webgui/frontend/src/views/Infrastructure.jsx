@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react'
 import { api } from '../api.js'
-import { Field, Modal, useErr, CopyButton } from '../ui.jsx'
+import { Field, Modal, useErr, CopyButton, SecretInput } from '../ui.jsx'
 
 // Infrastructure — a READ-ONLY status view of the VMs SLEP has built. Building and
 // the lifecycle actions (apply/destroy/configure/maintain/cadence) live in Projects
@@ -321,7 +321,8 @@ export function TestAuthModal({ r, onClose }) {
           </Field>
           {!credId && (
             <Field label="…or type a password to test">
-              <input type="password" value={password} onChange={(e) => setPassword(e.target.value)} placeholder="leave blank to use the saved one" autoComplete="off" />
+              <SecretInput value={password} onChange={(e) => setPassword(e.target.value)}
+                           placeholder="leave blank to use the saved one" />
             </Field>
           )}
         </>
@@ -1096,7 +1097,8 @@ function LibvirtConnect({ values, set }) {
               The password is used once and never stored; it may be a Vault variable. */}
           <div className="row" style={{ gap: 10, marginTop: 8, alignItems: 'flex-end' }}>
             <Field label="Host password (one-time — installs SLEP’s key; or secrets.NAME)">
-              <input type="password" value={pw} onChange={(e) => setPw(e.target.value)} placeholder="password or vault.kvm_pw" />
+              <SecretInput value={pw} onChange={(e) => setPw(e.target.value)}
+                           placeholder="password or secrets.kvm_pw" />
             </Field>
             <button className="primary sm" disabled={installing === 'installing' || !host || !pw}
               onClick={() => wrap(async () => {

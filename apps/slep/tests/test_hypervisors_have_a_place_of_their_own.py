@@ -341,8 +341,17 @@ def test_the_network_and_pool_can_be_chosen_not_just_typed(view):
     form = view[view.index("function HypervisorForm"):view.index("const ACTIONS")]
     assert "infra/hypervisor-networks" in form, \
         "the Add form still never asks the host what it has"
-    assert "<select value={network}" in form and "<select value={pool}" in form, \
-        "the answers are fetched but never offered as a choice"
+    # THE INTENT, not one spelling of it. This matched "<select value={network}"
+    # literally, and broke the moment the value gained the membership guard that
+    # stops a select painting a name the form does not hold (a controlled select
+    # whose value is absent from its options renders the FIRST one, which is how
+    # "homelab" on screen came to be saved as "default"). The dropdown is what
+    # this test is about; how its value is computed is not.
+    for field, listname in (("network", "nets"), ("pool", "pools")):
+        assert re.search(r"<select value=\{[^}]*\b%s\b[^}]*\}" % field, form), \
+            f"the {field} answers are fetched but never offered as a choice"
+        assert f"{listname}.map(" in form, \
+            f"the {field} dropdown is not built from what the host reported"
 
 
 def test_an_inactive_network_is_labelled_rather_than_silently_offered(view):
