@@ -537,6 +537,74 @@ def _render_inventory(hosts, credential, dest: Path, bastion: str = "", bastion_
                 f.write(f"ansible_ssh_common_args={common}\n")
 
 
+# The exact phrase CPython prints when `from __future__ import annotations` is
+# compiled by an interpreter older than 3.7. Ansible puts that line at the top of
+# every module it ships to a target, so on such a host EVERY task dies this way.
+_OLD_PYTHON_SIG = "future feature annotations is not defined"
+
+
+def _old_python_hosts(line: str):
+    """(host, interpreter) for each host in a fatal line carrying that error.
+
+    Ansible reports it as one JSON blob per host, with the SyntaxError buried in
+    `module_stdout` and the interpreter it chose in `discovered_interpreter_python`
+    -- the two facts that together name the problem, several hundred characters
+    apart inside a line nobody reads to the end.
+    """
+    import re as _re
+    host = ""
+    m = _re.search(r"fatal:\s*\[([^\]]+)\]", line)
+    if m:
+        host = m.group(1).split(" -> ")[0].strip()
+    interp = ""
+    m = _re.search(r'"discovered_interpreter_python"\s*:\s*"([^"]+)"', line)
+    if m:
+        interp = m.group(1)
+    return [(host or "a host", interp)] if _OLD_PYTHON_SIG in line else []
+
+
+def _emit_old_python_help(emit, hosts: dict) -> None:
+    """Say that the TARGET's python is too old, and how to point past it.
+
+    Reported as "I get this error all the time", with:
+
+        The following modules failed to execute: ansible.legacy.setup.
+        Module result deserialization failed: No start of json char found
+
+    and, far down the blob, a SyntaxError on `from __future__ import annotations`
+    in a file called AnsiballZ_setup.py. Nothing in the headline says Python, says
+    which host, or says a version -- so it reads as Ansible being flaky, and it is
+    not: that future import needs Python 3.7 or newer, every module Ansible ships
+    begins with it, and so EVERY task on such a host dies identically.
+
+    It is also per host, which is what makes it look random: in the reported run
+    rocky-lab-2 was fine on /usr/bin/python3.12 while the two openSUSE boxes
+    failed on /usr/bin/python3, in the same play, seconds apart.
+    """
+    emit("")
+    emit("!! PYTHON TOO OLD ON THE TARGET -- not an Ansible fault, and not random.")
+    emit("   Every module Ansible ships starts with `from __future__ import")
+    emit("   annotations`, which needs Python 3.7+. The interpreter it found on")
+    emit("   these hosts is older, so every task on them fails the same way:")
+    for name in sorted(hosts):
+        interp = hosts[name]
+        emit(f"     \u2022 {name}" + (f" -- it chose {interp}" if interp else ""))
+    emit("")
+    emit("   Two ways out, and the first needs nothing installed:")
+    emit("     1. POINT IT AT A NEWER PYTHON the host already has. Check with")
+    emit("        `ls /usr/bin/python3.*` on the host; openSUSE Leap ships 3.6 as")
+    emit("        /usr/bin/python3 while a python311 package puts 3.11 beside it.")
+    emit("        Then set this host variable on the host in its inventory:")
+    emit("            ansible_python_interpreter=/usr/bin/python3.11")
+    emit("        SLEP writes host variables straight into the inventory, so that")
+    emit("        is all it takes -- no change to the playbook.")
+    emit("     2. INSTALL a newer python on the image and rebuild, if you would")
+    emit("        rather the default interpreter be the right one.")
+    emit("")
+    emit("   Setting it per host is also what stops the warning above it: the")
+    emit("   discovered interpreter is a guess Ansible re-makes every run.")
+
+
 def _emit_unreachable_help(emit, has_bastion: bool, proxy_hop_closed: bool,
                            auth_denied: bool, timed_out: bool) -> None:
     """Translate an all-UNREACHABLE recap into plain next steps. Ansible's raw
@@ -916,10 +984,16 @@ def launch(run_id: int) -> None:
             )
             _common.register(run_id, proc)
             unreachable = proxy_hop_closed = auth_denied = timed_out = False
+            old_python: dict[str, str] = {}
             try:
                 for line in proc.stdout:      # live stream
                     log.write(_common.mask(line, redact) if redact else line)
                     log.flush()
+                    # PYTHON TOO OLD ON THE TARGET, which arrives as a SyntaxError
+                    # in a temp file nobody has heard of. See _emit_old_python_help.
+                    if _OLD_PYTHON_SIG in line:
+                        for name, interp in _old_python_hosts(line):
+                            old_python[name] = interp
                     if "UNREACHABLE!" in line:
                         unreachable = True
                     if "Connection closed by UNKNOWN" in line:
@@ -940,6 +1014,8 @@ def launch(run_id: int) -> None:
             emit(f"\n== finished: exit code {rc} ==")
             if unreachable:
                 _emit_unreachable_help(emit, bool(bastion), proxy_hop_closed, auth_denied, timed_out)
+            if old_python:
+                _emit_old_python_help(emit, old_python)
 
             # THE IDEMPOTENCE CHECK. A correct playbook describes a desired state,
             # so running it twice changes nothing the second time. Anything that
