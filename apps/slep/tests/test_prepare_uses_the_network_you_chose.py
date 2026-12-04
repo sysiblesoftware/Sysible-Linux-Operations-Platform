@@ -73,26 +73,53 @@ GREP = r"""#!/bin/sh
 case "$*" in *"(vmx|svm)"*) exit 0 ;; esac
 exec /usr/bin/grep "$@"
 """
-SUDO = '#!/bin/sh\nwhile [ "$1" = "-S" ] || [ "$1" = "-p" ] || [ "$1" = "" ]; do shift; done\nexec "$@"\n'
+# `-v` is the script's "can I sudo at all" probe, and it is the FIRST thing it
+# runs: answer it wrong and everything below exits 10 with an empty log, which
+# looks exactly like the feature being broken.
+SUDO = ('#!/bin/sh\n'
+        'while [ "$1" = "-S" ] || [ "$1" = "-p" ] || [ "$1" = "" ]; do shift; done\n'
+        '[ "$1" = "-v" ] && exit 0\n'
+        'exec "$@"\n')
 
 
-def _run(tmp_path, existing, net="homelab", pool="homelab-pool"):
+def _run(tmp_path, existing, net="homelab", pool="homelab-pool",
+         agent_user="", me="slepuser"):
     """Run the real PROVISION_SH with a fake virsh. Returns (steps, virsh log)."""
     binp = tmp_path / "bin"
     binp.mkdir()
     (binp / "virsh").write_text(VIRSH)
     (binp / "sudo").write_text(SUDO)
     (binp / "grep").write_text(GREP)
-    for n in ("systemctl", "usermod", "service", "rc-service", "rc-update",
+    for n in ("service", "rc-service", "rc-update",
               "apt-get", "dnf", "yum", "zypper", "pacman", "apk", "virt-install"):
         (binp / n).write_text(TRUE)
+    # systemctl is asked what the Sysible agent runs as; usermod records every
+    # account it is told to add to a group, and getent/id answer for them.
+    (binp / "systemctl").write_text(
+        '#!/bin/sh\n'
+        'case "$*" in *"-p User"*sysible-agent*) printf "%s\\n" "${AGENT_USER:-}";; esac\n'
+        'exit 0\n')
+    (binp / "usermod").write_text(
+        '#!/bin/sh\necho "usermod $*" >> "$VIRSH_LOG"\nexit 0\n')
+    (binp / "getent").write_text(
+        '#!/bin/sh\n'
+        '[ "$1" = group ] && case "$2" in libvirt|kvm) exit 0;; *) exit 2;; esac\n'
+        'exec /usr/bin/getent "$@"\n')
+    (binp / "id").write_text(
+        '#!/bin/sh\n'
+        'case "$1" in\n'
+        '  -un) echo "${ME:-slepuser}"; exit 0;;\n'
+        '  -u) if [ -n "$2" ]; then [ "$2" = "${AGENT_USER:-}" ] && { echo 4242; exit 0; }; exit 1; fi\n'
+        '      echo "${MEUID:-1000}"; exit 0;;\n'
+        'esac\nexit 0\n')
     for f in binp.iterdir():
         os.chmod(f, 0o755)
     log = tmp_path / "virsh.log"
     log.write_text("")
     env = dict(os.environ,
                PATH=f"{binp}:/usr/bin:/bin", VIRSH_LOG=str(log),
-               EXISTING=existing, SYSIBLE_NET=net, SYSIBLE_POOL=pool)
+               EXISTING=existing, SYSIBLE_NET=net, SYSIBLE_POOL=pool,
+               AGENT_USER=agent_user, ME=me)
     r = subprocess.run(["bash", "-c", hypervisor.PROVISION_SH], env=env,
                        capture_output=True, text=True, timeout=180,
                        stdin=subprocess.DEVNULL)
@@ -171,3 +198,58 @@ def test_both_provision_endpoints_pass_the_names():
         assert "SYSIBLE_NET=" in window and "SYSIBLE_POOL=" in window, (
             "a provision call site does not hand the host's own names to the "
             "script:\n" + window)
+
+
+# ------------------------------- and the OTHER account that needs libvirt
+
+def test_the_sysible_agent_is_added_to_the_libvirt_group(tmp_path):
+    """REPORTED from the Controller console's Virtual Machines tab, on a host
+    SLEP had already prepared successfully:
+
+        error: failed to connect to the hypervisor
+        error: authentication unavailable: no polkit agent available to
+               authenticate action 'org.libvirt.unix.manage'
+
+    "it ran as admin who wasn't in that group ... That should be a slep
+    hypervisor create function to put that user in that group."
+
+    Prepare granted libvirt access to `$me` -- the account SLEP arrives as over
+    SSH -- and to nothing else. The Controller's agent runs as whatever account
+    it was installed under, and libvirt refers anyone who is neither root nor in
+    the group to polkit, which a dispatched command cannot answer. One machine,
+    a working hypervisor for SLEP and a dead tab for the Controller."""
+    steps, log = _run(tmp_path, existing="homelab homelab-pool", agent_user="admin")
+    assert "usermod -aG libvirt admin" in log, \
+        f"the agent's account was never added:\n{log}"
+    step = steps.get("agent")
+    assert step and step[0] == "ok", f"nothing reported it: {steps}"
+    assert "admin" in step[1] and "restart" in step[1].lower(), (
+        "a long-lived process keeps the groups it started with, so the step has "
+        f"to say it must be restarted: {step[1]}")
+
+
+def test_the_ssh_account_is_still_added(tmp_path):
+    steps, log = _run(tmp_path, existing="homelab homelab-pool", agent_user="admin")
+    assert "usermod -aG libvirt slepuser" in log, \
+        f"the account SLEP logs in as lost its grant:\n{log}"
+    assert steps["group"][0] == "ok"
+
+
+def test_a_host_with_no_agent_reports_nothing(tmp_path):
+    steps, log = _run(tmp_path, existing="homelab homelab-pool", agent_user="")
+    assert "agent" not in steps, \
+        f"a host with no Sysible agent got a step about one: {steps.get('agent')}"
+
+
+def test_the_same_account_is_not_done_twice(tmp_path):
+    steps, log = _run(tmp_path, existing="homelab homelab-pool",
+                      agent_user="slepuser", me="slepuser")
+    assert "agent" not in steps, \
+        "the agent step fired for the account SLEP had already handled"
+    assert log.count("usermod -aG libvirt slepuser") == 1, log
+
+
+def test_an_agent_running_as_root_is_left_alone(tmp_path):
+    steps, log = _run(tmp_path, existing="homelab homelab-pool", agent_user="root")
+    assert "agent" not in steps, "root needs no group, and was given a step anyway"
+    assert "usermod -aG libvirt root" not in log, log

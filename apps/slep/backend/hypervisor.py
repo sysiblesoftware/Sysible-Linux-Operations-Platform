@@ -24,6 +24,7 @@ collapsing into a single wall of output with no indication of how far it got.
 MARK = "SYSIBLE_STEP"
 
 STEP_LABELS = {
+    "agent": "Sysible agent's libvirt access",
     "sudo": "Administrative access",
     "os": "Identify the distribution",
     "virt": "CPU virtualisation",
@@ -255,10 +256,56 @@ else
   done
   added="$(printf '%s' "$added" | sed 's/^ //')"
 fi
+# THE SYSIBLE AGENT'S ACCOUNT TOO, not only the one SLEP logs in as.
+#
+# Asked for after the Controller console's Virtual Machines tab failed on this
+# very host with:
+#
+#   error: failed to connect to the hypervisor
+#   error: authentication unavailable: no polkit agent available to authenticate
+#          action 'org.libvirt.unix.manage'
+#
+# "it ran as admin who wasn't in that group. I guess it's because I created that
+# account locally and didn't add it to the group. That should be a slep
+# hypervisor create function to put that user in that group."
+#
+# Quite right. Preparing a hypervisor already grants libvirt access -- but only
+# to `$me`, the account SLEP itself arrives as over SSH. The Controller's agent
+# runs as whatever account it was installed under, and libvirt refers any caller
+# that is neither root nor in the group to polkit, which a dispatched command
+# cannot answer. So one machine was a working hypervisor for SLEP and a dead tab
+# for the Controller.
+#
+# The account is not guessed: systemd is asked what the unit actually runs as.
+# Nothing happens when there is no agent here, when it runs as root, or when it
+# is the account SLEP has already dealt with.
+agent_user=''
+if command -v systemctl >/dev/null 2>&1; then
+  agent_user="$(systemctl show -p User --value sysible-agent 2>/dev/null | tr -d '\r')"
+fi
+agent_added=''
+if [ -n "$agent_user" ] && [ "$agent_user" != root ] && [ "$agent_user" != "$me" ] \
+   && id -u "$agent_user" >/dev/null 2>&1; then
+  for g in libvirt libvirtd kvm; do
+    if getent group "$g" >/dev/null 2>&1; then
+      $SUDO usermod -aG "$g" "$agent_user" >/dev/null 2>&1 && agent_added="$agent_added $g"
+    fi
+  done
+  agent_added="$(printf '%s' "$agent_added" | sed 's/^ //')"
+fi
+
 if [ -n "$added" ]; then
   S group ok "$me is in: $added (a new SSH session picks this up)"
 else
   S group failed "Could not add $me to a libvirt group. qemu+ssh can log in but every VM operation will be denied."
+fi
+
+if [ -n "$agent_added" ]; then
+  # The agent is long-lived, so unlike an SSH login it does NOT pick the new
+  # membership up by itself -- a process keeps the groups it started with.
+  S agent ok "$agent_user (the Sysible agent) is in: $agent_added -- restart it to pick this up: systemctl restart sysible-agent"
+elif [ -n "$agent_user" ] && [ "$agent_user" != root ] && [ "$agent_user" != "$me" ]; then
+  S agent failed "The Sysible agent runs as '$agent_user' here and could not be added to a libvirt group. Its Virtual Machines tab stays refused by polkit until it is."
 fi
 
 # THE NAMES THIS HYPERVISOR IS SET TO, not "default".
