@@ -2147,6 +2147,38 @@ def _sanitize_host_vars(variables) -> dict:
     return out
 
 
+@app.patch("/hosts/{hid}")
+def update_host(hid: int, request: Request, body: dict = Body(...),
+                user: str = Depends(current_user)):
+    """Change a host's Ansible groups.
+
+    Asked for as "I should also be able to add inventory groups like I would in a
+    regular inventory file in ansible [suse] etc". The renderer has always
+    supported it -- _render_inventory splits `groups` on commas and writes a
+    section per group -- but there was no way to CHANGE a host once it existed:
+    the API had add and delete and nothing in between. So a host's groups were
+    whatever they were at creation, and for a VM this platform builds that is one
+    environment tag.
+
+    Names are sanitised by the same function the renderer uses, so what is stored
+    is exactly what will appear between the brackets; an INI group name cannot
+    hold a space or a bracket, and silently writing one would break the whole
+    inventory rather than just that host.
+    """
+    host = db.get_host(hid)
+    if not host:
+        raise HTTPException(status_code=404, detail="Host not found.")
+    _guard_inventory(request, host.get("inventory_id"), "operator")
+    if "groups" in body:
+        raw = str(body.get("groups") or "")
+        clean = ",".join(
+            ansible_runner._ansible_group(g) for g in raw.split(",") if g.strip())
+        db.set_host_groups(hid, clean)
+        db.log_audit("host_groups_set", user, f"#{hid} {host.get('name')} -> {clean or '(none)'}")
+        return {"status": "updated", "groups": clean}
+    return {"status": "unchanged", "groups": host.get("groups") or ""}
+
+
 @app.delete("/hosts/{hid}")
 def delete_host(hid: int, request: Request, user: str = Depends(current_user)):
     # Resolve host → inventory → org and guard: without this any operator could delete

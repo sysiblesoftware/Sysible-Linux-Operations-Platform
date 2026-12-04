@@ -90,13 +90,28 @@ function InventoryDetail({ inv, onBack, onChanged }) {
         {inv.environment && <span className="pill" title="Environment">▣ {inv.environment}</span>}
         {inv.bastion && <span className="pill" title="Runs tunnel through this SSH jump host">⤳ {inv.bastion}</span>}
         <div className="spacer" />
+        {/* NO HYPERVISOR WORK IN AN INVENTORY. "Prepare jump host" and
+            "Distribute SSH key" used to sit here, between Settings and + Host --
+            both of them installing SLEP's managed key on machines, which is
+            hypervisor-shaped work this screen is the wrong place for.
+
+            Asked for as "the hypervisor buttons aren't really needed in
+            inventory anymore". They are not: a saved hypervisor is prepared from
+            Hypervisors -> Make this a hypervisor, which installs the key, grants
+            libvirt access to the accounts that need it and defines the pool and
+            network; and the key goes onto VMs SLEP builds by itself, baked into
+            their cloud-init. What was left here was a second, thinner way to do
+            the same thing from a list of hosts that are not necessarily
+            hypervisors at all.
+
+            An inventory keeps what IS an inventory's job: its settings, where
+            its hosts come from, whether they answer, and adding or removing
+            them. The modals and their endpoints are untouched -- this is a
+            toolbar that got long, not a feature being retired. */}
         <button className="ghost sm" title="Environment & jump host" onClick={() => setModal('bastion')}>Settings</button>
-        {inv.bastion && <button className="ghost sm" title="Install SLEP's key on the jump host so runs hop through it with the key" onClick={() => setModal('bastionprep')}>Prepare jump host</button>}
         <button className="ghost sm" onClick={() => setModal('import')}>Import from Controller</button>
         <button className="ghost sm" disabled={hosts.length === 0}
           title="Check SSH reachability of these hosts" onClick={() => setModal('test')}>◉ Test connection</button>
-        <button className="ghost sm" disabled={hosts.length === 0}
-          title="Install SLEP's SSH key on these hosts so runs are key-based" onClick={() => setModal('keydist')}>Distribute SSH key</button>
         <button className="ghost sm" onClick={() => setModal('host')}>+ Host</button>
         <button className="danger ghost sm" onClick={async () => { if (confirm('Delete inventory ' + inv.name + '?')) { await api('inventories/' + inv.id, { method: 'DELETE' }); onChanged() } }}>Delete</button>
       </div>
@@ -106,7 +121,19 @@ function InventoryDetail({ inv, onBack, onChanged }) {
           <tbody>
             {hosts.map((h) => (
               <tr key={h.id}>
-                <td>{h.name}</td><td className="muted">{h.address}</td><td className="muted">{h.groups}</td><td className="muted">{h.source}</td>
+                <td>{h.name}</td><td className="muted">{h.address}</td>
+                {/* EDITABLE, because an inventory's groups are the whole point of
+                    one. "I should also be able to add inventory groups like I
+                    would in a regular inventory file in ansible [suse] etc" --
+                    and the renderer always could: it splits this on commas and
+                    writes a section per group. What was missing was any way to
+                    CHANGE a host after it existed; the API had add and delete and
+                    nothing between, so a built VM kept the single environment tag
+                    it was created with. The server sanitises each name with the
+                    same function the renderer uses, so what is saved is exactly
+                    what appears between the brackets. */}
+                <td><GroupsCell host={h} onSaved={load} /></td>
+                <td className="muted">{h.source}</td>
                 <td><button className="danger ghost sm" onClick={async () => { await api('hosts/' + h.id, { method: 'DELETE' }); load() }}>✕</button></td>
               </tr>
             ))}
@@ -463,5 +490,41 @@ function ImportController({ inv, onClose, onDone }) {
             </>
           )}
     </Modal>
+  )
+}
+
+
+function GroupsCell({ host, onSaved }) {
+  const [editing, setEditing] = React.useState(false)
+  const [val, setVal] = React.useState(host.groups || '')
+  const [busy, setBusy] = React.useState(false)
+  const save = async () => {
+    setBusy(true)
+    try {
+      await api('hosts/' + host.id, { method: 'PATCH', json: { groups: val } })
+      setEditing(false)
+      onSaved()
+    } finally { setBusy(false) }
+  }
+  if (!editing) {
+    return (
+      <button className="ghost sm" style={{ font: 'inherit', padding: '1px 4px' }}
+              title="Comma-separated Ansible groups, e.g. suse,web"
+              onClick={() => { setVal(host.groups || ''); setEditing(true) }}>
+        {host.groups
+          ? host.groups.split(',').filter(Boolean).map((g) => '[' + g + ']').join(' ')
+          : <span className="faint">add groups…</span>}
+      </button>
+    )
+  }
+  return (
+    <span className="row" style={{ gap: 4 }}>
+      <input value={val} autoFocus disabled={busy} style={{ width: 160 }}
+             placeholder="suse,web"
+             onChange={(e) => setVal(e.target.value)}
+             onKeyDown={(e) => { if (e.key === 'Enter') save(); if (e.key === 'Escape') setEditing(false) }} />
+      <button className="ghost sm" disabled={busy} onClick={save}>Save</button>
+      <button className="ghost sm" disabled={busy} onClick={() => setEditing(false)}>Cancel</button>
+    </span>
   )
 }

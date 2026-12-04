@@ -1566,6 +1566,18 @@ def add_host(inventory_id, name, address, groups="", variables=None, source="man
         return cur.lastrowid
 
 
+def set_host_groups(host_id, groups: str):
+    """Change which Ansible groups a host belongs to (comma-separated).
+
+    There was no way to change a host at all once it existed -- add and delete
+    only -- so a host's groups were whatever they were at creation. For VMs the
+    platform builds that is a single environment tag, which is how
+    "[suse] etc" became impossible to express in a SLEP inventory.
+    """
+    with _connect() as c:
+        c.execute("UPDATE hosts SET groups=? WHERE id=?", (groups or "", host_id))
+
+
 def upsert_host(inventory_id, name, address, groups="", variables=None, source="controller"):
     """Insert or update a host by (inventory_id, name) — used by the Controller
     import so re-importing refreshes addresses/groups instead of duplicating."""

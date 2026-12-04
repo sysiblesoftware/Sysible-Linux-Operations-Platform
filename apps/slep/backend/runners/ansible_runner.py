@@ -542,6 +542,14 @@ def _render_inventory(hosts, credential, dest: Path, bastion: str = "", bastion_
 # every module it ships to a target, so on such a host EVERY task dies this way.
 _OLD_PYTHON_SIG = "future feature annotations is not defined"
 
+# The other half of the same mistake: an interpreter was NAMED and is not there.
+# Ansible says so plainly, once per host, inside the same JSON blob.
+_NO_PYTHON_SIG = "The module interpreter "
+
+# apt refusing a version its index still lists. The index is stale: the mirror
+# has moved on and the .deb that was there at image-build time is gone.
+_STALE_APT_SIG = "404  Not Found"
+
 
 def _old_python_hosts(line: str):
     """(host, interpreter) for each host in a fatal line carrying that error.
@@ -561,6 +569,85 @@ def _old_python_hosts(line: str):
     if m:
         interp = m.group(1)
     return [(host or "a host", interp)] if _OLD_PYTHON_SIG in line else []
+
+
+def _missing_python_hosts(line: str):
+    """(host, interpreter) for a host told to use an interpreter that is absent."""
+    import re as _re
+    if _NO_PYTHON_SIG not in line or "was not found" not in line:
+        return []
+    host = ""
+    m = _re.search(r"fatal:\s*\[([^\]]+)\]", line)
+    if m:
+        host = m.group(1).split(" -> ")[0].strip()
+    interp = ""
+    m = _re.search(r"The module interpreter '([^']+)' was not found", line)
+    if m:
+        interp = m.group(1)
+    return [(host or "a host", interp)] if interp else []
+
+
+def _did_you_mean_python(path: str) -> str:
+    """A plausible correction for a mistyped interpreter path, or ''.
+
+    `/usr/bin/python.311` is the reported one: the dot landed before the major
+    version instead of after it. Digits are digits, so this only ever SUGGESTS --
+    the host is the authority on what it has, and the advice says so.
+    """
+    import re as _re
+    m = _re.match(r"^(.*/)python\.?(\d)\.?(\d+)$", path or "")
+    if not m:
+        return ""
+    cand = f"{m.group(1)}python{m.group(2)}.{m.group(3)}"
+    return "" if cand == path else cand
+
+
+def _emit_missing_python_help(emit, hosts: dict) -> None:
+    """The interpreter was set, and does not exist on the host.
+
+    Reported straight after the setting that fixes the too-old-Python case was
+    added, with:
+
+        The module interpreter '/usr/bin/python.311' was not found.
+        /bin/sh: /usr/bin/python.311: No such file or directory
+
+    That is a typo -- python.311 for python3.11 -- and the run says so three
+    times in three different wordings without ever saying WHERE the value came
+    from. SLEP set it, from the group's "Python for Ansible" field or a host
+    variable, so SLEP is the one that can say so.
+    """
+    emit("")
+    emit("!! THE PYTHON INTERPRETER SLEP WAS TOLD TO USE IS NOT ON THE HOST.")
+    emit("   This is the value from the group's \"Python for Ansible\" field in")
+    emit("   Build infrastructure, or an ansible_python_interpreter host variable:")
+    for name in sorted(hosts):
+        path = hosts[name]
+        hint = _did_you_mean_python(path)
+        emit(f"     \u2022 {name}: {path}" + (f"   \u2014 did you mean {hint}?" if hint else ""))
+    emit("")
+    emit("   `ls /usr/bin/python3.*` on the host says what is really there. Fix the")
+    emit("   field and re-run; clearing it puts Ansible's own discovery back.")
+
+
+def _emit_stale_apt_help(emit, hosts: list) -> None:
+    """apt's index lists a version the mirror no longer has.
+
+    Reported as a 404 on tzdata-legacy while installing chrony. Nothing is wrong
+    with the playbook or the mirror: the image was built when that version was
+    current, the archive has since replaced it, and the cached index still names
+    the old file. Every apt host in the play fails together, which makes it look
+    like a network fault -- the fetch of the OTHER package in the same
+    transaction succeeded, in the same second.
+    """
+    emit("")
+    emit("!! APT'S PACKAGE INDEX IS STALE on: " + ", ".join(sorted(hosts)))
+    emit("   A 404 on a .deb the index still lists means the mirror has moved on")
+    emit("   since this image was built. The download that failed sat in the same")
+    emit("   transaction as one that worked, so this is not the network.")
+    emit("   Refresh the index before installing. In a playbook:")
+    emit("       - ansible.builtin.apt: { update_cache: true, cache_valid_time: 3600 }")
+    emit("         when: ansible_facts['os_family'] == 'Debian'")
+    emit("   SLEP's \"Install a package\" building block does this for you.")
 
 
 def _emit_old_python_help(emit, hosts: dict) -> None:
@@ -985,6 +1072,8 @@ def launch(run_id: int) -> None:
             _common.register(run_id, proc)
             unreachable = proxy_hop_closed = auth_denied = timed_out = False
             old_python: dict[str, str] = {}
+            missing_python: dict[str, str] = {}
+            stale_apt: set[str] = set()
             try:
                 for line in proc.stdout:      # live stream
                     log.write(_common.mask(line, redact) if redact else line)
@@ -994,6 +1083,14 @@ def launch(run_id: int) -> None:
                     if _OLD_PYTHON_SIG in line:
                         for name, interp in _old_python_hosts(line):
                             old_python[name] = interp
+                    if _NO_PYTHON_SIG in line:
+                        for name, interp in _missing_python_hosts(line):
+                            missing_python[name] = interp
+                    if _STALE_APT_SIG in line and "Failed to fetch" in line:
+                        import re as _re2
+                        m2 = _re2.search(r"fatal:\s*\[([^\]]+)\]", line)
+                        if m2:
+                            stale_apt.add(m2.group(1).split(" -> ")[0].strip())
                     if "UNREACHABLE!" in line:
                         unreachable = True
                     if "Connection closed by UNKNOWN" in line:
@@ -1016,6 +1113,10 @@ def launch(run_id: int) -> None:
                 _emit_unreachable_help(emit, bool(bastion), proxy_hop_closed, auth_denied, timed_out)
             if old_python:
                 _emit_old_python_help(emit, old_python)
+            if missing_python:
+                _emit_missing_python_help(emit, missing_python)
+            if stale_apt:
+                _emit_stale_apt_help(emit, sorted(stale_apt))
 
             # THE IDEMPOTENCE CHECK. A correct playbook describes a desired state,
             # so running it twice changes nothing the second time. Anything that

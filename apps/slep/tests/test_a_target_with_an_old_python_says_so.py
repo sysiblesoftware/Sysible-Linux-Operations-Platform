@@ -186,3 +186,81 @@ def test_it_reaches_the_inventory_as_a_host_variable(client):
     assert "ansible_python_interpreter" not in hostvars("arch-lab-1")
     assert "ansible_python_interpreter" not in hostvars("suse-labextra-1"), \
         "a prefix must not match a different group whose name merely starts the same"
+
+
+# ------------------- the opposite mistake: an interpreter that is not there
+
+MISSING = (
+    'fatal: [suse-lab-1]: FAILED! => {"ansible_facts": {}, "changed": false, '
+    '"failed_modules": {"ansible.legacy.setup": {"changed": false, "failed": true, '
+    '"module_stdout": "/bin/sh: /usr/bin/python.311: No such file or directory\\r\\n", '
+    '"msg": "The module interpreter \'/usr/bin/python.311\' was not found.", "rc": 127}}, '
+    '"msg": "The following modules failed to execute: ansible.legacy.setup."}\n')
+
+
+def test_a_missing_interpreter_is_recognised():
+    assert A._missing_python_hosts(MISSING) == [("suse-lab-1", "/usr/bin/python.311")]
+
+
+def test_the_two_python_failures_are_not_confused():
+    """One says the interpreter is too OLD, the other that it is ABSENT. They
+    have different causes and different fixes, and the second only happens
+    because someone set the first one's remedy."""
+    assert A._old_python_hosts(MISSING) == []
+    assert A._missing_python_hosts(FATAL) == []
+
+
+def test_it_says_where_the_value_came_from():
+    """The run repeats the error three ways and never says WHO chose that path.
+    SLEP did -- from the group field or a host variable -- so SLEP can say so."""
+    out, emit = _emit()
+    A._emit_missing_python_help(emit, {"suse-lab-1": "/usr/bin/python.311"})
+    text = "\n".join(out)
+    assert "Python for Ansible" in text and "ansible_python_interpreter" in text, text
+    assert "/usr/bin/python.311" in text and "suse-lab-1" in text, text
+
+
+def test_a_mistyped_version_gets_a_suggestion():
+    """python.311 is python3.11 with the dot one place to the left."""
+    assert A._did_you_mean_python("/usr/bin/python.311") == "/usr/bin/python3.11"
+    assert A._did_you_mean_python("/usr/bin/python.312") == "/usr/bin/python3.12"
+    out, emit = _emit()
+    A._emit_missing_python_help(emit, {"suse-lab-1": "/usr/bin/python.311"})
+    assert "did you mean /usr/bin/python3.11?" in "\n".join(out)
+
+
+def test_a_path_that_is_already_sane_gets_no_suggestion():
+    for ok in ("/usr/bin/python3.11", "/usr/bin/python3", "/opt/py/bin/python",
+               "/usr/bin/pythonX", ""):
+        assert A._did_you_mean_python(ok) == "", ok
+
+
+# ------------------------------------- and apt's index being out of date
+
+STALE = (
+    'fatal: [ubuntu-lab-1]: FAILED! => {"changed": false, "msg": "apt-get install '
+    "'chrony=4.5-1ubuntu4.2'' failed: E: Failed to fetch "
+    'http://archive.ubuntu.com/ubuntu/pool/main/t/tzdata/tzdata-legacy_2026e-0ubuntu0.24.04.1_all.deb  '
+    '404  Not Found [IP: 91.189.90.11 80]", "rc": 100}\n')
+
+
+def test_a_stale_apt_index_is_named_as_one():
+    out, emit = _emit()
+    A._emit_stale_apt_help(emit, ["ubuntu-lab-1", "ubuntu-lab-2"])
+    text = "\n".join(out)
+    assert "STALE" in text.upper(), text
+    assert "update_cache" in text, "it does not give the fix"
+    assert "ubuntu-lab-1" in text and "ubuntu-lab-2" in text
+
+
+def test_it_says_this_is_not_the_network():
+    """Every apt host fails together, which reads as a connectivity fault. The
+    other download in the same transaction succeeded in the same second."""
+    out, emit = _emit()
+    A._emit_stale_apt_help(emit, ["ubuntu-lab-1"])
+    assert "not the network" in "\n".join(out).lower()
+
+
+def test_the_signatures_are_present_in_the_reported_lines():
+    assert A._STALE_APT_SIG in STALE and "Failed to fetch" in STALE
+    assert A._NO_PYTHON_SIG in MISSING
