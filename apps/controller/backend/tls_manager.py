@@ -776,7 +776,26 @@ def restart_backend(delay_seconds: float = 1.5):
         except OSError:
             pass
 
-    threading.Thread(target=_do_restart, daemon=True).start()
+    # NOT a daemon thread, and that is the whole point.
+    #
+    # The restart is deferred so the HTTP response for the request that caused it
+    # can flush before uvicorn is killed. That is right when this is called from
+    # the serving process -- and fatal when it is called from a one-shot one.
+    #
+    # `sysiblectl certs --fix` runs cert_health.repair() through `docker exec`:
+    # a tiny script that calls repair(), prints four lines and exits. A daemon
+    # thread is killed the instant the interpreter exits, so the sleep above
+    # never finished and `supervisorctl restart backend` was NEVER REACHED. The
+    # command reissued the certificate, re-pinned SLEP, announced "the Controller
+    # is restarting to serve it" -- and nothing restarted. Its own verification
+    # then caught the mismatch and said so, correctly, for twenty seconds of
+    # polling, which is how this was found: an honest check in front of a restart
+    # that could not happen.
+    #
+    # Non-daemon costs the serving process nothing: that process is not exiting,
+    # so there is nothing to join. In a one-shot process Python joins it at exit,
+    # which is exactly the wait that was missing.
+    threading.Thread(target=_do_restart, daemon=False).start()
 
 
 # Where the on-host agent pins the controller's cert (see agent_bundle.py's
