@@ -1,0 +1,196 @@
+"""Provisioning SUSE and configuring it through a pipeline has to work.
+
+Said plainly after three rebuilds: "Makes no sense if I can't provision suse
+boxes and configure them through a pipeline."
+
+It did not work, and the individual bugs were not the reason -- the DESIGN was.
+Making a Leap VM usable depended on a zypper install succeeding at first boot,
+inside cloud-init, where a failure is silent, lands on no screen, and is
+discovered one playbook run later. Every fix to it cost a rebuild to test.
+
+So the work moves to where it can be seen: a playbook, shipped with every
+infrastructure project, meant to be the pipeline's FIRST step.
+
+WHY A PLAYBOOK AND NOT A BUILDING BLOCK. Ansible ships Python modules to the
+target and ansible-core 2.21 needs Python >= 3.9 there. Leap ships
+/usr/bin/python3 = 3.6, so the IMPLICIT FACT GATHERING fails before the first
+task of the operator's playbook. A task snippet can never fix that: by the time
+a task could run, gathering has already failed. It has to be its own play with
+gather_facts off.
+
+WHY raw. Its action plugin calls _low_level_execute_command and ships no module
+at all, so it runs on a host where nothing else can.
+
+WHY NOT set_fact. A fact does not survive into the next pipeline step, which is
+a separate ansible-playbook invocation. The play makes the PATH exist instead --
+the path each built VM's inventory row already points at.
+
+Run: pytest tests/test_a_pipeline_can_bootstrap_an_image_ansible_cannot_run_on.py
+"""
+import os
+import pathlib
+import stat
+import subprocess
+import sys
+
+import pytest
+import yaml
+
+sys.path.insert(0, ".")
+from backend import infra    # noqa: E402
+
+
+def _files():
+    return infra.generate("libvirt", {"count": 1, "base_image": "x",
+                                      "ssh_user": "admin"}, managed_key="k")
+
+
+def _play():
+    return yaml.safe_load(_files()["bootstrap-python.yml"])[0]
+
+
+def _raw():
+    return _play()["tasks"][0]["ansible.builtin.raw"]
+
+
+# --- it is shipped, and it is shaped right ---------------------------------
+
+def test_every_infrastructure_project_ships_it():
+    assert "bootstrap-python.yml" in _files()
+
+
+@pytest.mark.parametrize("provider", ["libvirt"])
+def test_it_is_valid_yaml_with_one_play(provider):
+    doc = yaml.safe_load(_files()["bootstrap-python.yml"])
+    assert isinstance(doc, list) and len(doc) == 1
+
+
+def test_fact_gathering_is_off():
+    """Gathering IS the thing that fails on the image this exists for."""
+    assert _play()["gather_facts"] is False
+
+
+def test_it_targets_every_host_and_escalates():
+    play = _play()
+    assert play["hosts"] == "all"
+    assert play["become"] is True
+
+
+def test_the_first_task_ships_no_module():
+    """Only raw can run on a host whose interpreter cannot parse a module."""
+    assert "ansible.builtin.raw" in _play()["tasks"][0]
+
+
+def test_it_does_not_rely_on_a_fact_surviving_the_step():
+    """set_fact would be lost: the next pipeline step is a separate
+    ansible-playbook run. The PATH is what has to exist."""
+    body = _files()["bootstrap-python.yml"]
+    assert "set_fact" not in body
+    assert "/usr/local/bin/python3-sysible" in body
+
+
+def test_the_package_managers_error_is_not_swallowed():
+    """The whole point of moving this out of cloud-init."""
+    raw = _raw()
+    for mgr in ("zypper --non-interactive install",
+                "apt-get install", "dnf install", "yum install"):
+        line = [l for l in raw.splitlines() if mgr in l]
+        assert line, mgr
+        assert ">/dev/null" not in line[0], (
+            f"{mgr} hides its own error, which is what made this invisible "
+            f"for three rebuilds: {line[0]}")
+
+
+# --- the shell actually works ----------------------------------------------
+
+@pytest.mark.parametrize("shell", ["/bin/bash", "/usr/bin/dash"])
+def test_the_shell_parses_in_both_shells(tmp_path, shell):
+    if not os.path.exists(shell):
+        pytest.skip(f"{shell} not installed here")
+    f = tmp_path / "b.sh"
+    f.write_text(_raw())
+    r = subprocess.run([shell, "-n", str(f)], capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+
+
+def _run(tmp_path, versions, with_installer=False):
+    """Run the bootstrap with fake interpreters and no package manager."""
+    binr = tmp_path / "bin"
+    binr.mkdir(exist_ok=True)
+    for name, (maj, mnr) in versions.items():
+        f = binr / name
+        f.write_text("#!/bin/sh\nexec %s -c 'import sys; raise SystemExit("
+                     "0 if (%d, %d) >= (3, 9) else 1)'\n"
+                     % (sys.executable, maj, mnr))
+        f.chmod(f.stat().st_mode | stat.S_IEXEC)
+    # Shadow the real package managers so a test can never reach out to one,
+    # while still leaving coreutils on PATH -- without them `mkdir` and `ln`
+    # are not found and the script cannot do its job. (That is how the missing
+    # verification below was found: it reported success with no link made.)
+    for mgr in ("zypper", "apt-get", "dnf", "yum"):
+        f = binr / mgr
+        f.write_text("#!/bin/sh\necho 'no package manager in this test' >&2\nexit 1\n")
+        f.chmod(f.stat().st_mode | stat.S_IEXEC)
+    local = tmp_path / "local"
+    cmd = _raw().replace("/usr/bin/", str(binr) + "/").replace(
+        "/usr/local/bin", str(local))
+    r = subprocess.run(["/bin/sh", "-c", cmd], capture_output=True, text=True,
+                       env={"PATH": str(binr) + ":/usr/bin:/bin",
+                            "HOME": str(tmp_path)}, timeout=120)
+    link = local / "python3-sysible"
+    return r, (os.readlink(link) if link.is_symlink() else None)
+
+
+def test_it_links_the_newest_usable_interpreter(tmp_path):
+    r, link = _run(tmp_path, {"python3": (3, 6), "python3.11": (3, 11),
+                              "python3.12": (3, 12)})
+    assert r.returncode == 0, r.stderr
+    assert link and link.endswith("python3.12"), (link, r.stdout)
+
+
+def test_it_fails_loudly_when_nothing_can_be_made_to_work(tmp_path):
+    """A host that cannot run modules must turn the STEP red, with a sentence
+    that says so -- not leave a broken link for a later run to trip over."""
+    r, link = _run(tmp_path, {"python3": (3, 6)})
+    assert r.returncode != 0
+    assert "FAILED" in r.stdout
+    assert "3.9" in r.stdout
+    assert link is None, "a link must not be left pointing at an unusable python"
+
+
+def test_leap_s_own_case_is_the_one_that_fails_without_a_package(tmp_path):
+    """3.6 is exactly what openSUSE Leap ships as /usr/bin/python3."""
+    r, _ = _run(tmp_path, {"python3": (3, 6), "python3.6": (3, 6)})
+    assert r.returncode != 0
+    assert "installing one" in r.stdout
+
+
+def test_it_does_not_report_success_when_the_link_was_not_made(tmp_path):
+    """It did exactly that, and the harness caught it.
+
+    `ln -sf` was followed by an unconditional `echo python3-sysible -> ...`, so
+    on a host where the link could not be created the task printed success and
+    exited 0 -- a host reported as prepared that no later step can run a module
+    on. That is the precise failure shape this playbook exists to end, reproduced
+    inside the fix for it.
+    """
+    binr = tmp_path / "bin"
+    binr.mkdir(exist_ok=True)
+    # A usable interpreter, so the run gets as far as linking.
+    f = binr / "python3.12"
+    f.write_text("#!/bin/sh\nexit 0\n")
+    f.chmod(f.stat().st_mode | stat.S_IEXEC)
+    # ...and an `ln` that refuses.
+    bad = binr / "ln"
+    bad.write_text("#!/bin/sh\necho 'ln: cannot create link' >&2\nexit 1\n")
+    bad.chmod(bad.stat().st_mode | stat.S_IEXEC)
+    local = tmp_path / "local"
+    cmd = _raw().replace("/usr/bin/", str(binr) + "/").replace(
+        "/usr/local/bin", str(local))
+    r = subprocess.run(["/bin/sh", "-c", cmd], capture_output=True, text=True,
+                       env={"PATH": str(binr) + ":/usr/bin:/bin",
+                            "HOME": str(tmp_path)}, timeout=120)
+    assert r.returncode != 0, (
+        "the task reported success with no interpreter linked: " + r.stdout)
+    assert "FAILED" in r.stdout, r.stdout
+    assert not (local / "python3-sysible").exists()

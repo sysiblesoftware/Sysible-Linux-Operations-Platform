@@ -1711,6 +1711,9 @@ def generate(provider: str, spec: dict, controller_key: str = "", deploy_key: st
     # would otherwise ship unstamped and read as "generated before the stamp".
     if files.get("main.tf"):
         files["main.tf"] = _tf_header() + files["main.tf"]
+    # Shipped with every project so the pipeline's first step can make the
+    # hosts able to run modules at all. See _BOOTSTRAP_YML.
+    files["bootstrap-python.yml"] = _BOOTSTRAP_YML
     return files
 
 
@@ -1758,6 +1761,105 @@ _SCAFFOLDS = {
     # over time is Sysible Baseline's job now; SLEP scaffolds the things that
     # BUILD a host, not the states that hold it there.
 }
+
+
+# A playbook that makes a host able to run Ansible's own modules, shipped with
+# every infrastructure project so it can be the pipeline's first step.
+#
+# WHY THIS EXISTS AS A PLAYBOOK AND NOT A BUILDING BLOCK. Ansible ships Python
+# modules to the target and ansible-core 2.21 needs Python >= 3.9 there.
+# openSUSE Leap ships /usr/bin/python3 = 3.6, so the IMPLICIT FACT GATHERING
+# fails before the first task of the operator's playbook runs. A task snippet
+# can never fix that -- by the time a task could run, gathering has already
+# failed. It has to be its own play, with gather_facts off.
+#
+# `raw` runs a shell command over SSH and ships no module at all (its action
+# plugin calls _low_level_execute_command), so it works on a host where nothing
+# else does.
+#
+# AND IT MAKES THE FAILURE VISIBLE. The same work is attempted at first boot by
+# cloud-init, where a failure is silent, lands on no screen, and is discovered
+# one playbook run later. Here it is a pipeline step: the package manager's own
+# error goes into the run log, the step goes red, and the run stops.
+#
+# It sets no fact: facts do not survive into the NEXT pipeline step, which is a
+# separate ansible-playbook invocation. It makes the PATH exist instead, which
+# is what each VM's inventory row already points at.
+_BOOTSTRAP_YML = """---
+# Run this as the FIRST step of a pipeline, before any playbook that uses
+# modules. Safe and quick to re-run: on a host that already has a usable
+# interpreter it only re-points the symlink.
+#
+# Ansible needs Python >= 3.9 ON THE TARGET to run its modules. openSUSE Leap
+# ships /usr/bin/python3 = 3.6, so without this every task -- including fact
+# gathering -- fails with:
+#
+#     SyntaxError: future feature annotations is not defined
+#
+# gather_facts: false is REQUIRED here. Gathering is the thing that fails.
+- name: Give every host a Python that Ansible can use
+  hosts: all
+  gather_facts: false
+  become: true
+  tasks:
+    - name: Find a usable Python, installing one if this image has none
+      # ansible.builtin.raw ships no module, so it runs where nothing else can.
+      ansible.builtin.raw: |
+        pick() {
+          for p in /usr/bin/python3.14 /usr/bin/python3.13 /usr/bin/python3.12 \\
+                   /usr/bin/python3.11 /usr/bin/python3.10 /usr/bin/python3.9 \\
+                   /usr/bin/python3; do
+            [ -x "$p" ] || continue
+            "$p" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 9) else 1)' \\
+              >/dev/null 2>&1 || continue
+            echo "$p"; return 0
+          done
+          return 1
+        }
+        p="$(pick)" || p=""
+        if [ -z "$p" ]; then
+          echo "no usable python on this host; installing one"
+          # Output is NOT swallowed: the package manager's own error is the
+          # thing that was missing every time this failed at first boot.
+          if command -v zypper >/dev/null 2>&1; then
+            zypper --non-interactive --gpg-auto-import-keys refresh 2>&1 || true
+            for n in python313 python312 python311; do
+              if zypper --non-interactive install "$n" 2>&1; then
+                echo "INSTALLED $n"; break
+              fi
+            done
+          elif command -v apt-get >/dev/null 2>&1; then
+            apt-get update 2>&1 || true
+            apt-get install -y python3 2>&1 && echo "INSTALLED python3"
+          elif command -v dnf >/dev/null 2>&1; then
+            dnf install -y python3 2>&1 && echo "INSTALLED python3"
+          elif command -v yum >/dev/null 2>&1; then
+            yum install -y python3 2>&1 && echo "INSTALLED python3"
+          fi
+          p="$(pick)" || p=""
+        fi
+        if [ -z "$p" ]; then
+          echo "FAILED: no Python >= 3.9 is available on this host"
+          exit 1
+        fi
+        mkdir -p /usr/local/bin
+        ln -sf "$p" /usr/local/bin/python3-sysible
+        # VERIFY IT, do not assume it. Without this the task reported success
+        # and exited 0 on a host where the link had not been created -- the
+        # exact shape of failure this whole playbook exists to stop being
+        # silent. Found by the test that runs this script for real.
+        if [ ! -e /usr/local/bin/python3-sysible ]; then
+          echo "FAILED: could not create /usr/local/bin/python3-sysible"
+          exit 1
+        fi
+        echo "python3-sysible -> $p"
+      register: slep_bootstrap
+      changed_when: "'INSTALLED' in slep_bootstrap.stdout"
+
+    - name: Say what each host ended up with
+      ansible.builtin.debug:
+        msg: "{{ slep_bootstrap.stdout_lines | default([]) | last }}"
+"""
 
 
 def scaffold(stage: str, project_name: str = "") -> tuple:
