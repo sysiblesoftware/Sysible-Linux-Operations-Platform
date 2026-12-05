@@ -16,8 +16,8 @@ Configuration (env vars, all optional except the token on first run):
   SYSIBLE_POLL_INTERVAL    Seconds between heartbeats/command polls when idle (default 1.5) -
                            a queued command is picked up on the very next poll, so this is
                            the main knob on "how long after I click Run does the agent notice"
-  SYSIBLE_CA_CERT          Path to the controller's TLS cert, copied from its
-                           $BASE/certs/server.crt, for pinned verification
+  SYSIBLE_CA_CERT          Path to the controller's TRUST ANCHOR, copied from its
+                           $BASE/certs/trust.crt, for pinned verification
                            (default /etc/sysible/controller.crt)
 
 The token may also be passed as the first CLI argument, e.g.:
@@ -211,7 +211,8 @@ _CONN_HINTS = (
     ("certificate verify failed",
      "TLS verification failed against the pinned controller cert at {pin}"
      " - the controller's certificate has changed, or does not cover this address. "
-     "Re-copy certs/server.crt from the controller to that path."),
+     "Re-copy certs/trust.crt from the controller to that path (certs/server.crt "
+     "on a controller old enough not to have trust.crt), then restart this agent."),
     ("hostname mismatch",
      "the controller's certificate does not name this address. Dial the controller "
      "by a name/IP its cert covers, or re-issue the cert for it."),
@@ -381,13 +382,31 @@ FB_EXCLUDE = _fb_env("EXCLUDE", ":".join([
 
 # =========================================================
 # TLS
-# The controller's cert is self-signed (LAN-only, no public domain),
-# so verification means pinning that specific cert rather than
-# trusting any CA - or, worse, disabling verification entirely. Copy
-# the controller's $BASE/certs/server.crt to this host once (e.g. via
-# scp, the same one-time step as distributing the enrollment token)
-# and either leave it at the default path below or point
-# SYSIBLE_CA_CERT at wherever it landed.
+# The controller is not on a public domain, so verification means
+# pinning what IT says to pin rather than trusting any CA - or, worse,
+# disabling verification entirely.
+#
+# WHAT TO COPY IS trust.crt, NOT server.crt. backend/tls_manager.py
+# keeps both: server.crt is the leaf the controller serves, trust.crt
+# is "what gets copied out to clients/agents for pinning". On a
+# controller using a local CA they are DIFFERENT -- trust.crt is the
+# CA -- and that difference is the whole point: pin the CA and a leaf
+# rotation stops stranding every agent in the fleet. Pin the leaf and
+# the next rotation breaks them all again, which is what this file
+# used to tell operators to do. Only on a plain self-signed controller
+# are the two the same file, and on one old enough to predate
+# trust.crt, server.crt is the right fallback.
+#
+# backend/agent_bundle.py ships trust.crt and falls back to server.crt, so a
+# bundle-installed agent gets this right -- but only since its TRUST_FILE began
+# deriving from SYSIBLE_CERT_DIR. Before that it resolved to
+# PROJECT_ROOT/certs/trust.crt, which in a container is inside the image while
+# tls_manager writes to the /data volume, so every bundle a containerised
+# controller built silently shipped the LEAF.
+#
+# Copy it once (e.g. via scp, the same one-time step as distributing
+# the enrollment token) and either leave it at the default path below
+# or point SYSIBLE_CA_CERT at wherever it landed.
 # =========================================================
 _CA_CERT_FILE = os.getenv("SYSIBLE_CA_CERT", "/etc/sysible/controller.crt")
 
@@ -399,7 +418,52 @@ _CA_CERT_FILE = os.getenv("SYSIBLE_CA_CERT", "/etc/sysible/controller.crt")
 # An operator who *intends* to rely on the public trust store can opt in explicitly
 # with SYSIBLE_ALLOW_SYSTEM_CA=1.
 _ALLOW_SYSTEM_CA = os.getenv("SYSIBLE_ALLOW_SYSTEM_CA", "0").strip().lower() in ("1", "true", "yes", "on")
-if CONTROLLER.startswith("https://") and os.path.exists(_CA_CERT_FILE):
+def _looks_like_pem_cert(path) -> bool:
+    """Is the pinned file actually a certificate?
+
+    EXISTENCE WAS THE ONLY CHECK, and a file that exists is not a trust anchor.
+    Walked into while helping an operator refresh a stale pin: the suggested
+    command was
+
+        curl -sk .../trust-bundle -H "X-API-Key: $(cat /opt/sysible/api_key.txt)" \
+             -o /tmp/trust.crt
+        sudo install -m 0644 /tmp/trust.crt /etc/sysible/controller.crt
+
+    run on the MANAGED host, where api_key.txt does not exist -- it lives on the
+    controller. cat failed, curl sent an empty key, the controller answered 401,
+    and `-o` wrote the JSON error body to the file. install then copied that over
+    a working trust anchor, and because nothing here looks inside the file the
+    agent went on offering it to OpenSSL as a CA.
+
+    What an operator then sees is a TLS error about the CONTROLLER's certificate,
+    for a file on their own disk that contains {"detail":"Missing or invalid API
+    key"}. The cause is one `head -c 32` away and the agent was not saying it.
+    """
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(8192)
+    except OSError:
+        return False
+    return b"-----BEGIN CERTIFICATE-----" in head
+
+
+if (CONTROLLER.startswith("https://") and os.path.exists(_CA_CERT_FILE)
+        and not _looks_like_pem_cert(_CA_CERT_FILE)):
+    # Fail closed and SAY WHY. Still pointed at the bad path so requests refuses
+    # rather than quietly falling back to the system store, but the operator now
+    # gets the one sentence that identifies the problem instead of a TLS error
+    # about a certificate that was never involved.
+    print(
+        f"[agent] the pinned controller cert at {_CA_CERT_FILE} is not a PEM "
+        "certificate - it contains no '-----BEGIN CERTIFICATE-----' line. "
+        "Something overwrote it (a failed download writes the error body to the "
+        "file). Copy certs/trust.crt from the controller's install directory "
+        "again and check it with `openssl x509 -in <file> -noout -subject` BEFORE "
+        "installing it.",
+        file=sys.stderr,
+    )
+    _VERIFY = _CA_CERT_FILE
+elif CONTROLLER.startswith("https://") and os.path.exists(_CA_CERT_FILE):
     _VERIFY = _CA_CERT_FILE
 elif CONTROLLER.startswith("https://") and _ALLOW_SYSTEM_CA:
     print(
@@ -415,7 +479,7 @@ elif CONTROLLER.startswith("https://"):
     # keeps retrying, so it recovers as soon as the cert is delivered (bundle/scp).
     print(
         f"[agent] no pinned controller cert at {_CA_CERT_FILE} - refusing to connect "
-        "without pinning. Copy the controller's certs/server.crt there (it ships in "
+        "without pinning. Copy the controller's certs/trust.crt there (it ships in "
         "the enrollment bundle) or set SYSIBLE_CA_CERT; set SYSIBLE_ALLOW_SYSTEM_CA=1 "
         "only if you deliberately trust the system CA store."
     )
@@ -2798,7 +2862,11 @@ def main():
                       f"and will not connect without it. The enrollment bundle is "
                       f"supposed to install it: re-download the bundle from the "
                       f"Controller and run ./run_agent.sh again, or copy the "
-                      f"controller's certs/server.crt there yourself.",
+                      f"controller's certs/trust.crt there yourself (certs/"
+                      f"server.crt on a controller old enough not to have "
+                      f"trust.crt). trust.crt is the ANCHOR: on a controller "
+                      f"using a local CA it IS the CA, and pinning the leaf "
+                      f"instead breaks again at the next reissue.",
                       file=sys.stderr)
             else:
                 print(f"[agent] could not start enrollment: {e}", file=sys.stderr)
