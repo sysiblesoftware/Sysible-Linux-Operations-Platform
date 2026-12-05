@@ -87,6 +87,29 @@ case "$1" in
         [ "${FAKE_REPIN_FAIL:-0}" = 1 ] && { echo 'sqlite3.OperationalError' >&2; exit 1; }
         printf '%b\n' "${FAKE_REPIN_OUT:-repinned This host (https://172.16.100.135:9000)\ncount 1}"
         exit 0 ;;
+      *cert_health.pin_verdict*)
+        # Judge the PEM on stdin the way cert_health.pin_verdict does: is it the
+        # served leaf, the CA that signed it, or neither. Computed rather than
+        # canned, so a test cannot assert a verdict the certificates contradict.
+        pin="$(mktemp)"; cat > "$pin"
+        pfp="$(openssl x509 -in "$pin" -noout -fingerprint -sha256 2>/dev/null)" || pfp=""
+        rm -f "$pin"
+        if [ -z "$pfp" ]; then
+          printf 'unreadable\tnot a readable PEM certificate\n'; exit 0
+        fi
+        nfp="$(openssl x509 -in "$FAKE_NEW_PEM" -noout -fingerprint -sha256 2>/dev/null)" || nfp=""
+        if [ -n "$nfp" ] && [ "$pfp" = "$nfp" ]; then
+          printf 'match\tpin matches the certificate the Controller serves\n'; exit 0
+        fi
+        if [ -n "${FAKE_CA_PEM:-}" ]; then
+          cfp="$(openssl x509 -in "$FAKE_CA_PEM" -noout -fingerprint -sha256 2>/dev/null)" || cfp=""
+          if [ -n "$cfp" ] && [ "$pfp" = "$cfp" ]; then
+            printf 'ca\tpins the CA that issued the served certificate, so reissuing the leaf does not require re-pinning\n'
+            exit 0
+          fi
+        fi
+        printf 'stale\tneither is, nor signed, the certificate this Controller serves\n'
+        exit 0 ;;
       *list_controllers*)
         printf '%b\n' "$FAKE_PINS"; exit 0 ;;
     esac
@@ -118,6 +141,26 @@ def _pems():
     return tuple(out)
 
 
+# The agent section only runs when an agent is actually installed here, which
+# _local_agent_here() answers via systemctl. Without this the section is skipped
+# on the test machine and every assertion about it passes vacuously.
+FAKE_SYSTEMCTL = r"""#!/bin/sh
+case "$*" in
+  *is-enabled*sysible-agent*)
+    [ "${FAKE_AGENT_INSTALLED:-1}" = 1 ] || exit 1
+    echo enabled; exit 0 ;;
+esac
+exit 0
+"""
+
+
+def _b64(path):
+    """A pinned certificate as the shell now receives it, from a real PEM."""
+    import base64
+    with open(path, "rb") as fh:
+        return base64.b64encode(fh.read()).decode()
+
+
 @pytest.fixture
 def sandbox(tmp_path):
     bindir = tmp_path / "bin"
@@ -125,6 +168,9 @@ def sandbox(tmp_path):
     p = bindir / "docker"
     p.write_text(FAKE_DOCKER)
     p.chmod(0o755)
+    sc = bindir / "systemctl"
+    sc.write_text(FAKE_SYSTEMCTL)
+    sc.chmod(0o755)
     src = open(CTL, encoding="utf-8").read()
     lib = re.sub(r'^main "\$@"\s*$', "", src, flags=re.M)
     libp = tmp_path / "ctl.lib.sh"
@@ -191,7 +237,7 @@ def test_a_stale_slep_pin_is_found_even_when_the_controller_cert_is_fine(sandbox
     and every import and VM build through it fails verification -- while the
     controller's own cert audits perfectly clean."""
     rc, out, err = run(sandbox, FAKE_REPORT=CLEAN,
-                       FAKE_PINS="Local\thttps://172.16.100.135:9000\tZZ:ZZ")
+                       FAKE_PINS=f"Local\thttps://172.16.100.135:9000\t{_b64(_pems()[1])}")
     assert rc == 1, "a stale SLEP pin is a broken platform"
     both = out + err
     assert "pinned a DIFFERENT certificate" in both
@@ -200,7 +246,7 @@ def test_a_stale_slep_pin_is_found_even_when_the_controller_cert_is_fine(sandbox
 
 def test_a_matching_slep_pin_is_reported_ok(sandbox):
     rc, out, err = run(sandbox, FAKE_REPORT=CLEAN,
-                       FAKE_PINS="Local\thttps://172.16.100.135:9000\tAA:BB")
+                       FAKE_PINS=f"Local\thttps://172.16.100.135:9000\t{_b64(_pems()[0])}")
     assert rc == 0, err
     assert "pin matches" in out
 
@@ -216,7 +262,7 @@ def test_a_slep_with_no_pin_is_not_called_broken(sandbox):
 
 def test_a_stopped_slep_is_skipped_not_reported_as_broken(sandbox):
     rc, out, err = run(sandbox, FAKE_REPORT=CLEAN, FAKE_SLEP_STATE="exited",
-                       FAKE_PINS="Local\thttps://x:9000\tZZ:ZZ")
+                       FAKE_PINS=f"Local\thttps://x:9000\t{_b64(_pems()[1])}")
     assert rc == 0, err
     assert "DIFFERENT certificate" not in out + err
 
@@ -240,7 +286,7 @@ def test_fix_reissues_and_then_repins_slep(sandbox):
     """The whole point. Rotating the cert and stopping there is what left SLEP
     unable to reach the controller it had just 'fixed'."""
     rc, out, err = run(sandbox, "--fix", FAKE_REPORT=BROKEN,
-                       FAKE_PINS="Local\thttps://172.16.100.135:9000\tAA:BB")
+                       FAKE_PINS=f"Local\thttps://172.16.100.135:9000\t{_b64(_pems()[0])}")
     assert rc == 0, err
     log = calls(sandbox)
     assert "cert_health.repair" in log
@@ -256,13 +302,13 @@ def test_fix_repins_slep_even_when_its_pin_matched_before(sandbox):
     """A pin that matched a second ago is stale the instant the cert rotates.
     'Only re-pin what was already wrong' leaves a working SLEP broken."""
     rc, out, err = run(sandbox, "--fix", FAKE_REPORT=CLEAN,
-                       FAKE_PINS="Local\thttps://172.16.100.135:9000\tAA:BB",
+                       FAKE_PINS=f"Local\thttps://172.16.100.135:9000\t{_b64(_pems()[0])}",
                        FAKE_FIX_OUT="fixed\n\n172.16.100.135\n1")
     # Nothing was wrong, so there is nothing to fix and it exits early...
     assert rc == 0
     # ...but when there IS a repair, the re-pin is unconditional:
     rc, out, err = run(sandbox, "--fix", FAKE_REPORT=BROKEN,
-                       FAKE_PINS="Local\thttps://172.16.100.135:9000\tAA:BB")
+                       FAKE_PINS=f"Local\thttps://172.16.100.135:9000\t{_b64(_pems()[0])}")
     assert rc == 0, err
     assert "set_controller_tls_cert" in calls(sandbox)
 
@@ -333,7 +379,7 @@ def test_fix_fails_loudly_when_the_repair_itself_errors(sandbox):
 
 def test_a_failed_repin_warns_but_does_not_hide_the_successful_reissue(sandbox):
     rc, out, err = run(sandbox, "--fix", FAKE_REPORT=BROKEN, FAKE_REPIN_FAIL="1",
-                       FAKE_PINS="Local\thttps://x:9000\tAA:BB")
+                       FAKE_PINS=f"Local\thttps://x:9000\t{_b64(_pems()[0])}")
     assert "reissued" in out
     assert "could not re-pin SLEP" in err
     assert "reconnect" in err, "it must say how to re-pin by hand"
@@ -427,3 +473,93 @@ def test_help_explains_fix_without_touching_anything(sandbox):
     assert rc == 0, err
     assert "--fix" in out and "self-signed" in out.lower()
     assert calls(sandbox) == "", "--help must not call docker"
+
+
+# ------------------------------------------- a CA pin is not a stale pin
+@functools.lru_cache(maxsize=1)
+def _ca_and_leaf():
+    """A real CA and a real leaf signed by it.
+
+    The pin and the served certificate are then DIFFERENT certificates that
+    nonetheless verify -- the state every migrated install is in, and the state
+    the audit used to call broken.
+    """
+    d = tempfile.mkdtemp(prefix="certs-ca-")
+    ca, cak = os.path.join(d, "ca.crt"), os.path.join(d, "ca.key")
+    leaf, leafk = os.path.join(d, "leaf.crt"), os.path.join(d, "leaf.key")
+    csr = os.path.join(d, "leaf.csr")
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                    "-keyout", cak, "-out", ca, "-days", "1",
+                    "-subj", "/CN=Sysible Controller Local CA"],
+                   check=True, capture_output=True, timeout=120)
+    subprocess.run(["openssl", "req", "-new", "-newkey", "rsa:2048", "-nodes",
+                    "-keyout", leafk, "-out", csr, "-subj", "/CN=controller"],
+                   check=True, capture_output=True, timeout=120)
+    subprocess.run(["openssl", "x509", "-req", "-in", csr, "-CA", ca,
+                    "-CAkey", cak, "-out", leaf, "-days", "1"],
+                   check=True, capture_output=True, timeout=120)
+    return ca, leaf
+
+
+def test_a_slep_pinned_to_the_ca_is_not_called_stale(sandbox):
+    """THE REPORTED BUG, end to end through the real bash.
+
+    `--fix` said "SLEP had nothing to re-pin" in the same run whose audit said
+    SLEP had "pinned a DIFFERENT certificate". Both were true of what they
+    measured: the re-pin writes the CA anchor and found it already stored, while
+    the audit compared that anchor's fingerprint with the leaf's. Under a CA
+    those differ by design, so the audit could never be satisfied and the
+    remedy it named could never change anything.
+    """
+    ca, leaf = _ca_and_leaf()
+    rc, out, err = run(sandbox, FAKE_REPORT=CLEAN, FAKE_NEW_PEM=leaf,
+                       FAKE_CA_PEM=ca,
+                       FAKE_PINS=f"Local\thttps://172.16.100.135:9000\t{_b64(ca)}")
+    both = out + err
+    assert "pinned a DIFFERENT certificate" not in both, both
+    assert rc == 0, both
+    assert "consistent across the platform" in out
+
+
+def test_the_controllers_own_agent_pinned_to_the_ca_is_not_called_stale(sandbox):
+    ca, leaf = _ca_and_leaf()
+    pin = sandbox["tmp"] / "controller.crt"
+    pin.write_bytes(open(ca, "rb").read())
+    rc, out, err = run(sandbox, FAKE_REPORT=CLEAN, FAKE_NEW_PEM=leaf,
+                       FAKE_CA_PEM=ca, SYSIBLE_AGENT_PIN=str(pin))
+    both = out + err
+    assert "DIFFERENT certificate" not in both, both
+    assert rc == 0, both
+
+
+def test_a_leftover_pin_file_with_no_agent_is_not_a_failure(sandbox):
+    """Installing the anchor by hand leaves a pin on a host with no agent.
+
+    That is how the reported run came to say "this host has dropped out of its
+    own fleet" about a box with no sysible-agent.service at all.
+    """
+    pin = sandbox["tmp"] / "controller.crt"
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                    "-keyout", str(sandbox["tmp"] / "k2.pem"), "-out", str(pin),
+                    "-days", "1", "-subj", "/CN=unrelated"],
+                   check=True, capture_output=True, timeout=120)
+    rc, out, err = run(sandbox, FAKE_REPORT=CLEAN, SYSIBLE_AGENT_PIN=str(pin),
+                       FAKE_AGENT_INSTALLED="0")
+    both = out + err
+    assert rc == 0, both
+    assert "dropped out of its own" not in both
+    assert "no agent is installed on this host" in out
+
+
+def test_an_unreadable_pin_does_not_abort_the_rest_of_the_audit(sandbox):
+    """`set -euo pipefail` plus a decode in mid-pipeline killed the whole run.
+
+    One unreadable value in SLEP's database would have taken the verdict, the
+    agent section and the summary with it, silently.
+    """
+    rc, out, err = run(sandbox, FAKE_REPORT=CLEAN,
+                       FAKE_PINS="Local\thttps://x:9000\tnot-base64-at-all!!")
+    both = out + err
+    assert "not a readable certificate" in both, both
+    assert "Certificate problems found" in both, \
+        "the audit must still reach its verdict"

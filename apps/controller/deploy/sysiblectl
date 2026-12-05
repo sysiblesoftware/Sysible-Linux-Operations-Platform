@@ -2914,29 +2914,49 @@ for c in db.list_controllers():
 print("count %d" % n)
 '
 
+# What SLEP has pinned, as the PEM itself rather than a fingerprint. It used to
+# return a fingerprint for the shell to compare against the served leaf, and
+# that comparison is wrong under a CA: see cert_health.pin_verdict(), which is
+# what now judges these bytes.
 _SLEP_PINS_PY='
-import hashlib
+import base64
 import sys
 sys.path.insert(0, "/app")
 from backend import db
-try:
-    from cryptography import x509
-    from cryptography.hazmat.primitives import serialization
-except Exception:
-    x509 = None
 for c in db.list_controllers():
     pem = c.get("tls_cert") or ""
-    fp = ""
-    if pem and x509 is not None:
-        try:
-            leaf = x509.load_pem_x509_certificate(pem.encode())
-            raw = leaf.public_bytes(serialization.Encoding.DER)
-            d = hashlib.sha256(raw).hexdigest().upper()
-            fp = ":".join(d[i:i + 2] for i in range(0, len(d), 2))
-        except Exception:
-            fp = "unreadable"
-    print("%s\t%s\t%s" % (c.get("name") or "?", c.get("base_url") or "?", fp))
+    enc = base64.b64encode(pem.encode()).decode() if pem.strip() else ""
+    print("%s\t%s\t%s" % (c.get("name") or "?", c.get("base_url") or "?", enc))
 '
+
+# Judge one pinned PEM (on stdin) against what this Controller serves. Runs in
+# the CONTROLLER container because that is where cert_health lives, so the
+# anchor-vouches-for-leaf rule has exactly one implementation.
+_PIN_VERDICT_PY='
+import sys
+sys.path.insert(0, "/app")
+from backend import cert_health
+v = cert_health.pin_verdict(sys.stdin.read())
+sys.stdout.write("%s\t%s\n" % (v.get("state", ""), v.get("detail", "")))
+'
+
+# Mirrors tls_manager._local_agent_installed(). A readable pin file is NOT
+# evidence that an agent is here: installing the trust anchor by hand leaves one
+# behind on a host that never ran an agent, and the audit then reported a
+# crash-looping agent that does not exist.
+_local_agent_here() {
+  [[ -e /opt/sysible-agent/agent.py ]] && return 0
+  command -v systemctl >/dev/null 2>&1 || return 1
+  systemctl is-enabled "${SYSIBLE_AGENT_SERVICE:-sysible-agent}.service" >/dev/null 2>&1
+}
+
+# state<TAB>detail for a pin, or "" if the check could not run -- which must not
+# become a finding, the rule _cert_fp_file follows.
+_pin_verdict() {
+  local out=""
+  out="$(docker exec -i "$1" python -c "$_PIN_VERDICT_PY" 2>/dev/null)" || out=""
+  printf '%s' "$out" | head -n 1
+}
 
 cmd_certs() {
   local fix=0 a=""
@@ -3003,19 +3023,34 @@ EOF
   if docker inspect "$slepc" >/dev/null 2>&1 \
      && [[ "$(docker inspect -f '{{.State.Status}}' "$slepc" 2>/dev/null)" == "running" ]]; then
     _hdr "SLEP's pinned copy"
-    local pins="" pname="" purl="" pfp=""
+    local pins="" pname="" purl="" pb64="" pem="" v="" vst="" vdet=""
     if pins="$(docker exec "$slepc" python -c "$_SLEP_PINS_PY" 2>/dev/null)" && [[ -n "$pins" ]]; then
-      while IFS=$'\t' read -r pname purl pfp; do
+      while IFS=$'\t' read -r pname purl pb64; do
         [[ -n "$pname" ]] || continue
-        if [[ -z "$pfp" ]]; then
+        if [[ -z "$pb64" ]]; then
           printf '  %s (%s): no pinned certificate — it verifies against the public CA store\n' "$pname" "$purl"
-        elif [[ "$pfp" == "$fp" ]]; then
-          _ok "  $pname ($purl): pin matches the certificate the Controller serves"
-        else
-          _err "  $pname ($purl): pinned a DIFFERENT certificate — SLEP cannot talk to
-    this Controller until it re-pins. Every import and every VM build through it fails."
-          slep_stale=1
+          continue
         fi
+        pem="$(printf '%s' "$pb64" | base64 -d 2>/dev/null)" || pem=""
+        if [[ -z "$pem" ]]; then
+          _warn "  $pname ($purl): the pinned value is not a readable certificate"
+          slep_stale=1
+          continue
+        fi
+        v="$(printf '%s' "$pem" | _pin_verdict "$ctlc")" || v=""
+        vst="${v%%$'\t'*}"; vdet="${v#*$'\t'}"
+        case "$vst" in
+          match|ca)
+            _ok "  $pname ($purl): $vdet" ;;
+          stale)
+            _err "  $pname ($purl): pinned a DIFFERENT certificate — SLEP cannot talk to
+    this Controller until it re-pins. Every import and every VM build through it fails."
+            slep_stale=1 ;;
+          unreadable)
+            _warn "  $pname ($purl): $vdet — not checked" ;;
+          *)
+            printf '  %s (%s): the pin could not be checked\n' "$pname" "$purl" ;;
+        esac
       done <<< "$pins"
     else
       printf '  no Controller connection is configured in SLEP\n'
@@ -3025,15 +3060,25 @@ EOF
   local agent_stale=0
   if [[ -r "$_AGENT_PIN" ]]; then
     _hdr "This host's own agent"
-    local afp=""; afp="$(_cert_fp_file "$_AGENT_PIN" || true)"
-    if [[ -z "$afp" ]]; then
-      printf '  %s exists but could not be read (openssl missing?) — not checked\n' "$_AGENT_PIN"
-    elif [[ "$afp" == "$fp" ]]; then
-      _ok "  pin matches the certificate the Controller serves"
+    if ! _local_agent_here; then
+      printf '  %s exists, but no agent is installed on this host, so nothing reads it.\n' "$_AGENT_PIN"
+      printf '  Left behind by a manual copy; it is not a fault and --fix leaves it alone.\n'
     else
-      _err "  pinned a DIFFERENT certificate — this host has dropped out of its own
+      local av="" avst="" avdet=""
+      av="$(_pin_verdict "$ctlc" < "$_AGENT_PIN")" || av=""
+      avst="${av%%$'\t'*}"; avdet="${av#*$'\t'}"
+      case "$avst" in
+        match|ca)
+          _ok "  $avdet" ;;
+        stale)
+          _err "  pinned a DIFFERENT certificate — this host has dropped out of its own
     fleet and its agent will crash-loop on the TLS name check."
-      agent_stale=1
+          agent_stale=1 ;;
+        unreadable)
+          _warn "  $_AGENT_PIN: $avdet — not checked" ;;
+        *)
+          printf '  %s could not be checked\n' "$_AGENT_PIN" ;;
+      esac
     fi
   fi
 

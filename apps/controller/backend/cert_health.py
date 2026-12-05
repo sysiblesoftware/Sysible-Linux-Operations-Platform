@@ -126,6 +126,95 @@ def served_fingerprint(timeout: float = 2.0) -> str:
         return ""
 
 
+def _vouches_for(anchor, leaf) -> bool:
+    """Did `anchor` actually sign `leaf`?
+
+    Both halves matter, for the reason is_signed_by_local_ca() states: the
+    issuer name says who CLAIMS to have signed it, which anyone can write, and
+    the signature is what makes it true. This is the general form of that
+    function -- it takes the anchor as an argument instead of loading OUR CA, so
+    it also answers for a leaf issued by a real PKI.
+    """
+    if leaf is None or anchor is None:
+        return False
+    if leaf.issuer != anchor.subject:
+        return False
+    try:
+        leaf.verify_directly_issued_by(anchor)
+        return True
+    except AttributeError:    # cryptography < 40; fall through to the manual check
+        pass
+    except Exception:    # noqa: BLE001 - bad signature, wrong key
+        return False
+    try:
+        from cryptography.hazmat.primitives.asymmetric import padding
+        anchor.public_key().verify(
+            leaf.signature, leaf.tbs_certificate_bytes,
+            padding.PKCS1v15(), leaf.signature_hash_algorithm)
+        return True
+    except Exception:    # noqa: BLE001 - bad signature, odd algorithm
+        return False
+
+
+def pin_verdict(pem, leaf_path=None) -> dict:
+    """Can a party holding `pem` as its trust store verify what we serve?
+
+    THIS IS NOT FINGERPRINT EQUALITY, and that distinction is the whole reason
+    the function exists. A pin and a leaf are byte-identical only under the old
+    self-signed scheme. Under a CA the pin is the CA and the leaf is signed by
+    it: two different certificates, two different fingerprints, and a perfectly
+    working fleet. Equality reports every correctly migrated install as broken
+    -- and reports it forever, because the only remedy it offers is a re-pin
+    that writes the same anchor back and then truthfully says there was nothing
+    to do. `sysiblectl certs` said exactly that about SLEP's pin and about the
+    controller's own agent, in the same run that called them both stale.
+
+    Check 3 in report() already asks this question of the anchor we hand to new
+    agents. This is the same question asked of a pin that lives somewhere else,
+    so the two cannot drift apart again.
+
+    Returns {"state", "detail"}, where state is one of:
+      "match"      the pin IS the served leaf -- legacy self-signed, still valid
+      "ca"         the pin signed the served leaf -- the CA case, also valid
+      "stale"      the pin can neither be, nor vouch for, the served leaf
+      "unreadable" the pin is not a parseable certificate
+      "empty"      there is no pin; verification falls to the public CA store
+    """
+    raw = pem.encode() if isinstance(pem, str) else (pem or b"")
+    if not raw.strip():
+        return {"state": "empty", "detail": "no pinned certificate"}
+
+    anchor = None
+    try:
+        from cryptography import x509
+        blocks = tls_manager._split_pem_blocks(raw, "CERTIFICATE")
+        if blocks:
+            anchor = x509.load_pem_x509_certificate(blocks[0])
+    except Exception:    # noqa: BLE001 - truncated, DER, garbage
+        anchor = None
+    if anchor is None:
+        return {"state": "unreadable",
+                "detail": "not a readable PEM certificate"}
+
+    leaf = _leaf(leaf_path or tls_manager.CERT_FILE)
+    if leaf is None:
+        return {"state": "unreadable",
+                "detail": "the Controller's own certificate could not be read, "
+                          "so the pin cannot be judged either way"}
+
+    if tls_manager._sha256_fingerprint(anchor) == \
+            tls_manager._sha256_fingerprint(leaf):
+        return {"state": "match",
+                "detail": "pin matches the certificate the Controller serves"}
+    if _vouches_for(anchor, leaf):
+        return {"state": "ca",
+                "detail": "pins the CA that issued the served certificate, so "
+                          "reissuing the leaf does not require re-pinning"}
+    return {"state": "stale",
+            "detail": "neither is, nor signed, the certificate this Controller "
+                      "serves"}
+
+
 def report(config: dict = None) -> dict:
     """Everything the controller itself can say about its TLS identity.
 
