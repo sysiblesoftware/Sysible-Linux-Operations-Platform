@@ -35,6 +35,7 @@ because they are in other containers and on the host.
 Everything here is read-only except `repair()`.
 """
 
+import os
 from pathlib import Path
 
 from backend import tls_manager
@@ -174,7 +175,10 @@ def pin_verdict(pem, leaf_path=None) -> dict:
     so the two cannot drift apart again.
 
     Returns {"state", "detail"}, where state is one of:
-      "match"      the pin IS the served leaf -- legacy self-signed, still valid
+      "match"      the pin IS the served leaf AND that leaf is self-signed,
+                   so it anchors itself -- the legacy scheme, still valid
+      "leaf"       the pin IS the served leaf but the leaf is CA-ISSUED, so it
+                   cannot anchor itself and every handshake fails
       "ca"         the pin signed the served leaf -- the CA case, also valid
       "stale"      the pin can neither be, nor vouch for, the served leaf
       "unreadable" the pin is not a parseable certificate
@@ -204,8 +208,23 @@ def pin_verdict(pem, leaf_path=None) -> dict:
 
     if tls_manager._sha256_fingerprint(anchor) == \
             tls_manager._sha256_fingerprint(leaf):
-        return {"state": "match",
-                "detail": "pin matches the certificate the Controller serves"}
+        # EQUALITY IS NOT ENOUGH. Only a SELF-SIGNED leaf anchors itself; a cert
+        # vouches for itself exactly when it is self-signed, which is what this
+        # asks. A CA-issued leaf used as a trust store sends OpenSSL looking for
+        # an issuer that is not in the bundle, and it fails with "unable to get
+        # local issuer certificate" -- measured, not assumed, in
+        # test_the_console_can_reach_its_own_backend.py.
+        #
+        # Reporting that as a match would be the dangerous direction of this
+        # bug: a component that CANNOT connect, certified healthy.
+        if _vouches_for(leaf, leaf):
+            return {"state": "match",
+                    "detail": "pin matches the certificate the Controller serves"}
+        return {"state": "leaf",
+                "detail": "pins the served certificate itself, but that "
+                          "certificate is CA-issued and cannot anchor itself -- "
+                          "every handshake fails with \"unable to get local "
+                          "issuer certificate\". Pin the CA (trust.crt)"}
     if _vouches_for(anchor, leaf):
         return {"state": "ca",
                 "detail": "pins the CA that issued the served certificate, so "
@@ -363,7 +382,50 @@ def report(config: dict = None) -> dict:
                       "Controller container -- do not reissue again, which "
                       "would rotate the certificate a second time"})
 
-    # 5. Expiry. A perfectly named cert that has run out fails exactly as hard.
+    # 5. THE PIN THIS BOX USES ON ITSELF.
+    #
+    #    Checks 1-4 ask whether the FLEET can reach this controller. This one
+    #    asks whether the controller's own console can. The BFF on :8800
+    #    verifies every call to the backend against SYSIBLE_CA_CERT, and the
+    #    image shipped that pointing at server.crt -- THE LEAF.
+    #
+    #    That worked only while the leaf was self-signed and therefore its own
+    #    anchor. The migration onto the local CA made it CA-issued, and a
+    #    CA-issued leaf cannot anchor itself: OpenSSL looks for its issuer, does
+    #    not find it in the bundle, and fails with "unable to get local issuer
+    #    certificate". Every page of the console then renders fine and every
+    #    round-trip behind it returns "Controller unreachable."
+    #
+    #    Nothing in this audit looked at that file, so `certs` could report a
+    #    consistent platform while the console could not reach its own backend.
+    client_pin = os.getenv("SYSIBLE_CA_CERT", "")
+    if client_pin:
+        out["client_pin_path"] = client_pin
+        try:
+            pem = Path(client_pin).read_text()
+        except Exception:    # noqa: BLE001 - missing, unreadable, a directory
+            pem = ""
+        out["client_pin"] = pin_verdict(pem)["state"]
+        if out["client_pin"] != "match" and out["client_pin"] != "ca":
+            why = {
+                "empty": "is missing or empty, and the client fails closed "
+                         "rather than silently trusting the public CA store",
+                "unreadable": "is not a readable certificate",
+                "leaf": "is the served certificate itself, which is CA-issued "
+                        "and cannot anchor itself",
+                "stale": "neither is, nor signed, the certificate this "
+                         "Controller serves",
+            }.get(out["client_pin"], "cannot verify this Controller")
+            out["problems"].append({
+                "code": "client_pin",
+                "detail": "this Controller's own console verifies its calls to "
+                          "the backend against %s, which %s. Every page will "
+                          "show \"Controller unreachable.\" Point "
+                          "SYSIBLE_CA_CERT at the TRUST ANCHOR (trust.crt), not "
+                          "the leaf, and restart the container"
+                          % (client_pin, why)})
+
+    # 6. Expiry. A perfectly named cert that has run out fails exactly as hard.
     if meta["is_expired"]:
         out["problems"].append({
             "code": "expired",
@@ -432,7 +494,7 @@ def repair(config: dict = None) -> dict:
 # nothing for any cert to cover, and a controller that has not restarted needs a
 # restart -- another reissue would rotate the cert again and invalidate the pins
 # that are currently correct.
-UNFIXABLE = ("pki", "no_address", "stale_server", "ca_unusable")
+UNFIXABLE = ("pki", "no_address", "stale_server", "ca_unusable", "client_pin")
 
 
 def render(data: dict = None) -> str:

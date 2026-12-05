@@ -99,7 +99,16 @@ case "$1" in
         fi
         nfp="$(openssl x509 -in "$FAKE_NEW_PEM" -noout -fingerprint -sha256 2>/dev/null)" || nfp=""
         if [ -n "$nfp" ] && [ "$pfp" = "$nfp" ]; then
-          printf 'match\tpin matches the certificate the Controller serves\n'; exit 0
+          # Equal is only good enough when the leaf is SELF-SIGNED; a CA-issued
+          # leaf cannot anchor itself.
+          iss="$(openssl x509 -in "$FAKE_NEW_PEM" -noout -issuer 2>/dev/null | sed 's/^issuer=//')"
+          sub="$(openssl x509 -in "$FAKE_NEW_PEM" -noout -subject 2>/dev/null | sed 's/^subject=//')"
+          if [ "$iss" = "$sub" ]; then
+            printf 'match\tpin matches the certificate the Controller serves\n'
+          else
+            printf 'leaf\tpins the served certificate itself, but that certificate is CA-issued and cannot anchor itself\n'
+          fi
+          exit 0
         fi
         if [ -n "${FAKE_CA_PEM:-}" ]; then
           cfp="$(openssl x509 -in "$FAKE_CA_PEM" -noout -fingerprint -sha256 2>/dev/null)" || cfp=""
@@ -563,3 +572,31 @@ def test_an_unreadable_pin_does_not_abort_the_rest_of_the_audit(sandbox):
     assert "not a readable certificate" in both, both
     assert "Certificate problems found" in both, \
         "the audit must still reach its verdict"
+
+
+def test_a_slep_pinned_to_a_ca_issued_leaf_is_reported_broken(sandbox):
+    """The dangerous direction: a pin that CANNOT connect, certified healthy.
+
+    Fingerprint equality called this a match, because the pin really is the
+    served certificate. It still fails every handshake -- a CA-issued leaf
+    cannot anchor itself -- so "the pin IS the leaf" is only acceptable while
+    the leaf is self-signed.
+    """
+    ca, leaf = _ca_and_leaf()
+    rc, out, err = run(sandbox, FAKE_REPORT=CLEAN, FAKE_NEW_PEM=leaf,
+                       FAKE_CA_PEM=ca,
+                       FAKE_PINS=f"Local\thttps://172.16.100.135:9000\t{_b64(leaf)}")
+    both = out + err
+    assert rc == 1, both
+    assert "cannot anchor itself" in both, both
+
+
+def test_the_hosts_own_agent_pinned_to_a_ca_issued_leaf_is_reported_broken(sandbox):
+    ca, leaf = _ca_and_leaf()
+    pin = sandbox["tmp"] / "controller.crt"
+    pin.write_bytes(open(leaf, "rb").read())
+    rc, out, err = run(sandbox, FAKE_REPORT=CLEAN, FAKE_NEW_PEM=leaf,
+                       FAKE_CA_PEM=ca, SYSIBLE_AGENT_PIN=str(pin))
+    both = out + err
+    assert rc == 1, both
+    assert "cannot anchor itself" in both, both

@@ -91,11 +91,38 @@ def test_the_old_equality_test_is_what_produced_the_false_alarm(
 
 # --- the states that remain correct ---------------------------------------
 
-def test_a_legacy_pin_on_the_leaf_itself_still_passes(tmp_path, monkeypatch):
-    """Byte-identical self-signed pins predate the CA and must keep working."""
+def test_a_legacy_pin_on_a_SELF_SIGNED_leaf_still_passes(tmp_path, monkeypatch):
+    """Byte-identical self-signed pins predate the CA and must keep working.
+
+    The certificate has to be genuinely self-signed: reissue_server_cert() now
+    always mints a CA-issued leaf, and pinning THAT is the separate failure
+    below.
+    """
+    import subprocess
+    tls = importlib.import_module("backend.tls_manager")
+    leaf = tmp_path / "server.crt"
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                    "-keyout", str(tmp_path / "server.key"), "-out", str(leaf),
+                    "-days", "1", "-subj", "/CN=controller"],
+                   check=True, capture_output=True, timeout=120)
+    monkeypatch.setattr(tls, "CERT_DIR", tmp_path)
+    monkeypatch.setattr(tls, "CERT_FILE", leaf)
+    v = _verdict(leaf.read_text())
+    assert v["state"] == "match", v
+
+
+def test_pinning_a_CA_ISSUED_leaf_is_not_a_match(tmp_path, monkeypatch):
+    """The dangerous direction of this bug: broken, but certified healthy.
+
+    The pin IS the served certificate, so fingerprint equality said "match".
+    It still fails every handshake, because a CA-issued leaf cannot anchor
+    itself -- measured in test_the_console_can_reach_its_own_backend.py. The
+    Controller's own console was configured exactly this way.
+    """
     _mint(tmp_path, monkeypatch)
     v = _verdict((tmp_path / "server.crt").read_text())
-    assert v["state"] == "match", v
+    assert v["state"] == "leaf", v
+    assert "cannot anchor itself" in v["detail"]
 
 
 def test_a_pin_from_a_different_controller_is_still_stale(

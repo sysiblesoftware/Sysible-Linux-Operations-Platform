@@ -3046,6 +3046,10 @@ EOF
             _err "  $pname ($purl): pinned a DIFFERENT certificate — SLEP cannot talk to
     this Controller until it re-pins. Every import and every VM build through it fails."
             slep_stale=1 ;;
+          leaf)
+            _err "  $pname ($purl): $vdet.
+    SLEP cannot talk to this Controller until it re-pins."
+            slep_stale=1 ;;
           unreadable)
             _warn "  $pname ($purl): $vdet — not checked" ;;
           *)
@@ -3073,6 +3077,10 @@ EOF
         stale)
           _err "  pinned a DIFFERENT certificate — this host has dropped out of its own
     fleet and its agent will crash-loop on the TLS name check."
+          agent_stale=1 ;;
+        leaf)
+          _err "  $avdet.
+    This host has dropped out of its own fleet."
           agent_stale=1 ;;
         unreadable)
           _warn "  $_AGENT_PIN: $avdet — not checked" ;;
