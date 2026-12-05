@@ -586,7 +586,7 @@ def _cloudinit(ssh_user: str, keys: list[str], password: str = "", hashed_passwo
         #
         # `-y` is gone: --non-interactive already answers every prompt, so -y
         # added nothing and a zypper that rejects it fails the whole install.
-        "if command -v zypper >/dev/null 2>&1 && ! command -v python3.11 >/dev/null 2>&1 && ! command -v python3.12 >/dev/null 2>&1 && ! command -v python3.13 >/dev/null 2>&1; then for _p in python313 python312 python311; do echo \"sysible: trying $_p\" >> /var/log/sysible-python.log; if zypper --non-interactive install \"$_p\" >> /var/log/sysible-python.log 2>&1; then echo \"sysible: installed $_p\" >> /var/log/sysible-python.log; break; fi; done; fi || true",
+        "if command -v zypper >/dev/null 2>&1 && ! command -v python3.11 >/dev/null 2>&1 && ! command -v python3.12 >/dev/null 2>&1 && ! command -v python3.13 >/dev/null 2>&1; then _l=/var/log/sysible-python.log; zypper --non-interactive --gpg-auto-import-keys refresh >>$_l 2>&1 || echo \"sysible: refresh failed\" >>$_l; for _try in 1 2 3; do for _p in python313 python312 python311; do echo \"sysible: attempt $_try: zypper install $_p\" >>$_l; if zypper --non-interactive install \"$_p\" >>$_l 2>&1; then echo \"sysible: installed $_p\" >>$_l; break 2; fi; done; echo \"sysible: attempt $_try installed nothing; waiting for network/repos\" >>$_l; zypper lr -u >>$_l 2>&1 || echo \"sysible: no repositories configured\" >>$_l; sleep 10; zypper --non-interactive --gpg-auto-import-keys refresh >>$_l 2>&1 || true; done; fi || true",
         # ONE PREDICTABLE PATH ON EVERY VM, whatever it turned out to have.
         #
         # Asked as "what about installing a specific version of python on all

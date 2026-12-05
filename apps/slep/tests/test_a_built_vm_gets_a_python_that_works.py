@@ -185,3 +185,79 @@ def test_the_field_says_what_blank_now_means():
         help_text = src[i:i + 900]
     assert "python3-sysible" in help_text
     assert "discover" in help_text
+
+
+# --- the install actually retries -------------------------------------------
+#
+# These EXECUTE the generated line against a fake zypper rather than grepping
+# it, because the thing that failed in the field was behaviour, not wording.
+
+def _install_command(ci):
+    return [l for l in ci.splitlines() if "python311" in l][0].strip().lstrip("-").strip().strip('"\'')
+
+
+def _run_install(tmp_path, zypper_script):
+    """Run the real install line with a fake zypper. Returns the log text.
+
+    PATH IS THE SANDBOX ALONE. This machine has a real python3.11, and the
+    line's guard correctly skips when a modern python is already present -- with
+    the inherited PATH the whole block is a no-op and every assertion below
+    passes vacuously. The fake therefore uses only shell builtins and marker
+    files; coreutils are not on this PATH either.
+    """
+    binr = tmp_path / "bin"
+    binr.mkdir(exist_ok=True)
+    (binr / "sleep").write_text("#!/bin/sh\nexit 0\n")
+    (binr / "sleep").chmod(0o755)
+    z = binr / "zypper"
+    z.write_text(zypper_script.replace("@TMP@", str(tmp_path)))
+    z.chmod(0o755)
+    log = tmp_path / "py.log"
+    cmd = _install_command(_cloudinit()).replace(
+        "/var/log/sysible-python.log", str(log))
+    subprocess.run(["/bin/sh", "-c", cmd], env={"PATH": str(binr), "HOME": str(tmp_path)},
+                   timeout=180, capture_output=True, text=True)
+    return log.read_text() if log.exists() else ""
+
+
+ALWAYS_FAILS = '#!/bin/sh\ncase "$*" in *refresh*|*lr*) exit 0;; esac\nexit 104\n'
+ONLY_311 = ('#!/bin/sh\ncase "$*" in *refresh*|*lr*) exit 0;; '
+            '*python311*) exit 0;; esac\nexit 104\n')
+NETWORK_DOWN_AT_FIRST = '''#!/bin/sh
+case "$*" in *refresh*|*lr*) exit 0;; esac
+if   [ ! -e @TMP@/m1 ]; then : > @TMP@/m1
+elif [ ! -e @TMP@/m2 ]; then : > @TMP@/m2
+elif [ ! -e @TMP@/m3 ]; then : > @TMP@/m3
+else
+  case "$*" in *python311*) exit 0;; esac
+  exit 104
+fi
+exit 4
+'''
+
+
+def test_the_sandbox_is_really_exercising_the_install(tmp_path):
+    """Guard the guard: if the block were skipped, every test below is vacuous."""
+    assert "zypper install" in _run_install(tmp_path, ALWAYS_FAILS)
+
+
+def test_it_installs_the_newest_name_the_repos_have(tmp_path):
+    log = _run_install(tmp_path, ONLY_311)
+    assert "sysible: installed python311" in log
+    # ...and stops there rather than grinding through two more attempts.
+    assert "attempt 2" not in log, log
+
+
+def test_it_recovers_when_the_network_is_not_up_at_first_boot(tmp_path):
+    """The whole point of retrying: a NAT/DHCP race must not cost the VM its
+    interpreter for the life of the machine."""
+    log = _run_install(tmp_path, NETWORK_DOWN_AT_FIRST)
+    assert "sysible: installed python311" in log, log
+
+
+def test_a_total_failure_is_recorded_with_the_repo_list(tmp_path):
+    """What was missing in the field: any record at all of why it failed."""
+    log = _run_install(tmp_path, ALWAYS_FAILS)
+    assert "sysible: installed" not in log
+    assert log.count("attempt") >= 3, "it must actually retry"
+    assert "zypper" in log
