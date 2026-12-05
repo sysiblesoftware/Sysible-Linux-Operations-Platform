@@ -1,0 +1,147 @@
+"""An option the run endpoint accepts has to be reachable from the run dialog.
+
+Found while auditing the palette after "make sure that all fields make sense for
+ansible and whatever is missing is taken care of".
+
+build_options() translates the set AAP puts on a job template -- --limit,
+--start-at-task, --tags, --skip-tags, --check, --diff, --force-handlers, -v --
+and validates each one. POST /runs has read all of them from the body for just
+as long. But the ad-hoc Run dialog only ever sent two, limit and start_at_task,
+so the other five were reachable only by saving a job template:
+
+  - A `tags` building block exists in the palette, teaching an operator to tag
+    their tasks. Having tagged them, there was no way to select a tag for an
+    ordinary run.
+  - --check is the dry run. A playbook could not be rehearsed from the console
+    at all, which is the one control you want before touching a fleet.
+  - --force-handlers matters more than it looks: a handler runs at the END of a
+    play, so a playbook that fails after notifying one leaves the service
+    un-restarted, and the re-run does not notify again because the task is
+    already in the desired state.
+
+This is the same shape as the interpreter that could not be set for a plain
+playbook run: the backend was ready, the field was missing, and nothing said so.
+So it is checked rather than remembered -- an option added to the endpoint from
+now on fails here until the dialog can send it.
+
+Run: pytest tests/test_a_run_can_set_every_option_the_backend_takes.py
+"""
+import pathlib
+import re
+
+import pytest
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+APP = ROOT / "backend" / "app.py"
+IDE = ROOT / "frontend_ide" if False else ROOT / "webgui" / "frontend" / "src" / "views" / "Ide.jsx"
+RUNNER = ROOT / "backend" / "runners" / "ansible_runner.py"
+
+# Options that belong to another engine or are set elsewhere in the dialog, so
+# their absence from the Ansible options block is correct rather than a gap.
+NOT_RUN_DIALOG = {
+    "tool",            # terraform/tofu picker, shown for the terraform engine
+    "project_id", "kind", "target", "inventory_id", "credential_id",
+    "extra_vars", "become_password", "name", "playbooks", "steps",
+}
+
+
+def _run_endpoint_body_keys():
+    """Keys POST /runs reads out of the request body."""
+    src = APP.read_text()
+    i = src.index('@app.post("/runs")')
+    # To the next route decorator: the endpoint and the helpers it inlines.
+    j = src.find("\n@app.", i + 10)
+    seg = src[i:j if j > 0 else len(src)]
+    return set(re.findall(r'body\.get\("([a-z_]+)"', seg))
+
+
+# The contract, pinned. Extraction was tried first and is too clever by half:
+# build_options reads tags and skip_tags through a loop variable
+# (`for key, flag in (("tags", "--tags"), ...)`), so a scan for opts.get("...")
+# reported both as dropped. A pinned list says what the dialog owes, and the
+# drift test below fails when the runner grows an option that is not on it.
+OPTIONS = {
+    "limit": "--limit",
+    "start_at_task": "--start-at-task",
+    "tags": "--tags",
+    "skip_tags": "--skip-tags",
+    "check": "--check",
+    "diff": "--diff",
+    "force_handlers": "--force-handlers",
+    "verbosity": "-v",
+    "idempotence": None,       # not a flag: a second pass after the first run
+}
+
+
+def _options_build_options_understands():
+    """Every option name build_options mentions, however it reads it."""
+    src = RUNNER.read_text()
+    i = src.index("def build_options(")
+    j = src.index("\ndef ", i + 10)
+    seg = src[i:j]
+    named = set(re.findall(r'opts\.get\("([a-z_]+)"', seg))
+    # ...plus the ones paired with their flag in a loop tuple.
+    named |= set(re.findall(r'\("([a-z_]+)",\s*"--[a-z-]+"\)', seg))
+    return named
+
+
+def _run_dialog_payload_keys():
+    """Keys the RunModal sends in its POST body."""
+    src = IDE.read_text()
+    i = src.index("export function RunModal")
+    j = src.index("\n// Run several steps", i)
+    seg = src[i:j]
+    k = seg.index("api('runs'")
+    return set(re.findall(r"^\s*([a-z_]+):", seg[k:k + 1200], re.M))
+
+
+def test_build_options_and_the_endpoint_agree():
+    """A guard on the guard: if the endpoint stops forwarding something
+    build_options understands, the flag silently stops working."""
+    missing = _options_build_options_understands() - _run_endpoint_body_keys()
+    assert not missing, (
+        "build_options turns these into ansible-playbook flags, but POST /runs "
+        f"never reads them from the body, so nothing can set them: {sorted(missing)}")
+
+
+def test_the_runner_has_not_grown_an_option_nobody_listed():
+    """Drift, in the direction that matters: a new option in build_options is
+    invisible until something sends it, so it has to be added to OPTIONS -- and
+    then the parametrised test above demands a field for it."""
+    unlisted = sorted(_options_build_options_understands() - set(OPTIONS))
+    assert not unlisted, (
+        "build_options understands options that nothing in this test knows "
+        f"about, so nothing proves they are reachable: {unlisted}")
+
+
+def test_the_run_dialog_can_send_every_ansible_option():
+    """THE GAP. The dialog sent two of nine."""
+    want = set(OPTIONS)
+    got = _run_dialog_payload_keys()
+    missing = sorted(w for w in want - got if w not in NOT_RUN_DIALOG)
+    assert not missing, (
+        "the Run dialog cannot set these, although POST /runs accepts them and "
+        "build_options turns them into flags -- they are reachable only by "
+        f"saving a job template: {missing}")
+
+
+@pytest.mark.parametrize("opt,flag", sorted(OPTIONS.items(), key=lambda kv: kv[0]))
+def test_each_option_is_wired_end_to_end(opt, flag):
+    """Named individually so a failure says which control went missing rather
+    than printing a set."""
+    assert opt in _options_build_options_understands(), f"build_options dropped {opt}"
+    assert opt in _run_endpoint_body_keys(), f"POST /runs no longer reads {opt}"
+    assert opt in _run_dialog_payload_keys(), f"the Run dialog cannot send {opt}"
+    if flag:
+        assert flag in RUNNER.read_text(), f"{flag} is not produced anywhere"
+
+
+def test_the_dialog_offers_the_dry_run_in_words_a_person_recognises():
+    """--check is the control people look for before touching a fleet, and
+    "check mode" is Ansible's word for it, not theirs."""
+    src = IDE.read_text()
+    i = src.index("export function RunModal")
+    seg = src[i:src.index("\n// Run several steps", i)]
+    assert "Dry run" in seg, (
+        "the dry-run checkbox is not labelled as a dry run, so the one control "
+        "worth finding is spelled only as --check")

@@ -1047,6 +1047,21 @@ export function RunModal({ project, currentFile, onClose, onLaunched, initial })
   const [becomePw, setBecomePw] = useState('')   // per-run sudo override
   const [limit, setLimit] = useState(ini.limit || '')          // --limit
   const [startAt, setStartAt] = useState(ini.start_at_task || '')  // --start-at-task
+  // THE REST OF WHAT THE BACKEND ALREADY TAKES. POST /runs has accepted tags,
+  // skip_tags, check, diff, force_handlers and verbosity for as long as
+  // build_options has validated them -- only a saved job template had fields for
+  // them, so an ad-hoc run could not select a tag it had just been taught to
+  // write (there is a `tags` building block), and could not be dry-run at all.
+  const [tags, setTags] = useState(ini.tags || '')
+  const [skipTags, setSkipTags] = useState(ini.skip_tags || '')
+  const [check, setCheck] = useState(!!ini.check)
+  const [diff, setDiff] = useState(!!ini.diff)
+  const [forceHandlers, setForceHandlers] = useState(!!ini.force_handlers)
+  const [verbosity, setVerbosity] = useState(String(ini.verbosity || 0))
+  const [idempotence, setIdempotence] = useState(!!ini.idempotence)
+  const [optsOpen, setOptsOpen] = useState(
+    !!(ini.tags || ini.skip_tags || ini.check || ini.diff || ini.force_handlers
+       || ini.verbosity || ini.idempotence))
   const startTasks = ini.tasks || []           // task names for the start-at dropdown
   const [files, setFiles] = useState([])       // project files → target autocomplete
   // In a project that BUILDS infrastructure the thing to run is Terraform, not a
@@ -1178,6 +1193,54 @@ export function RunModal({ project, currentFile, onClose, onLaunched, initial })
           </Field>
         </div>
       )}
+      {engine === 'ansible' && (
+        <details open={optsOpen} onToggle={(e) => setOptsOpen(e.currentTarget.open)}>
+          <summary style={{ cursor: 'pointer', margin: '6px 0' }}>Run options</summary>
+          <div className="row" style={{ gap: 10 }}>
+            <Field label="Only these tags (→ --tags)">
+              <input value={tags} onChange={(e) => setTags(e.target.value)} placeholder="packages,users" />
+            </Field>
+            <Field label="Skip these tags (→ --skip-tags)">
+              <input value={skipTags} onChange={(e) => setSkipTags(e.target.value)} placeholder="slow" />
+            </Field>
+            <Field label="Verbosity (→ -v)">
+              <select value={verbosity} onChange={(e) => setVerbosity(e.target.value)}>
+                {['0', '1', '2', '3', '4'].map((v) => <option key={v} value={v}>{v === '0' ? 'normal' : '-' + 'v'.repeat(Number(v))}</option>)}
+              </select>
+            </Field>
+          </div>
+          <label className="row" style={{ gap: 6, alignItems: 'center' }}>
+            <input type="checkbox" checked={check} onChange={(e) => setCheck(e.target.checked)} />
+            <span>Dry run — report what would change, change nothing (--check)</span>
+          </label>
+          <label className="row" style={{ gap: 6, alignItems: 'center' }}>
+            <input type="checkbox" checked={diff} onChange={(e) => setDiff(e.target.checked)} />
+            <span>Show the diff for each changed file (--diff)</span>
+          </label>
+          {/* Worth its own line rather than a footnote: a handler only runs at the
+              END of a play, so a playbook that fails after notifying one leaves
+              the service un-restarted -- and the re-run does not notify again,
+              because the task is already in the desired state. */}
+          <label className="row" style={{ gap: 6, alignItems: 'center' }}>
+            <input type="checkbox" checked={forceHandlers} onChange={(e) => setForceHandlers(e.target.checked)} />
+            <span>Run handlers even if the play fails (--force-handlers)</span>
+          </label>
+          {/* Not a flag -- a second pass after the first succeeds, which must
+              report no changes. The server refuses it together with a dry run
+              (a check run changes nothing, so a second pass proves nothing) or
+              with a start-at task (the second pass would skip the very tasks
+              whose idempotence is in question), so those are disabled here
+              rather than left to fail after the run has started. */}
+          <label className="row" style={{ gap: 6, alignItems: 'center' }}>
+            <input type="checkbox" checked={idempotence} disabled={check || !!startAt.trim()}
+              onChange={(e) => setIdempotence(e.target.checked)} />
+            <span className={check || startAt.trim() ? 'faint' : undefined}>
+              Check idempotence — run twice, and require no changes the second time
+              {check ? ' (not with a dry run)' : startAt.trim() ? ' (not with a start-at task)' : ''}
+            </span>
+          </label>
+        </details>
+      )}
       {node}
       <button className="primary" onClick={() => wrap(async () => {
         if (needsInv && !inv) throw new Error('Create and select an inventory first.')
@@ -1188,6 +1251,13 @@ export function RunModal({ project, currentFile, onClose, onLaunched, initial })
           extra_vars: extra, become_password: engine === 'ansible' ? becomePw : '',
           limit: engine === 'ansible' ? limit.trim() : '',
           start_at_task: engine === 'ansible' ? startAt.trim() : '',
+          tags: engine === 'ansible' ? tags.trim() : '',
+          skip_tags: engine === 'ansible' ? skipTags.trim() : '',
+          check: engine === 'ansible' && check,
+          diff: engine === 'ansible' && diff,
+          force_handlers: engine === 'ansible' && forceHandlers,
+          verbosity: engine === 'ansible' ? Number(verbosity) || 0 : 0,
+          idempotence: engine === 'ansible' && idempotence && !check && !startAt.trim(),
           tool: engine === 'terraform' ? tfTool : '',
         } })
         onClose(); onLaunched(d.run_id)
