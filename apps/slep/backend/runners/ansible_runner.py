@@ -326,6 +326,10 @@ def pop_secret_vars(run_id: int) -> dict:
 #
 # Kept as a pure function: it is the part worth testing, and it needs no fleet.
 VERBOSITY_MAX = 4
+# An upper bound, not a recommendation: every fork is a process plus an SSH
+# connection on the control node, so a large value fails as resource errors that
+# read like target faults.
+FORKS_MAX = 100
 # Ansible tag names: identifiers, optionally comma-separated. Deliberately strict
 # — a typo here silently selects NO tasks and the run "succeeds" having done
 # nothing, which is the worst failure shape available.
@@ -385,6 +389,25 @@ def build_options(opts: dict) -> tuple[list[str], list[str], str]:
         if v:
             argv.append("-" + "v" * v)
             notes.append(f"verbosity: -{'v' * v}")
+
+    # --forks: how many hosts Ansible configures at once. Ansible's default is 5
+    # (config/base.yml DEFAULT_FORKS), which is a 1970s-polite number on a fleet
+    # -- eight VMs then roll through in two waves for no reason. AAP puts this on
+    # a job template; it was the one option of that set SLEP did not carry at all.
+    # Bounded because each fork is a forked process with its own SSH connection
+    # on the CONTROL node: set it to 500 on a container with a modest file-handle
+    # limit and the run dies partway through with errors that look like the
+    # targets' fault.
+    forks = opts.get("forks")
+    if forks not in (None, "", 0, "0"):
+        try:
+            f = int(forks)
+        except (TypeError, ValueError):
+            return [], [], f"forks must be a whole number 1-{FORKS_MAX}; got {forks!r}"
+        if not 1 <= f <= FORKS_MAX:
+            return [], [], f"forks must be 1-{FORKS_MAX}; got {f}"
+        argv += ["--forks", str(f)]
+        notes.append(f"forks: {f} hosts at a time")
 
     if opts.get("idempotence"):
         # NOT an argv flag — it is a second pass, run after the first succeeds.

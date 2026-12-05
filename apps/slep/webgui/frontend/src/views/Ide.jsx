@@ -1059,9 +1059,10 @@ export function RunModal({ project, currentFile, onClose, onLaunched, initial })
   const [forceHandlers, setForceHandlers] = useState(!!ini.force_handlers)
   const [verbosity, setVerbosity] = useState(String(ini.verbosity || 0))
   const [idempotence, setIdempotence] = useState(!!ini.idempotence)
+  const [forks, setForks] = useState(String(ini.forks || ''))
   const [optsOpen, setOptsOpen] = useState(
     !!(ini.tags || ini.skip_tags || ini.check || ini.diff || ini.force_handlers
-       || ini.verbosity || ini.idempotence))
+       || ini.verbosity || ini.idempotence || ini.forks))
   const startTasks = ini.tasks || []           // task names for the start-at dropdown
   const [files, setFiles] = useState([])       // project files → target autocomplete
   // In a project that BUILDS infrastructure the thing to run is Terraform, not a
@@ -1203,6 +1204,10 @@ export function RunModal({ project, currentFile, onClose, onLaunched, initial })
             <Field label="Skip these tags (→ --skip-tags)">
               <input value={skipTags} onChange={(e) => setSkipTags(e.target.value)} placeholder="slow" />
             </Field>
+            <Field label="Hosts at a time (→ --forks)">
+              <input value={forks} inputMode="numeric" placeholder="5 (Ansible's default)"
+                onChange={(e) => setForks(e.target.value)} />
+            </Field>
             <Field label="Verbosity (→ -v)">
               <select value={verbosity} onChange={(e) => setVerbosity(e.target.value)}>
                 {['0', '1', '2', '3', '4'].map((v) => <option key={v} value={v}>{v === '0' ? 'normal' : '-' + 'v'.repeat(Number(v))}</option>)}
@@ -1258,6 +1263,7 @@ export function RunModal({ project, currentFile, onClose, onLaunched, initial })
           force_handlers: engine === 'ansible' && forceHandlers,
           verbosity: engine === 'ansible' ? Number(verbosity) || 0 : 0,
           idempotence: engine === 'ansible' && idempotence && !check && !startAt.trim(),
+          forks: engine === 'ansible' ? Number(forks) || 0 : 0,
           tool: engine === 'terraform' ? tfTool : '',
         } })
         onClose(); onLaunched(d.run_id)

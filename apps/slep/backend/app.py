@@ -3080,7 +3080,8 @@ def _dispatch_pipeline(project, steps, actor, stop_on_failure=True):
                 ansible_runner.stash_become(rid, str(s["become_password"]))
             _step_opts = {k: s[k] for k in
                           ("limit", "start_at_task", "tags", "skip_tags", "check",
-                           "diff", "force_handlers", "verbosity", "idempotence")
+                           "diff", "force_handlers", "verbosity", "idempotence",
+                           "forks")
                           if s.get(k)}
             if _step_opts:
                 ansible_runner.stash_opts(rid, _step_opts)
@@ -3784,6 +3785,7 @@ def launch_run(request: Request, body: dict = Body(...), user: str = Depends(cur
                                "diff": bool(body.get("diff")),
                                "force_handlers": bool(body.get("force_handlers")),
                                "verbosity": body.get("verbosity") or 0,
+                               "forks": body.get("forks") or 0,
                                "idempotence": bool(body.get("idempotence")),
                            })
     return {"status": "launched", "run_id": run_id}

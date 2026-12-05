@@ -70,6 +70,7 @@ OPTIONS = {
     "force_handlers": "--force-handlers",
     "verbosity": "-v",
     "idempotence": None,       # not a flag: a second pass after the first run
+    "forks": "--forks",
 }
 
 
@@ -115,7 +116,7 @@ def test_the_runner_has_not_grown_an_option_nobody_listed():
 
 
 def test_the_run_dialog_can_send_every_ansible_option():
-    """THE GAP. The dialog sent two of nine."""
+    """THE GAP. The dialog sent two of ten."""
     want = set(OPTIONS)
     got = _run_dialog_payload_keys()
     missing = sorted(w for w in want - got if w not in NOT_RUN_DIALOG)
@@ -145,3 +146,36 @@ def test_the_dialog_offers_the_dry_run_in_words_a_person_recognises():
     assert "Dry run" in seg, (
         "the dry-run checkbox is not labelled as a dry run, so the one control "
         "worth finding is spelled only as --check")
+
+
+# "0" is deliberately NOT here. The dialog sends Number('') || 0 for an empty
+# box, so zero has to mean "do not pass the flag" -- treating it as an error
+# would refuse the default state of the field. Covered below instead.
+@pytest.mark.parametrize("bad", ["-1", "101", "abc", "5.5"])
+def test_forks_refuses_a_value_that_would_fail_mid_run(bad):
+    """Every fork is a process and an SSH connection on the CONTROL node, so an
+    unbounded value does not fail cleanly -- it dies partway through with
+    resource errors that read like the targets' fault. Refuse it before the run
+    starts, where the message can say what is wrong."""
+    from backend.runners.ansible_runner import build_options
+    argv, notes, err = build_options({"forks": bad})
+    assert err, f"forks={bad!r} was accepted"
+    assert argv == [] and notes == [], "a refused option still produced argv"
+
+
+@pytest.mark.parametrize("good,expect", [(1, "1"), (20, "20"), (100, "100")])
+def test_forks_passes_a_sane_value_through(good, expect):
+    from backend.runners.ansible_runner import build_options
+    argv, notes, err = build_options({"forks": good})
+    assert not err, err
+    assert argv == ["--forks", expect], argv
+    assert any("at a time" in n for n in notes), notes
+
+
+def test_an_unset_forks_leaves_ansibles_own_default_alone():
+    """Empty means 'do not pass the flag', not 'pass zero'. Ansible's default is
+    5 and a run that does not mention forks must keep it."""
+    from backend.runners.ansible_runner import build_options
+    for empty in (None, "", 0, "0"):
+        argv, _, err = build_options({"forks": empty})
+        assert not err and "--forks" not in argv, (empty, argv, err)
