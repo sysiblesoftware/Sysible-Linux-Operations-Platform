@@ -71,6 +71,10 @@ OPTIONS = {
     "verbosity": "-v",
     "idempotence": None,       # not a flag: a second pass after the first run
     "forks": "--forks",
+    # Not a flag: it goes out as `-e ansible_python_interpreter=...`, because an
+    # extra var is the only place that outranks the inventory -- which is what
+    # makes it a run-level override instead of a fourth competing setting.
+    "python_interpreter": None,
 }
 
 

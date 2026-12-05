@@ -336,6 +336,12 @@ FORKS_MAX = 100
 _TAGS_RE = re.compile(r"\A[A-Za-z0-9_.:@+-]+(?:\s*,\s*[A-Za-z0-9_.:@+-]+)*\Z")
 
 
+# A path, and nothing that could be read as anything else. The value never
+# touches a shell -- it is one argv element -- so this is about catching a
+# mistake early, the same reason _TAGS_RE exists.
+_INTERP_RE = re.compile(r"\A/?[A-Za-z0-9_.\-]+(?:/[A-Za-z0-9_.\-]+)*\Z")
+
+
 def build_options(opts: dict) -> tuple[list[str], list[str], str]:
     """(argv, notes-for-the-log, error). A non-empty error refuses the run.
 
@@ -408,6 +414,29 @@ def build_options(opts: dict) -> tuple[list[str], list[str], str]:
             return [], [], f"forks must be 1-{FORKS_MAX}; got {f}"
         argv += ["--forks", str(f)]
         notes.append(f"forks: {f} hosts at a time")
+
+    # --- ansible_python_interpreter, for THIS RUN -------------------------
+    #
+    # The interpreter could be said per built VM ("Python for Ansible"), per host
+    # (the Vars cell) and per group (Group variables) -- everywhere except at the
+    # moment you press Run. So trying a different Python meant editing the
+    # inventory, running, and editing it back, and the edit outlived the
+    # experiment if you forgot.
+    #
+    # It goes out as an EXTRA VAR, which is the highest-precedence place Ansible
+    # takes a variable from. That is what makes this a run-level override rather
+    # than a fourth thing competing with the other three: whatever the inventory
+    # says, this wins, for this run only, and nothing is left behind afterwards.
+    interp = str(opts.get("python_interpreter") or "").strip()
+    if interp:
+        why = keydist.explain_bad_interpreter(interp)
+        if why:
+            return [], [], why
+        if not _INTERP_RE.match(interp):
+            return [], [], ("the Python interpreter must be a path "
+                            "(letters, digits, _ . / -); got %r" % interp)
+        argv += ["-e", "ansible_python_interpreter=" + interp]
+        notes.append(f"python interpreter for this run: {interp}")
 
     if opts.get("idempotence"):
         # NOT an argv flag — it is a second pass, run after the first succeeds.
@@ -988,7 +1017,6 @@ def launch(run_id: int) -> None:
             if opt_err:
                 emit(f"!! {opt_err}")
                 raise RuntimeError(opt_err)
-            cmd += opt_argv
             for note in opt_notes:
                 emit(f"-- {note}")
             # Extra vars go through a 0600 @file, not `-e k=v` on argv — a value the
@@ -1052,6 +1080,14 @@ def launch(run_id: int) -> None:
                 finally:
                     os.close(fd)
                 cmd += ["-e", "@" + str(bfile)]
+
+            # LAST, deliberately. Among extra vars Ansible takes the last one
+            # given, and opt_argv carries the run's own
+            # `-e ansible_python_interpreter=...`. Added before the files above,
+            # a stale value in the Variables box would silently outrank the field
+            # the operator just filled in. Every other flag here is
+            # position-independent.
+            cmd += opt_argv
 
             env = dict(os.environ)
             # The project's ansible.cfg (edited via the console's "Ansible Config"

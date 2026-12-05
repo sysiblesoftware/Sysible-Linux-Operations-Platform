@@ -1060,9 +1060,10 @@ export function RunModal({ project, currentFile, onClose, onLaunched, initial })
   const [verbosity, setVerbosity] = useState(String(ini.verbosity || 0))
   const [idempotence, setIdempotence] = useState(!!ini.idempotence)
   const [forks, setForks] = useState(String(ini.forks || ''))
+  const [pyInterp, setPyInterp] = useState(ini.python_interpreter || '')
   const [optsOpen, setOptsOpen] = useState(
     !!(ini.tags || ini.skip_tags || ini.check || ini.diff || ini.force_handlers
-       || ini.verbosity || ini.idempotence || ini.forks))
+       || ini.verbosity || ini.idempotence || ini.forks || ini.python_interpreter))
   const startTasks = ini.tasks || []           // task names for the start-at dropdown
   const [files, setFiles] = useState([])       // project files → target autocomplete
   // In a project that BUILDS infrastructure the thing to run is Terraform, not a
@@ -1208,6 +1209,19 @@ export function RunModal({ project, currentFile, onClose, onLaunched, initial })
               <input value={forks} inputMode="numeric" placeholder="5 (Ansible's default)"
                 onChange={(e) => setForks(e.target.value)} />
             </Field>
+            {/* Sent as an extra var, which outranks the inventory -- so this is a
+                run-level override, not a fourth place competing with the host's
+                Vars cell, Group variables and Build infrastructure. Nothing is
+                left behind when the run ends. */}
+            <Field label="Python on the targets (this run only)">
+              <input value={pyInterp} onChange={(e) => setPyInterp(e.target.value)}
+                placeholder="empty = let Ansible pick the newest"
+                title={'Overrides ansible_python_interpreter for this run only. '
+                  + 'Leave empty unless Ansible picks a Python too old to run its '
+                  + 'own modules. On a VM SLEP built, /usr/local/bin/python3-sysible '
+                  + 'is a symlink SLEP creates at first boot pointing at the newest '
+                  + 'python3 that image has.'} />
+            </Field>
             <Field label="Verbosity (→ -v)">
               <select value={verbosity} onChange={(e) => setVerbosity(e.target.value)}>
                 {['0', '1', '2', '3', '4'].map((v) => <option key={v} value={v}>{v === '0' ? 'normal' : '-' + 'v'.repeat(Number(v))}</option>)}
@@ -1264,6 +1278,7 @@ export function RunModal({ project, currentFile, onClose, onLaunched, initial })
           verbosity: engine === 'ansible' ? Number(verbosity) || 0 : 0,
           idempotence: engine === 'ansible' && idempotence && !check && !startAt.trim(),
           forks: engine === 'ansible' ? Number(forks) || 0 : 0,
+          python_interpreter: engine === 'ansible' ? pyInterp.trim() : '',
           tool: engine === 'terraform' ? tfTool : '',
         } })
         onClose(); onLaunched(d.run_id)
