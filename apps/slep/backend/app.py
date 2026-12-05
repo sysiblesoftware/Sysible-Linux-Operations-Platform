@@ -5911,6 +5911,32 @@ def infra_create(request: Request, body: dict = Body(...), user: str = Depends(r
                 detail=f"No secret called '{pw_ref}' could be read, so the login "
                        f"password would be empty and password SSH would be off. "
                        f"Add it under Secrets, or type the password itself.")
+    # A REGENERATE MUST NOT SILENTLY DROP THE LOGIN PASSWORD.
+    #
+    # options_json deliberately never stores ssh_password (see where it is
+    # written below), so the Edit form comes back with that box EMPTY. A
+    # regenerate then generated cloud-init with `lock_passwd: true`,
+    # `ssh_pwauth: false` and no chpasswd line at all -- the VMs were rebuilt
+    # with no console login, nothing said so, and the first anyone knew was the
+    # login prompt. Reported straight after a destroy-and-recreate: "The
+    # passwords ... aren't working for any of the VMs."
+    #
+    # SLEP HAS THE PASSWORD. It is kept encrypted, and/or as a Vault reference,
+    # precisely so Fix SSH and the reachability check can log in later. Reuse it
+    # when the operator typed no new one, which is what "regenerate this spec"
+    # plainly means -- the alternative is that re-running a wizard quietly
+    # changes the security posture of every machine it rebuilds.
+    #
+    # AFTER the resolution above, never before: _resolve_secret_ref also accepts
+    # a BARE NAME, so a literal password that happened to match a secret's name
+    # would be swapped for that secret's value on the way through.
+    if not str(options.get("ssh_password") or "").strip() and body.get("project_id"):
+        _kept_pid = int(body["project_id"])
+        _kept_pw = _infra_login_password(db.get_infra(_kept_pid) or {},
+                                         _infra_secret_org_ids(_kept_pid))
+        if _kept_pw:
+            options = dict(options)
+            options["ssh_password"] = _kept_pw
     try:
         files = infra.generate(provider, options, controller_key,
                                deploy_key=deploy_key, managed_key=managed_key)
