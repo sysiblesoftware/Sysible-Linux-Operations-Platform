@@ -392,6 +392,67 @@ _FALLBACK_DEFAULT = ["python3.14", "python3.13", "python3.12", "python3.11",
 _SAFE_CAND = re.compile(r"[A-Za-z0-9_./-]+")
 
 
+_PY_IN_PATH = re.compile(r"python(\d+)(?:\.(\d+))?$")
+
+
+def interpreter_floor() -> tuple:
+    """The oldest Python the INSTALLED ansible-core will run a module on.
+
+    Read off the same INTERPRETER_PYTHON_FALLBACK list interpreter_candidates()
+    walks, and for the same reason: the floor is version-specific -- 2.16 went
+    down to python3.6, 2.21 stops at python3.9 -- so a hardcoded copy would
+    quietly disagree with the ansible actually running the playbooks.
+    """
+    vers = []
+    for cand in interpreter_candidates():
+        m = _PY_IN_PATH.search(cand)
+        if m and m.group(2) is not None:
+            vers.append((int(m.group(1)), int(m.group(2))))
+    return min(vers) if vers else (3, 7)
+
+
+def explain_bad_interpreter(path) -> str:
+    """"" if `path` can run Ansible's modules, else one line saying why not.
+
+    THE FIELD DOCUMENTED THIS FAILURE AND THEN ACCEPTED IT. "Python for Ansible"
+    exists because openSUSE Leap's /usr/bin/python3 is 3.6, and its own help text
+    names the exact SyntaxError that causes -- yet typing /usr/bin/python3.6 into
+    it was allowed, and produced that error on every task of every run, buried
+    several hundred characters deep in a JSON blob.
+
+    Only a path that NAMES a version can be judged here. /usr/bin/python3 and
+    /usr/local/bin/python3-sysible could be any version, and what is actually on
+    the host is the readiness check's question, not a form's.
+    """
+    p = str(path or "").strip()
+    if not p:
+        return ""
+    m = _PY_IN_PATH.search(p)
+    if not m:
+        return ""
+    major, minor = int(m.group(1)), m.group(2)
+    if major >= 3 and minor is None:
+        return ""                     # "python3" -- could be anything
+    got = (major, int(minor or 0))
+    floor = interpreter_floor()
+    if got >= floor:
+        return ""
+    # "python2" carries no minor; printing it as 2.0 names a version that does
+    # not exist on the host and makes the message look wrong to the person it
+    # is trying to help.
+    shown = "%d.%d" % got if minor is not None else str(major)
+    why = "Python %s cannot run this Ansible's modules" % shown
+    if got < (3, 7):
+        why += (": every module starts with `from __future__ import annotations`, "
+                "which needs 3.7+, so each task dies with \"SyntaxError: future "
+                "feature annotations is not defined\" before it runs")
+    else:
+        why += " -- the installed ansible-core goes no lower than %d.%d" % floor
+    return (why + ". Leave the interpreter empty to let Ansible pick the newest "
+            "Python on the host, or name one the host has -- on a VM SLEP built, "
+            "/usr/local/bin/python3-sysible.")
+
+
 def interpreter_candidates() -> list:
     """What Ansible would try, newest first — read from the INSTALLED ansible-core.
 

@@ -2143,6 +2143,13 @@ def _sanitize_host_vars(variables) -> dict:
             raise HTTPException(status_code=400, detail="ansible_user must be a plain username (letters, digits, . _ -).")
         if ks == "ansible_host" and vs and not _valid_host(vs):
             raise HTTPException(status_code=400, detail="ansible_host must be a hostname or IP.")
+        if ks == "ansible_python_interpreter" and vs:
+            # Refuse a version that cannot run a module at all. Accepting it
+            # meant the run failed on EVERY task, with the reason four levels
+            # down inside module_stdout.
+            why = keydist.explain_bad_interpreter(vs)
+            if why:
+                raise HTTPException(status_code=400, detail=why)
         out[ks] = v
     return out
 
@@ -5967,6 +5974,13 @@ def infra_create(request: Request, body: dict = Body(...), user: str = Depends(r
                      str(options.get("ssh_user", "")), _controller_group(options),
                      inventory_id=inv_target, bastion=hv_bastion)
     # Persist the wizard options (minus the secret) so an Edit can pre-fill + regenerate.
+    # Same rule as the inventory editors, read through the same function that
+    # decides which VM gets which interpreter -- so the form cannot accept a
+    # value the run is guaranteed to die on.
+    for _interp in infra.python_interpreters(options or {}).values():
+        _why = keydist.explain_bad_interpreter(_interp)
+        if _why:
+            raise HTTPException(status_code=400, detail=_why)
     _opts_store = {k: v for k, v in (options or {}).items() if k != "ssh_password"}
     db.set_infra_options(pid, json.dumps(_opts_store))
     if pw_ref:
