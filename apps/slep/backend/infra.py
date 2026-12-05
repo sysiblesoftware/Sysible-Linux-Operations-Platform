@@ -95,13 +95,14 @@ _PY_INTERPRETER = {
     "key": "python_interpreter",
     "label": "Ansible Python interpreter (optional)",
     "type": "text", "default": "",
-    "help": "Leave empty unless Ansible fails on this image with "
-            "'future feature annotations is not defined' -- that means its "
-            "/usr/bin/python3 is older than 3.7. openSUSE Leap is the one that "
-            "does: for it use /usr/local/bin/python3-sysible, which SLEP points "
-            "at whichever modern python it installed on the VM at first boot -- "
-            "naming a version instead means guessing which one that was. "
-            "Written as ansible_python_interpreter on every VM this group makes.",
+    "help": "Leave empty and these VMs get /usr/local/bin/python3-sysible, "
+            "which SLEP links at first boot to whichever Python >= 3.9 the "
+            "image turned out to have -- correct on every image without naming "
+            "a version, and the reason openSUSE Leap (whose /usr/bin/python3 is "
+            "3.6) no longer needs anything typed here. Give a path to override "
+            "it, or the word 'discover' to use Ansible's own interpreter "
+            "discovery instead. Written as ansible_python_interpreter on every "
+            "VM this group makes.",
 }
 _SSH_USER = {"key": "ssh_user", "label": "Login user", "type": "text", "default": "ubuntu"}
 _SSH_KEY = {"key": "ssh_public_key", "label": "Deploy SSH public key (for SLEP access)",
@@ -577,7 +578,15 @@ def _cloudinit(ssh_user: str, keys: list[str], password: str = "", hashed_passwo
         # working across Leap releases as the package name moves on. zypper-only:
         # these names do not exist elsewhere, and the other images already ship a
         # modern interpreter.
-        "if command -v zypper >/dev/null 2>&1 && ! command -v python3.11 >/dev/null 2>&1 && ! command -v python3.12 >/dev/null 2>&1 && ! command -v python3.13 >/dev/null 2>&1; then for _p in python313 python312 python311; do zypper --non-interactive install -y \"$_p\" >/dev/null 2>&1 && break; done; fi || true",
+        # `>/dev/null 2>&1` USED TO HIDE THIS ENTIRELY, and this is the one step
+        # whose failure breaks every later Ansible run on the VM. It did fail in
+        # the field -- two Leap VMs came up with python3-sysible pointing at 3.6
+        # -- and nothing anywhere recorded why. The output now goes to the
+        # cloud-init log and to a file the readiness check can read.
+        #
+        # `-y` is gone: --non-interactive already answers every prompt, so -y
+        # added nothing and a zypper that rejects it fails the whole install.
+        "if command -v zypper >/dev/null 2>&1 && ! command -v python3.11 >/dev/null 2>&1 && ! command -v python3.12 >/dev/null 2>&1 && ! command -v python3.13 >/dev/null 2>&1; then for _p in python313 python312 python311; do echo \"sysible: trying $_p\" >> /var/log/sysible-python.log; if zypper --non-interactive install \"$_p\" >> /var/log/sysible-python.log 2>&1; then echo \"sysible: installed $_p\" >> /var/log/sysible-python.log; break; fi; done; fi || true",
         # ONE PREDICTABLE PATH ON EVERY VM, whatever it turned out to have.
         #
         # Asked as "what about installing a specific version of python on all
@@ -609,7 +618,26 @@ def _cloudinit(ssh_user: str, keys: list[str], password: str = "", hashed_passwo
         # /usr/local/bin, never /usr/bin/python3: the system python on SUSE is
         # 3.6 and zypper runs on it, so repointing it would break the package
         # manager of every VM this platform builds.
-        "mkdir -p /usr/local/bin; for _p in /usr/bin/python3.14 /usr/bin/python3.13 /usr/bin/python3.12 /usr/bin/python3.11 /usr/bin/python3.10 /usr/bin/python3.9 /usr/bin/python3.8 /usr/bin/python3; do [ -x \"$_p\" ] && ln -sf \"$_p\" /usr/local/bin/python3-sysible && break; done || true",
+        # THE LINK IS ONLY MADE IF THE INTERPRETER CAN ACTUALLY RUN A MODULE.
+        #
+        # It used to fall through to plain /usr/bin/python3 and link whatever was
+        # there. On Leap that is 3.6, so when the install above failed the link
+        # was created pointing at the exact interpreter it exists to avoid --
+        # a name that looks right, resolving to one that cannot parse a module.
+        # Reported from the field: suse-lab-1 and -2 failed on
+        # "SyntaxError: future feature annotations is not defined" WITH the
+        # variable correctly set to this path.
+        #
+        # So ask the interpreter its own version instead of trusting the
+        # filename, and make no link at all when none qualifies. A missing link
+        # fails as "The module interpreter ... was not found", which is true,
+        # names the file, and already has its own help text in the run log --
+        # instead of a SyntaxError that reads like the playbook's fault.
+        #
+        # 3.9 is ansible-core 2.21's floor (keydist.interpreter_floor reads the
+        # same number off the installed ansible). 3.7 would merely parse.
+        "mkdir -p /usr/local/bin; rm -f /usr/local/bin/python3-sysible; for _p in /usr/bin/python3.14 /usr/bin/python3.13 /usr/bin/python3.12 /usr/bin/python3.11 /usr/bin/python3.10 /usr/bin/python3.9 /usr/bin/python3; do [ -x \"$_p\" ] || continue; \"$_p\" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 9) else 1)' >/dev/null 2>&1 || continue; ln -sf \"$_p\" /usr/local/bin/python3-sysible; echo \"sysible: python3-sysible -> $_p\" >> /var/log/sysible-python.log; break; done || true",
+        "[ -e /usr/local/bin/python3-sysible ] || echo 'sysible: NO python >= 3.9 on this image; Ansible cannot run its modules here' >> /var/log/sysible-python.log",
         # Map 127.0.1.1 to whatever hostname the VM actually booted with (set per-VM
         # via the cloud-init meta-data local-hostname, e.g. 'sysible') so sudo and
         # name resolution don't warn about an unresolvable host. Uses the runtime
@@ -1737,6 +1765,27 @@ def scaffold(stage: str, project_name: str = "") -> tuple:
         raise ValueError(f"unknown stage '{stage}'")
     fname, render = entry
     return fname, render(project_name)
+
+
+# The path the cloud-init above links on every VM SLEP builds, and the DEFAULT
+# for those VMs' inventory rows.
+#
+# Asked for as "I can only put the environment variables into the inventory
+# after the VMs have been created so I can't put it in during the build phase.
+# Can we default to python3-sysible so we don't hit a problem?" -- which is
+# right: the field was optional, the operator had to know openSUSE needed it,
+# and the one image that needs it is the one where getting it wrong fails every
+# task of every run.
+#
+# Safe to default ONLY because the link is now made solely when the interpreter
+# it points at can actually run a module. While it fell back to /usr/bin/python3
+# this default would have GUARANTEED the 3.6 failure on Leap instead of risking
+# it.
+SYSIBLE_PYTHON = "/usr/local/bin/python3-sysible"
+
+# The opt-out, for an operator who wants Ansible's own discovery instead. Stored
+# like any other value and recognised at import; it never reaches an inventory.
+INTERPRETER_DISCOVER = "discover"
 
 
 def python_interpreters(spec) -> dict:

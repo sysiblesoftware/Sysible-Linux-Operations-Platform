@@ -357,18 +357,42 @@ def test_the_stable_path_is_made_on_every_image_not_just_suse():
     ci = _cloudinit_text()
     line = [l for l in ci.splitlines() if "python3-sysible" in l][0]
     # Newest first, so the link prefers the best interpreter the image has.
-    for v in ("3.14", "3.13", "3.12", "3.11", "3.10", "3.9", "3.8"):
+    #
+    # IT STOPS AT 3.9, which is ansible-core 2.21's floor (the same number
+    # keydist.interpreter_floor reads off the installed ansible). 3.8 was in
+    # this list and has been removed: linking one is the same defect in a
+    # subtler form -- a stable name resolving to an interpreter ansible will
+    # not run a module on.
+    for v in ("3.14", "3.13", "3.12", "3.11", "3.10", "3.9"):
         assert f"/usr/bin/python{v}" in line, f"{v} is not considered: {line}"
-    assert line.index("/usr/bin/python3.14") < line.index("/usr/bin/python3.8"), \
+    assert "/usr/bin/python3.8" not in line, \
+        "3.8 cannot run ansible-core 2.21's modules; a link to it is the bug"
+    assert line.index("/usr/bin/python3.14") < line.index("/usr/bin/python3.9"), \
         "the search is not newest-first"
 
 
-def test_it_always_leaves_a_link_even_with_no_versioned_binary():
-    """Plain python3 is the last resort, so the path an operator is told to use
-    exists on every VM rather than only the lucky ones."""
+def test_a_plain_python3_is_the_last_candidate_but_not_an_unconditional_one():
+    """THIS TEST USED TO ASSERT THE OPPOSITE, and the opposite was the bug.
+
+    It read "plain python3 is the last resort, so the path an operator is told
+    to use exists on every VM rather than only the lucky ones" -- and that is
+    how suse-lab-1 and -2 came to have python3-sysible pointing at Leap's 3.6.
+    A link that exists but cannot run a module is worse than no link: it is a
+    name that looks right, and it fails as a SyntaxError that reads like the
+    playbook's fault instead of as a missing interpreter.
+
+    /usr/bin/python3 is still the last candidate -- on Ubuntu, Arch and Rocky it
+    IS modern and should be used -- but it is now accepted only if it reports a
+    version ansible can use. When nothing qualifies there is deliberately no
+    link.
+    """
     line = [l for l in _cloudinit_text().splitlines() if "python3-sysible" in l][0]
     tail = line.split("for _p in", 1)[1].split(";", 1)[0]
     assert tail.strip().split()[-1] == "/usr/bin/python3", tail
+    assert "version_info" in line, \
+        "every candidate, python3 included, must be asked its own version"
+    assert "continue" in line, \
+        "a candidate that is too old must be skipped, not linked"
 
 
 def test_the_target_directory_is_created_first():

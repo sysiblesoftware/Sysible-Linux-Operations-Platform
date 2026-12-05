@@ -6100,10 +6100,17 @@ def _build_infra_inventory(project, meta, target_inventory_id=None):
         if not nm or not ip:
             continue
         hvars = {"ansible_user": huser}
+        # The group's "Python for Ansible" if it set one, else SLEP's own path.
+        # `discover` means the operator explicitly wants Ansible's discovery, so
+        # nothing is written. for/else: the default applies only when no group
+        # prefix matched this VM at all.
         for prefix, interp in wanted.items():
             if nm == prefix or nm.startswith(prefix + "-"):
-                hvars["ansible_python_interpreter"] = interp
+                if interp != infra.INTERPRETER_DISCOVER:
+                    hvars["ansible_python_interpreter"] = interp
                 break
+        else:
+            hvars["ansible_python_interpreter"] = infra.SYSIBLE_PYTHON
         db.upsert_host(iid, nm, ip, groups=group, variables=hvars, source="infra")
         n += 1
     return iid, db.get_inventory(iid)["name"], n
