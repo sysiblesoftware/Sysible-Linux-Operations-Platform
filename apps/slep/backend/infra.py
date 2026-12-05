@@ -544,6 +544,8 @@ def _cloudinit(ssh_user: str, keys: list[str], password: str = "", hashed_passwo
         f"chmod 700 /home/{ssh_user}/.ssh; chmod 600 /home/{ssh_user}/.ssh/authorized_keys",
         f"printf '%s\\n' '{ssh_user} ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/90-slep-{ssh_user}",
         f"chmod 440 /etc/sudoers.d/90-slep-{ssh_user}",
+        # BEFORE the package installs below: see _PY_LINK.
+        _PY_LINK,
         # install + start an SSH server (apt → dnf → zypper → yum), cross-distro,
         # best-effort. zypper was missing, so on an openSUSE image every install
         # below silently did nothing -- and openSUSE Leap is in SLEP's own catalog.
@@ -636,8 +638,8 @@ def _cloudinit(ssh_user: str, keys: list[str], password: str = "", hashed_passwo
         #
         # 3.9 is ansible-core 2.21's floor (keydist.interpreter_floor reads the
         # same number off the installed ansible). 3.7 would merely parse.
-        "mkdir -p /usr/local/bin; rm -f /usr/local/bin/python3-sysible; for _p in /usr/bin/python3.14 /usr/bin/python3.13 /usr/bin/python3.12 /usr/bin/python3.11 /usr/bin/python3.10 /usr/bin/python3.9 /usr/bin/python3; do [ -x \"$_p\" ] || continue; \"$_p\" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 9) else 1)' >/dev/null 2>&1 || continue; ln -sf \"$_p\" /usr/local/bin/python3-sysible; echo \"sysible: python3-sysible -> $_p\" >> /var/log/sysible-python.log; break; done || true",
-        "[ -e /usr/local/bin/python3-sysible ] || echo 'sysible: NO python >= 3.9 on this image; Ansible cannot run its modules here' >> /var/log/sysible-python.log",
+        _PY_LINK,
+        _PY_LINK_CHECK,
         # Map 127.0.1.1 to whatever hostname the VM actually booted with (set per-VM
         # via the cloud-init meta-data local-hostname, e.g. 'sysible') so sudo and
         # name resolution don't warn about an unresolvable host. Uses the runtime
@@ -1781,6 +1783,35 @@ def scaffold(stage: str, project_name: str = "") -> tuple:
 # it points at can actually run a module. While it fell back to /usr/bin/python3
 # this default would have GUARANTEED the 3.6 failure on Leap instead of risking
 # it.
+# Linking is done TWICE, and the first time is the point.
+#
+# It used to run once, at the END of the setup script -- after the
+# cross-distro installs of sshd and qemu-guest-agent. On Ubuntu that means
+# after `apt-get update && apt-get install`, which at first boot contends
+# with unattended-upgrades for the dpkg lock and can take minutes. Terraform
+# reports the VM as soon as SSH answers, so Ansible could reach the host
+# while the script was still inside apt and the link did not exist yet.
+#
+# That was harmless only while nothing depended on the link: Ubuntu used
+# Ansible's own discovery. Making the link the DEFAULT interpreter for built
+# VMs turned a latent ordering bug into a failed run --
+#     /bin/sh: 1: /usr/local/bin/python3-sysible: not found
+# on ubuntu-lab-1 and -2, while arch and rocky (no apt, script finished in
+# time) were fine.
+#
+# So: link FIRST, from whatever the image already ships, before anything
+# slow runs. Then link again after the SUSE python install, which is the
+# only case where a better interpreter appears later. The second pass is a
+# no-op everywhere else.
+_PY_LINK = (
+    "mkdir -p /usr/local/bin; rm -f /usr/local/bin/python3-sysible; for _p in /usr/bin/python3.14 /usr/bin/python3.13 /usr/bin/python3.12 /usr/bin/python3.11 /usr/bin/python3.10 /usr/bin/python3.9 /usr/bin/python3; do [ -x \"$_p\" ] || continue; \"$_p\" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 9) else 1)' >/dev/null 2>&1 || continue; ln -sf \"$_p\" /usr/local/bin/python3-sysible; echo \"sysible: python3-sysible -> $_p\" >> /var/log/sysible-python.log; break; done || true"
+)
+
+_PY_LINK_CHECK = (
+    "[ -e /usr/local/bin/python3-sysible ] || echo 'sysible: NO python >= 3.9 on this image; Ansible cannot run its modules here' >> /var/log/sysible-python.log"
+)
+
+
 SYSIBLE_PYTHON = "/usr/local/bin/python3-sysible"
 
 # The opt-out, for an operator who wants Ansible's own discovery instead. Stored

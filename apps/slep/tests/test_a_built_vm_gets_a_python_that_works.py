@@ -261,3 +261,70 @@ def test_a_total_failure_is_recorded_with_the_repo_list(tmp_path):
     assert "sysible: installed" not in log
     assert log.count("attempt") >= 3, "it must actually retry"
     assert "zypper" in log
+
+
+# --- ordering: the link must exist before anything slow runs ----------------
+
+def _script():
+    import yaml
+    return yaml.safe_load(_cloudinit())["write_files"][0]["content"].splitlines()
+
+
+def test_the_link_is_made_before_the_package_installs():
+    """REPORTED as ubuntu-lab-1/-2 failing with
+
+        /bin/sh: 1: /usr/local/bin/python3-sysible: not found
+
+    while arch and rocky were fine. The link was created at the END of the
+    setup script, after the cross-distro installs of sshd and
+    qemu-guest-agent. On Ubuntu that is `apt-get update && apt-get install`,
+    which at first boot contends with unattended-upgrades for the dpkg lock and
+    can take minutes -- and Terraform reports a VM as soon as SSH answers, so
+    Ansible could arrive while the script was still inside apt.
+
+    Harmless while nothing depended on the link (Ubuntu used Ansible's own
+    discovery). Making the link the DEFAULT interpreter turned that latent
+    ordering bug into a failed run, which is how it was found.
+    """
+    lines = _script()
+    def first(pred):
+        return next(i for i, l in enumerate(lines) if pred(l))
+    link = first(lambda l: "ln -sf" in l and "python3-sysible" in l)
+    for pkg in ("openssh-server", "qemu-guest-agent", "python311"):
+        inst = first(lambda l, p=pkg: p in l and "command -v" in l or
+                     (p == "python311" and p in l))
+        assert link < inst, (
+            f"the link is created after the {pkg} install; a slow package step "
+            f"leaves the VM without an interpreter while Ansible is already "
+            f"connecting (link at {link}, install at {inst})")
+
+
+def test_it_links_again_after_the_suse_install():
+    """SUSE is the one image where a better interpreter appears LATER, so the
+    early pass has to be repeated once the package is in."""
+    lines = _script()
+    link_at = [i for i, l in enumerate(lines)
+               if "ln -sf" in l and "python3-sysible" in l]
+    zypper_at = [i for i, l in enumerate(lines) if "python311" in l][0]
+    assert len(link_at) == 2, link_at
+    assert link_at[0] < zypper_at < link_at[1], (link_at, zypper_at)
+
+
+def test_both_passes_are_the_same_command():
+    """One constant, so a fix to the detection cannot reach only one of them."""
+    lines = [l.strip() for l in _script()
+             if "ln -sf" in l and "python3-sysible" in l]
+    assert lines[0] == lines[1], lines
+
+
+@pytest.mark.parametrize("shell", ["/bin/bash", "/usr/bin/dash"])
+def test_the_setup_script_parses_in_both_shells(tmp_path, shell):
+    """Ubuntu's /bin/sh is dash, the others' is bash -- and the reported error
+    came back as `/bin/sh: 1: ...`, which is dash's own format."""
+    if not os.path.exists(shell):
+        pytest.skip(f"{shell} not installed here")
+    import yaml
+    sh = tmp_path / "setup.sh"
+    sh.write_text(yaml.safe_load(_cloudinit())["write_files"][0]["content"])
+    r = subprocess.run([shell, "-n", str(sh)], capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
