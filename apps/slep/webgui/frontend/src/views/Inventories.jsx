@@ -551,7 +551,7 @@ function VarsEditor({ title, hint, initial, onSave, onClose }) {
   )
 }
 
-function VarsCell({ host, onSaved }) {
+export function VarsCell({ host, onSaved }) {
   const [open, setOpen] = useState(false)
   const vars = host.variables || {}
   const keys = Object.keys(vars)
@@ -587,7 +587,7 @@ function VarsCell({ host, onSaved }) {
 // only VMs that SLEP builds. For a plain playbook run there was nowhere to say
 // it once, so it would have meant editing eight host rows and remembering the
 // ninth.
-function GroupVars({ inv, hosts, onClose }) {
+export function GroupVars({ inv, hosts, onClose }) {
   const [gv, setGv] = useState(null)
   const [editing, setEditing] = useState(null)
   const load = () => api(`inventories/${inv.id}/group-vars`).then((d) => setGv(d.group_vars || {}))
