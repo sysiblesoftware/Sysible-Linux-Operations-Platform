@@ -132,3 +132,77 @@ def test_selecting_the_second_step_does_not_also_mark_the_first():
     html = _render([BUILDING, BUILDING], selected_index=1)
     bars = re.findall(r'<rect[^>]*fill="var\(--accent\)"', html)
     assert len(bars) == 1, f"{len(bars)} steps marked as selected, expected 1"
+
+
+# --- the labels sit over the columns they name -----------------------------
+
+def test_a_label_has_no_horizontal_drift_from_its_column():
+    """REPORTED as "the graphic doesn't line up with the steps".
+
+    Labels were drawn at -40 with textAnchor="start", so each one BEGAN at its
+    column and ran up and to the RIGHT -- the words sat over the next column's
+    dots. Anchoring the end on the column instead only moved the drift to the
+    left, where a long task name reaches into the machine node.
+
+    Any angle but vertical trades one ambiguity for another. At -90 there is no
+    horizontal component to get wrong.
+    """
+    import re
+    html = _render([BUILDING])
+    rots = re.findall(r"rotate\((-?\d+)\s", html)
+    assert rots, "no rotated labels at all"
+    assert set(rots) == {"-90"}, f"labels are drawn at {set(rots)}, not vertical"
+
+
+def test_the_labels_run_up_from_the_axis_not_down():
+    """With rotate(-90) an END anchor sends the text DOWN over the dots."""
+    import re
+    html = _render([BUILDING])
+    block = html[html.index("rotate(-90"):]
+    before = html[:html.index("rotate(-90")]
+    anchor = before.rfind('text-anchor="')
+    assert before[anchor:anchor + 25].startswith('text-anchor="start"'), \
+        "a vertical label anchored at the end runs down into the plot"
+    assert block
+
+
+def test_many_columns_still_get_labels():
+    """A vertical label is one font-height wide, so it fits columns an angled
+    one could not. The old cutoff hid EVERY label past 18 columns -- and a run
+    with two Terraform steps and eleven tasks is 19."""
+    wide = _tf([("web", i, {"cloud-init": "complete", "disk": "complete",
+                            "machine": "complete"}) for i in range(2)])
+    html = _render([wide] * 7)          # 21 columns
+    assert "columns &mdash; hover" not in html and "columns — hover" not in html, \
+        "the graphic dropped its labels instead of drawing them"
+    assert "cloud-init" in html
+
+
+def test_a_narrow_step_band_is_shortened_to_fit_its_columns():
+    """Numbering a repeated step made the titles wider than the columns they
+    sit over, and two neighbours ran together into "TerraformTerraform 2".
+
+    THIS TEST FIRST CHECKED THAT THE TWO NAMES DID NOT CONCATENATE IN THE
+    MARKUP, which they never would: SVG <text> elements stay separate however
+    much they overlap on screen. Removing the fix left it green. It now checks
+    the behaviour -- a title too wide for its band is shortened, and the full
+    name stays on the tooltip.
+    """
+    import re
+    html = _render([BUILDING, BUILDING])          # two 2-column Terraform bands
+    drawn = re.findall(r"<text[^>]*text-anchor=\"middle\"[^>]*>([^<]*)<", html)
+    assert drawn, "no band titles drawn at all"
+    assert any("\u2026" in d for d in drawn), (
+        f"a band title was drawn at full width over a 2-column group: {drawn}")
+    # ...and nothing is lost: the whole name is still reachable.
+    assert "Terraform 1" in html and "Terraform 2" in html
+
+
+def test_a_wide_band_is_not_shortened_for_no_reason():
+    """A step with room for its name must keep it."""
+    import re
+    wide = _tf([("web", 0, {"cloud-init": "complete", "disk": "complete",
+                            "machine": "complete"})])
+    html = _render([wide])
+    drawn = re.findall(r"<text[^>]*text-anchor=\"middle\"[^>]*>([^<]*)<", html)
+    assert "Terraform" in drawn, drawn

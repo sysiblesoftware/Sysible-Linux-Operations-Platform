@@ -416,7 +416,12 @@ export function RunGrid({ stages, seedHosts = [], selectedStep = '', selectedInd
 
   const n = rows.length
   const m = cols.length
-  const dense = m > 18
+  // A label rotated to vertical occupies its FONT HEIGHT horizontally, not its
+  // length -- so it fits columns an angled label could not, and the cutoff that
+  // hid every label past 18 columns was measuring the wrong thing. A run with
+  // two Terraform steps and eleven tasks is 19 columns and used to go blank.
+  const dense = m > 60
+  const labelPx = m > 30 ? 9 : 10.5
   const dotGap = m > 60 ? 8 : m > 30 ? 11 : dense ? 15 : 24
   const dotR = m > 60 ? 2.6 : m > 30 ? 3.2 : 4.5
   const rowH = n > 40 ? 15 : n > 20 ? 20 : 26
@@ -428,7 +433,10 @@ export function RunGrid({ stages, seedHosts = [], selectedStep = '', selectedInd
   // names spanning their own columns -- without that band a reader cannot tell
   // where Terraform stops and Ansible starts.
   const groupH = 18
-  const headerH = (dense ? 10 : Math.round(20 + longest * 4.2)) + groupH
+  // Vertical labels stand as tall as they are long: ~5.9px per character at
+  // 10.5px, plus a little air under the step band. At -40 this was longest*4.2,
+  // which is the height of a label leaning over, not of one standing up.
+  const headerH = (dense ? 10 : Math.round(16 + longest * (labelPx * 0.56))) + groupH
   const bodyH = Math.max(84, (n || 1) * rowH + 18)
   const H = headerH + bodyH
   const cx = 46, cy = headerH + bodyH / 2, ex = 150
@@ -535,11 +543,24 @@ export function RunGrid({ stages, seedHosts = [], selectedStep = '', selectedInd
                         one-column step is named by its own angled label, and
                         printing both put "Terraform" and "Inventory" on top of
                         each other 24px apart. */}
-                    {g.end > g.start && (
-                      <text x={(x0 + x1) / 2} y={12} fontSize="10.5" textAnchor="middle"
-                            fill={on ? 'var(--accent)' : 'var(--muted)'}
-                            fontWeight={on ? 700 : 500}>{g.title}</text>
-                    )}
+                    {g.end > g.start && (() => {
+                      // SHRINK, THEN TRUNCATE. Numbering a repeated step made
+                      // these titles wider than the columns they sit over, and
+                      // two neighbouring ones overlapped into "TerraformTerraform 2".
+                      // The full name is always on the tooltip.
+                      const room = (x1 - x0) + dotGap
+                      const fs = room < g.title.length * 5.9 ? 9 : 10.5
+                      const fit = Math.max(3, Math.floor(room / (fs * 0.56)))
+                      const shown = g.title.length > fit
+                        ? g.title.slice(0, fit - 1) + '\u2026' : g.title
+                      return (
+                        <text x={(x0 + x1) / 2} y={12} fontSize={fs} textAnchor="middle"
+                              fill={on ? 'var(--accent)' : 'var(--muted)'}
+                              fontWeight={on ? 700 : 500}>{shown}
+                          <title>{g.title}</title>
+                        </text>
+                      )
+                    })()}
                   </g>
                 )
               })}
@@ -548,14 +569,27 @@ export function RunGrid({ stages, seedHosts = [], selectedStep = '', selectedInd
                 <g key={'h' + j}>
                   <line x1={colX(j)} y1={headerH - 6} x2={colX(j)} y2={H - 8}
                         stroke="var(--line)" strokeOpacity="0.5" strokeWidth="1" />
-                  <text x={colX(j)} y={headerH - 10} fontSize="10.5" textAnchor="start"
+                  {/* STRAIGHT UP, anchored at the end, so a label sits exactly
+                      over the column it names and drifts sideways by nothing.
+                      At -40 it began at its column and ran up and to the RIGHT,
+                      so the words sat over the NEXT column's dots -- reported
+                      as "the graphic doesn't line up with the steps". Ending
+                      the text on its column instead just moved the drift to the
+                      left, where a long task name reaches into the machine
+                      node. Any angle but vertical trades one ambiguity for
+                      another; at -90 there is no horizontal component to get
+                      wrong. */}
+                  {/* anchor START with rotate(-90): the text runs UP from the
+                      column. With anchor END the same rotation sends it DOWN,
+                      straight over the dots. */}
+                  <text x={colX(j)} y={headerH - 8} fontSize={labelPx} textAnchor="start"
                         fill={c.kind === 'stage'
                           ? ((selectedIndex >= 0 ? c.stageIndex === selectedIndex
                               : selectedStep === c.group)
                              ? 'var(--accent)' : 'var(--text)')
                           : 'var(--muted)'}
                         fontWeight={c.kind === 'stage' ? 600 : 400}
-                        transform={`rotate(-40 ${colX(j)} ${headerH - 10})`}>{trunc(c.label)}
+                        transform={`rotate(-90 ${colX(j)} ${headerH - 8})`}>{trunc(c.label)}
                     <title>{`${c.group} · ${c.label}`}</title>
                   </text>
                 </g>
