@@ -202,40 +202,95 @@ def _scaffolded():
     return infra.scaffold("configure", "Sysible Labs")[1]
 
 
-def test_the_scaffolded_playbook_bootstraps_before_it_configures():
-    """Asked directly: "Is this something that should be built into every
-    project building infra".
+def test_the_scaffolded_playbook_imports_the_bootstrap_before_its_own_play():
+    """Asked directly: "make it to where the bootstrap play is automatically
+    imported into new projects".
 
-    Yes -- and as a PLAY, not a second file. gather_facts is per-play, so the
-    bootstrap can be play 1 with gathering off and the operator's work play 2
-    with it on. One file, one step, nothing to remember to wire up. A separate
-    playbook still ships, for a pipeline whose later steps run someone else's
-    playbook.
+    import_playbook, not a copy of the play: bootstrap-python.yml already ships
+    with every infrastructure project, so there is ONE copy on disk. Fixing it
+    fixes every playbook that imports it.
+
+    It has to be an IMPORT and not a task, because gather_facts is per-play and
+    gathering is the thing that fails on the image this exists for -- a task
+    could never run early enough.
     """
     doc = yaml.safe_load(_scaffolded())
-    assert len(doc) == 2, [p.get("name") for p in doc]
-    assert doc[0]["gather_facts"] is False
-    assert "ansible.builtin.raw" in doc[0]["tasks"][0]
+    assert len(doc) == 2, doc
+    assert doc[0] == {"ansible.builtin.import_playbook": "bootstrap-python.yml"}
     assert doc[1]["gather_facts"] is True
     assert "Configure" in doc[1]["name"]
 
 
-def test_the_scaffold_does_not_mangle_the_bootstraps_jinja():
-    """str.format() would eat `{{ ... }}` and emit a template Ansible refuses.
-    Only the configure half carries a placeholder, so only it is formatted."""
+def test_the_import_comes_first():
+    """After the operator's play it would be useless: the play would already
+    have failed gathering facts."""
     body = _scaffolded()
-    assert "{{ slep_bootstrap.stdout_lines" in body
-    assert "Sysible Labs" in body, "the name placeholder still has to be filled"
+    assert body.index("import_playbook") < body.index("- name: Configure")
 
 
-def test_both_copies_of_the_play_come_from_one_source():
-    """Two spellings of this play is two things to fix next time."""
-    standalone = yaml.safe_load(infra._BOOTSTRAP_YML)[0]
-    scaffolded = yaml.safe_load(_scaffolded())[0]
-    assert standalone == scaffolded
+def test_the_scaffold_still_fills_in_the_project_name():
+    assert "Sysible Labs" in _scaffolded()
 
 
-def test_the_scaffolded_file_is_valid_yaml_and_each_play_targets_hosts():
-    for play in yaml.safe_load(_scaffolded()):
-        assert play["hosts"] == "all"
-        assert play["become"] is True
+def test_there_is_only_one_copy_of_the_play_on_disk():
+    """The scaffold must not inline it as well -- two spellings is two things
+    to fix next time."""
+    body = _scaffolded()
+    assert "ansible.builtin.raw" not in body, \
+        "the scaffold inlines the bootstrap instead of importing it"
+    assert "bootstrap-python.yml" in body
+
+
+def test_the_file_it_imports_is_one_this_project_actually_has():
+    """An import of a file that does not ship is a playbook that cannot run."""
+    name = yaml.safe_load(_scaffolded())[0]["ansible.builtin.import_playbook"]
+    assert name in _files(), sorted(_files())
+
+
+def test_the_configure_play_targets_hosts_and_escalates():
+    play = yaml.safe_load(_scaffolded())[1]
+    assert play["hosts"] == "all"
+    assert play["become"] is True
+
+
+# --- a NEW project gets it without being asked ------------------------------
+
+def _spec(**over):
+    body = {"provider": "libvirt", "name": "bootstraptest",
+            "options": {"count": 1, "base_image": "http://x/i.qcow2",
+                        "ssh_user": "admin", "name_prefix": "bt"}}
+    body.update(over)
+    return body
+
+
+def _file(client, pid, path):
+    r = client.get(f"/projects/{pid}/file", params={"path": path})
+    return r.json()["content"] if r.status_code == 200 else None
+
+
+def test_a_new_infrastructure_project_arrives_with_both_files(client):
+    """"built VMs" and "a playbook that can configure them" should arrive
+    together, and that playbook should already import the bootstrap."""
+    r = client.post("/infra", json=_spec())
+    assert r.status_code == 200, r.text
+    pid = r.json()["project_id"]
+    assert _file(client, pid, "bootstrap-python.yml"), "the bootstrap did not ship"
+    cfg = _file(client, pid, "configure.yml")
+    assert cfg, "a new project got no starter playbook"
+    assert "import_playbook: bootstrap-python.yml" in cfg
+
+
+def test_a_regenerate_never_overwrites_the_operators_playbook(client):
+    """By then the playbook is their work. `files` is SLEP's to rewrite; this
+    is not."""
+    r = client.post("/infra", json=_spec(name="bootstraptest2"))
+    pid = r.json()["project_id"]
+    mine = "---\n- name: MINE\n  hosts: all\n  tasks: []\n"
+    r = client.put(f"/projects/{pid}/file",
+                   json={"path": "configure.yml", "content": mine})
+    assert r.status_code == 200, r.text
+    r = client.post("/infra", json=_spec(name="bootstraptest2",
+                                         project_id=pid, regenerate=True))
+    assert r.status_code == 200, r.text
+    assert _file(client, pid, "configure.yml") == mine, \
+        "a regenerate overwrote the operator's playbook"

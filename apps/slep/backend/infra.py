@@ -1732,6 +1732,18 @@ def generate(provider: str, spec: dict, controller_key: str = "", deploy_key: st
 # interpreter with gathering OFF (gathering is the thing that fails), play 2
 # configures the host with it on.
 _CONFIGURE_HEAD = """---
+# Make every host able to run Ansible's own modules, BEFORE the play below.
+#
+# bootstrap-python.yml ships with this project. It is a play of its own with
+# gather_facts off, because on an image whose /usr/bin/python3 is too old for
+# Ansible's modules -- openSUSE Leap's is 3.6 -- the implicit fact gathering is
+# itself what fails, before any task could fix it. gather_facts is per-play, so
+# this has to be a separate play, which is why it is imported rather than being
+# a task below.
+#
+# Delete this line if every image you target already ships Python >= 3.9.
+- ansible.builtin.import_playbook: bootstrap-python.yml
+
 """
 
 _CONFIGURE_YML = """\
@@ -1766,11 +1778,14 @@ _CONFIGURE_YML = """\
 """
 
 _SCAFFOLDS = {
-    # The bootstrap play is NOT run through .format(): it contains Jinja
-    # ("{{ ... }}"), and str.format would eat those braces and emit a template
-    # Ansible then refuses. Only the configure half carries a placeholder.
+    # IMPORTED, not copied in. import_playbook pulls in the file that already
+    # ships with every infrastructure project, so there is ONE copy of the
+    # bootstrap on disk: fixing it fixes every playbook that imports it, and an
+    # operator reading the playbook can see what runs before their own work.
+    # Only the configure half is run through .format() -- the imported file
+    # contains Jinja, and str.format would eat its braces.
     "configure": ("configure.yml",
-                  lambda name: (_CONFIGURE_HEAD + _BOOTSTRAP_PLAY + "\n"
+                  lambda name: (_CONFIGURE_HEAD
                                 + _CONFIGURE_YML.format(name=name or "hosts"))),
     # "maintain" was a Salt .sls scaffold. Keeping hosts in a declared state
     # over time is Sysible Baseline's job now; SLEP scaffolds the things that

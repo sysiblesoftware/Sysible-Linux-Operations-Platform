@@ -5974,6 +5974,22 @@ def infra_create(request: Request, body: dict = Body(...), user: str = Depends(r
     workdir.mkdir(parents=True, exist_ok=True)
     for fn, content in files.items():
         (workdir / fn).write_text(content)
+    # A NEW project gets its starter playbook straight away, so "built VMs" and
+    # "a playbook that can configure them" arrive together -- and that playbook
+    # imports bootstrap-python.yml, so an image Ansible cannot otherwise run on
+    # works with nothing typed and nothing wired up.
+    #
+    # NEVER on a regenerate, and never over an existing file: by then the
+    # playbook is the operator's own work. `files` above is SLEP's to rewrite;
+    # this is not.
+    if not db.get_infra(pid):
+        try:
+            _sfn, _scontent = infra.scaffold("configure", name)
+            _sdest = workdir / _sfn
+            if not _sdest.exists():
+                _sdest.write_text(_scontent)
+        except ValueError:      # noqa: BLE001 - a scaffold is a nicety, not the job
+            pass
     # Target inventory for the applied VMs: an existing one (inventory_id, e.g. Dev),
     # a new one (inventory_name), or None → a dedicated "<name> (VMs)" is built.
     inv_target = None

@@ -350,13 +350,18 @@ def test_test_hypervisor_without_virsh_is_graceful(client, monkeypatch):
 def test_scaffold_configure(client):
     pid = client.post("/infra", json={"name": "fleet-a", "provider": "libvirt",
                                      "options": {"count": 1, "base_image": "x"}}).json()["project_id"]
-    # Configure → an Ansible playbook lands in the project.
-    d = client.post(f"/infra/{pid}/scaffold", json={"stage": "configure"}).json()
-    assert d["path"] == "configure.yml" and d["created"] is True
+    # A NEW infra project ALREADY has configure.yml: it is written at create
+    # time so "built VMs" and "a playbook that configures them" arrive
+    # together, and so the bootstrap is imported without anyone wiring it up.
+    # This used to assert created is True, back when the file appeared only
+    # once the operator pressed Configure.
     txt = client.get(f"/projects/{pid}/file?path=configure.yml").json()["content"]
     assert "hosts: all" in txt and "ansible.builtin" in txt
-    # Idempotent — second call doesn't clobber.
-    assert client.post(f"/infra/{pid}/scaffold", json={"stage": "configure"}).json()["created"] is False
+    assert "import_playbook: bootstrap-python.yml" in txt
+    # Configure → still answers with the path to open, and does not clobber.
+    d = client.post(f"/infra/{pid}/scaffold", json={"stage": "configure"}).json()
+    assert d["path"] == "configure.yml" and d["created"] is False
+    assert client.get(f"/projects/{pid}/file?path=configure.yml").json()["content"] == txt
     # "maintain" was a Salt .sls scaffold and is GONE — keeping hosts in a
     # declared state is Sysible Baseline's job now. It must 400 like any other
     # unknown stage rather than half-work: scaffolding a file for an engine
