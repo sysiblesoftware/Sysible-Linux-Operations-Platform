@@ -110,6 +110,28 @@ export function sharedOf(model) {
     .sort((a, b) => a.addr.localeCompare(b.addr))
 }
 
+// A shared resource carries the same GROUP suffix its machines do:
+// libvirt_volume.base_ubuntu_lab is the base image that disk_ubuntu_lab[N] and
+// vm_ubuntu_lab[N] clone from. Same cut as MACHINE_ADDR, minus the index --
+// the leading [a-z0-9]+ excludes "_", so it always stops at the role ("base")
+// and the rest is the group ("ubuntu_lab").
+//
+// WHY THIS EXISTS: a shared resource has no cell of its own on the grid, so a
+// run whose ONLY failures were base_ubuntu_lab and base_rocky_lab drew eight
+// green rows under a step card that said "Failed". The failure has to reach
+// the machines it blocked or the picture contradicts the step.
+const SHARED_GROUP = /\.[a-z0-9]+_([a-z0-9_-]+)\s*$/i
+
+export function blockedGroups(model) {
+  const out = {}
+  for (const r of sharedOf(model)) {
+    if (r.status !== 'error') continue
+    const m = r.addr.match(SHARED_GROUP)
+    if (m) out[m[1]] = r
+  }
+  return out
+}
+
 // Terraform's own sub-steps. A VM is not one action: it is a disk, a cloud-init
 // image, a NIC and the domain itself, and a build that stalls does it on ONE of
 // them. Collapsing all four into a single dot threw that away.
@@ -381,19 +403,36 @@ export function runGrid(stages, extra = []) {
                    detail: `this machine has no ${c.comp}`, step: c.group, label: c.label }
         }
         const d = isDestroy(s.model)
-        const word = comp.status === 'complete' ? (d ? 'destroyed' : 'created')
-          : comp.status === 'in-progress' ? (d ? 'destroying' : 'building')
-            : comp.status === 'error' ? 'error' : 'planned'
+        const pending = comp.status === 'planned' || comp.status === 'in-progress'
+        // A shared resource this machine's group needed (its base image) failed,
+        // so this component never got its turn. It is not "planned" -- nothing
+        // more is coming for it.
+        const blocker = pending ? blockedGroups(s.model)[m.group] : null
+        // The step is over. Anything still planned or building never ran and
+        // never will: the same lie effectiveTasks() already stopped telling
+        // about Ansible tasks, told here about Terraform resources.
+        const over = ENDED_STEP.has(s.status)
+        const status = blocker ? 'error'
+          : (over && pending) ? 'notrun' : comp.status
+        const word = status === 'complete' ? (d ? 'destroyed' : 'created')
+          : status === 'in-progress' ? (d ? 'destroying' : 'building')
+            : status === 'error' ? (blocker ? 'blocked' : 'error')
+              : status === 'notrun' ? 'didn\u2019t run' : 'planned'
         return {
-          status: comp.status, word, color: TF_COLOR[comp.status] || HOST_COLOR.pending,
-          detail: comp.took ? `in ${comp.took}` : (comp.elapsed || ''),
+          status, word,
+          color: status === 'notrun' ? HOST_COLOR.notrun
+            : (TF_COLOR[status] || HOST_COLOR.pending),
+          detail: blocker
+            ? `${blocker.addr} failed: ${blocker.error || 'see the step output'}`
+            : comp.error ? comp.error
+              : comp.took ? `in ${comp.took}` : (comp.elapsed || ''),
           step: c.group, label: c.label,
           // WHAT IS HAPPENING RIGHT NOW. nodeState() has reported this for a
           // whole step since it was written; the per-column cells never did, so
           // the graphic drew a run in progress and a run that finished having
           // changed something in the same amber dot -- the legend said
           // "changed / in progress" out loud and nobody could tell which.
-          busy: comp.status === 'in-progress',
+          busy: status === 'in-progress',
         }
       }
       if (c.kind === 'task') {
