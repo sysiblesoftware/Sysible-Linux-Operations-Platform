@@ -194,3 +194,48 @@ def test_it_does_not_report_success_when_the_link_was_not_made(tmp_path):
         "the task reported success with no interpreter linked: " + r.stdout)
     assert "FAILED" in r.stdout, r.stdout
     assert not (local / "python3-sysible").exists()
+
+
+# --- it is built into what SLEP scaffolds, not left to be wired up ----------
+
+def _scaffolded():
+    return infra.scaffold("configure", "Sysible Labs")[1]
+
+
+def test_the_scaffolded_playbook_bootstraps_before_it_configures():
+    """Asked directly: "Is this something that should be built into every
+    project building infra".
+
+    Yes -- and as a PLAY, not a second file. gather_facts is per-play, so the
+    bootstrap can be play 1 with gathering off and the operator's work play 2
+    with it on. One file, one step, nothing to remember to wire up. A separate
+    playbook still ships, for a pipeline whose later steps run someone else's
+    playbook.
+    """
+    doc = yaml.safe_load(_scaffolded())
+    assert len(doc) == 2, [p.get("name") for p in doc]
+    assert doc[0]["gather_facts"] is False
+    assert "ansible.builtin.raw" in doc[0]["tasks"][0]
+    assert doc[1]["gather_facts"] is True
+    assert "Configure" in doc[1]["name"]
+
+
+def test_the_scaffold_does_not_mangle_the_bootstraps_jinja():
+    """str.format() would eat `{{ ... }}` and emit a template Ansible refuses.
+    Only the configure half carries a placeholder, so only it is formatted."""
+    body = _scaffolded()
+    assert "{{ slep_bootstrap.stdout_lines" in body
+    assert "Sysible Labs" in body, "the name placeholder still has to be filled"
+
+
+def test_both_copies_of_the_play_come_from_one_source():
+    """Two spellings of this play is two things to fix next time."""
+    standalone = yaml.safe_load(infra._BOOTSTRAP_YML)[0]
+    scaffolded = yaml.safe_load(_scaffolded())[0]
+    assert standalone == scaffolded
+
+
+def test_the_scaffolded_file_is_valid_yaml_and_each_play_targets_hosts():
+    for play in yaml.safe_load(_scaffolded()):
+        assert play["hosts"] == "all"
+        assert play["become"] is True

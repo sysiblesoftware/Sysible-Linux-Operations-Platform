@@ -1723,8 +1723,18 @@ def generate(provider: str, spec: dict, controller_key: str = "", deploy_key: st
 # now). These write a sensible starter file into the same project
 # so the operator can go straight from built VMs to configuring and maintaining
 # them, without hand-typing the scaffolding.
+# Everything a scaffolded playbook needs before its own first play: the
+# bootstrap, so the playbook works on an image whose /usr/bin/python3 is too old
+# for Ansible's modules -- openSUSE Leap's is 3.6 -- without the operator having
+# to know that, find a second file, and add it as a pipeline step.
+#
+# Two plays in one file, because gather_facts is per-play: play 1 prepares the
+# interpreter with gathering OFF (gathering is the thing that fails), play 2
+# configures the host with it on.
+_CONFIGURE_HEAD = """---
+"""
+
 _CONFIGURE_YML = """\
----
 # Configure — Ansible. Runs after the VMs exist (Create step). Target the hosts
 # you enrolled (pick the inventory built from your Controller environment), and
 # install / set up software here. Run it from the IDE: press Run -> Ansible.
@@ -1756,7 +1766,12 @@ _CONFIGURE_YML = """\
 """
 
 _SCAFFOLDS = {
-    "configure": ("configure.yml", lambda name: _CONFIGURE_YML.format(name=name or "hosts")),
+    # The bootstrap play is NOT run through .format(): it contains Jinja
+    # ("{{ ... }}"), and str.format would eat those braces and emit a template
+    # Ansible then refuses. Only the configure half carries a placeholder.
+    "configure": ("configure.yml",
+                  lambda name: (_CONFIGURE_HEAD + _BOOTSTRAP_PLAY + "\n"
+                                + _CONFIGURE_YML.format(name=name or "hosts"))),
     # "maintain" was a Salt .sls scaffold. Keeping hosts in a declared state
     # over time is Sysible Baseline's job now; SLEP scaffolds the things that
     # BUILD a host, not the states that hold it there.
@@ -1785,19 +1800,12 @@ _SCAFFOLDS = {
 # It sets no fact: facts do not survive into the NEXT pipeline step, which is a
 # separate ansible-playbook invocation. It makes the PATH exist instead, which
 # is what each VM's inventory row already points at.
-_BOOTSTRAP_YML = """---
-# Run this as the FIRST step of a pipeline, before any playbook that uses
-# modules. Safe and quick to re-run: on a host that already has a usable
-# interpreter it only re-points the symlink.
-#
-# Ansible needs Python >= 3.9 ON THE TARGET to run its modules. openSUSE Leap
-# ships /usr/bin/python3 = 3.6, so without this every task -- including fact
-# gathering -- fails with:
-#
-#     SyntaxError: future feature annotations is not defined
-#
-# gather_facts: false is REQUIRED here. Gathering is the thing that fails.
-- name: Give every host a Python that Ansible can use
+# The bootstrap PLAY. Kept apart from the file around it so the same play can
+# be the first play of a scaffolded playbook, which is the better shape:
+# gather_facts is per-PLAY, so play 1 can prepare the interpreter with
+# gather_facts off and play 2 configure the host with it on -- one file, one
+# step, nothing for an operator to remember to wire up.
+_BOOTSTRAP_PLAY = """- name: Give every host a Python that Ansible can use
   hosts: all
   gather_facts: false
   become: true
@@ -1860,6 +1868,20 @@ _BOOTSTRAP_YML = """---
       ansible.builtin.debug:
         msg: "{{ slep_bootstrap.stdout_lines | default([]) | last }}"
 """
+
+_BOOTSTRAP_YML = """---
+# Run this as the FIRST step of a pipeline, before any playbook that uses
+# modules. Safe and quick to re-run: on a host that already has a usable
+# interpreter it only re-points the symlink.
+#
+# Ansible needs Python >= 3.9 ON THE TARGET to run its modules. openSUSE Leap
+# ships /usr/bin/python3 = 3.6, so without this every task -- including fact
+# gathering -- fails with:
+#
+#     SyntaxError: future feature annotations is not defined
+#
+# gather_facts: false is REQUIRED here. Gathering is the thing that fails.
+""" + _BOOTSTRAP_PLAY
 
 
 def scaffold(stage: str, project_name: str = "") -> tuple:
