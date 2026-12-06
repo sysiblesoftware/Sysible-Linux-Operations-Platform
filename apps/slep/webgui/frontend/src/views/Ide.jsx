@@ -1061,6 +1061,7 @@ export function RunModal({ project, currentFile, onClose, onLaunched, initial })
   const [idempotence, setIdempotence] = useState(!!ini.idempotence)
   const [forks, setForks] = useState(String(ini.forks || ''))
   const [pyInterp, setPyInterp] = useState(ini.python_interpreter || '')
+  const [bootstrapPy, setBootstrapPy] = useState(ini.bootstrap_python !== false)
   const [optsOpen, setOptsOpen] = useState(
     !!(ini.tags || ini.skip_tags || ini.check || ini.diff || ini.force_handlers
        || ini.verbosity || ini.idempotence || ini.forks || ini.python_interpreter))
@@ -1213,6 +1214,16 @@ export function RunModal({ project, currentFile, onClose, onLaunched, initial })
                 run-level override, not a fourth place competing with the host's
                 Vars cell, Group variables and Build infrastructure. Nothing is
                 left behind when the run ends. */}
+            <div className="checkrow" style={{ alignSelf: 'end' }}>
+              <input id="opt_bootstrap" type="checkbox" checked={bootstrapPy}
+                onChange={(e) => setBootstrapPy(e.target.checked)} />
+              <label htmlFor="opt_bootstrap"
+                title={'Runs SLEP\'s bootstrap play before your playbook, so a host '
+                  + 'whose /usr/bin/python3 is too old for Ansible\'s modules '
+                  + '(openSUSE Leap ships 3.6) is prepared instead of failing at the '
+                  + 'first task. Skipped automatically when your playbook already '
+                  + 'imports or contains it.'}>Prepare interpreters first</label>
+            </div>
             <Field label="Python on the targets (this run only)">
               <input value={pyInterp} onChange={(e) => setPyInterp(e.target.value)}
                 placeholder="empty = let Ansible pick the newest"
@@ -1279,6 +1290,7 @@ export function RunModal({ project, currentFile, onClose, onLaunched, initial })
           idempotence: engine === 'ansible' && idempotence && !check && !startAt.trim(),
           forks: engine === 'ansible' ? Number(forks) || 0 : 0,
           python_interpreter: engine === 'ansible' ? pyInterp.trim() : '',
+          bootstrap_python: engine === 'ansible' ? bootstrapPy : false,
           tool: engine === 'terraform' ? tfTool : '',
         } })
         onClose(); onLaunched(d.run_id)

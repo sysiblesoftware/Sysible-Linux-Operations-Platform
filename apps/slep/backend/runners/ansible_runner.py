@@ -26,7 +26,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from .. import db, keydist, projcfg, vault
+from .. import db, infra, keydist, projcfg, vault
 from . import _common
 
 # Transient per-run sudo passwords (never persisted): set just before launch(),
@@ -340,6 +340,26 @@ _TAGS_RE = re.compile(r"\A[A-Za-z0-9_.:@+-]+(?:\s*,\s*[A-Za-z0-9_.:@+-]+)*\Z")
 # touches a shell -- it is one argv element -- so this is about catching a
 # mistake early, the same reason _TAGS_RE exists.
 _INTERP_RE = re.compile(r"\A/?[A-Za-z0-9_.\-]+(?:/[A-Za-z0-9_.\-]+)*\Z")
+
+
+def _has_bootstrap(playbook) -> bool:
+    """Does this playbook already bring the bootstrap in itself?
+
+    A scaffolded project imports bootstrap-python.yml, and an operator may have
+    pasted the play in. Running it twice is harmless but prints a whole extra
+    play, and an operator reading the output should not have to work out why the
+    same thing happened to every host two plays running.
+
+    Text, not YAML: this must never be the reason a run does not start, and a
+    playbook that cannot be read here is one ansible-playbook will complain
+    about far more clearly in a moment.
+    """
+    try:
+        body = Path(playbook).read_text()
+    except Exception:    # noqa: BLE001 - unreadable, binary, gone
+        return False
+    return ("bootstrap-python.yml" in body
+            or "/usr/local/bin/python3-sysible" in body)
 
 
 def build_options(opts: dict) -> tuple[list[str], list[str], str]:
@@ -978,7 +998,31 @@ def launch(run_id: int) -> None:
             # hosts are already up, or when reached through a jump host.
             _wait_for_ssh(hosts, emit, bastion=bastion)
 
-            cmd = ["ansible-playbook", "-i", str(inv_file), str(playbook)]
+            # SLEP RUNS THE BOOTSTRAP ITSELF, ahead of the operator's playbook.
+            #
+            # It was a file shipped with the project, then a play the scaffold
+            # wrote, and both depend on the playbook being wired up correctly.
+            # It was not, twice, and the only way to tell was to read the task
+            # columns of a failed run and notice the bootstrap's tasks missing.
+            # An operator should not have to audit that.
+            #
+            # ansible-playbook takes playbooks with nargs='+' and runs them in
+            # order (ansible/cli/playbook.py), so prepending one needs no change
+            # to anything the operator owns -- and the command line SLEP prints
+            # above the run shows plainly whether it happened.
+            #
+            # Skipped when the playbook already imports or contains it, so a
+            # scaffolded project does not run it twice.
+            opts = pop_opts(run_id) or {}
+            boot_argv = []
+            if opts.get("bootstrap_python", True) and not _has_bootstrap(playbook):
+                bfile = tmp / "slep-bootstrap-python.yml"
+                bfile.write_text(infra.bootstrap_playbook())
+                boot_argv = [str(bfile)]
+                emit("-- preparing interpreters first: SLEP runs its bootstrap play "
+                     "before your playbook, so a host whose python is too old for "
+                     "Ansible's modules is fixed rather than failing at task one")
+            cmd = ["ansible-playbook", "-i", str(inv_file), *boot_argv, str(playbook)]
             # Private key selection. SLEP's managed key is the ONE key baked into
             # every VM it builds, so for those hosts it's the reliable identity. Use
             # the operator's chosen SSH-key credential when it's actually a valid key;
@@ -1012,7 +1056,6 @@ def launch(run_id: int) -> None:
                 extra_ssh_args = f"-o IdentityFile={managed_key}"
             # Job options: --limit/--start-at-task/--tags/--skip-tags/--check/
             # --diff/--force-handlers/-v, and the idempotence second pass.
-            opts = pop_opts(run_id)
             opt_argv, opt_notes, opt_err = build_options(opts)
             if opt_err:
                 emit(f"!! {opt_err}")

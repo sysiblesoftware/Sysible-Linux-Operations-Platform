@@ -139,7 +139,11 @@ const fs = require('fs');
     .map((c, i) => ({ i, checked: c.checked, disabled: c.disabled,
                       label: c.closest('label') ? c.closest('label').innerText : '' })));
   out.before = await boxes();
-  const dry = await p.$('#root input[type=checkbox]');       // first one is the dry run
+  // BY ITS LABEL, not by position. This read the FIRST checkbox on the
+  // assumption it was the dry run, and a checkbox added above it later made
+  // this test tick the wrong box and report a broken interlock that was fine.
+  const dry = await p.$('#root label:has-text("Dry run") input[type=checkbox]')
+    || await p.$('#root input[type=checkbox]');
   if (dry) await dry.check();
   await p.waitForTimeout(150);
   out.afterDryRun = await boxes();

@@ -1923,6 +1923,16 @@ _BOOTSTRAP_YML = """---
 """ + _BOOTSTRAP_PLAY
 
 
+def bootstrap_playbook() -> str:
+    """The bootstrap, as a standalone playbook the RUNNER can prepend.
+
+    Same text that ships in every infrastructure project, so there is still one
+    source: a project's copy, a scaffolded import and the one SLEP runs itself
+    cannot say different things.
+    """
+    return _BOOTSTRAP_YML
+
+
 def scaffold(stage: str, project_name: str = "") -> tuple:
     """(filename, content) for a cadence stage: 'configure' (Ansible)."""
     entry = _SCAFFOLDS.get((stage or "").strip().lower())
