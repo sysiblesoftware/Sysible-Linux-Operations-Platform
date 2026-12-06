@@ -1826,22 +1826,10 @@ _BOOTSTRAP_PLAY = """- name: Give every host a Python that Ansible can use
   become: true
   tasks:
     - name: Find a usable Python, installing one if this image has none
-      # ansible.builtin.raw ships no module, so it runs where nothing else can.
+      # raw ships no module, so it runs where nothing else can.
       ansible.builtin.raw: |
-        # WAIT FOR FIRST BOOT TO FINISH BEFORE LOOKING.
-        #
-        # Terraform reports a VM as soon as SSH answers, and cloud-init is still
-        # running then. On openSUSE that matters: the interpreter this play
-        # looks for does not exist until `zypper install python311` has
-        # finished, which is the slowest thing in the whole first boot.
-        #
-        # Proven by the operator, not guessed: the first run failed on both SUSE
-        # hosts and "rerun failed" succeeded minutes later with nothing changed
-        # in between. zypper was never failing; nobody was waiting for it.
-        #
-        # Bounded at five minutes and never fatal: a host with no cloud-init, or
-        # one whose cloud-init is wedged, falls through to the detection below
-        # and reports what it actually finds.
+        # Wait for cloud-init: on SUSE the interpreter does not exist until
+        # it has installed one. Bounded at 5 minutes, never fatal.
         if command -v cloud-init >/dev/null 2>&1; then
           i=0
           while [ $i -lt 60 ]; do
@@ -1866,8 +1854,8 @@ _BOOTSTRAP_PLAY = """- name: Give every host a Python that Ansible can use
         p="$(pick)" || p=""
         if [ -z "$p" ]; then
           echo "no usable python on this host; installing one"
-          # Output is NOT swallowed: the package manager's own error is the
-          # thing that was missing every time this failed at first boot.
+          # Output is kept: the package manager error is the thing that
+          # was missing every time this failed at first boot.
           if command -v zypper >/dev/null 2>&1; then
             zypper --non-interactive --gpg-auto-import-keys refresh 2>&1 || true
             for n in python313 python312 python311; do
@@ -1891,10 +1879,8 @@ _BOOTSTRAP_PLAY = """- name: Give every host a Python that Ansible can use
         fi
         mkdir -p /usr/local/bin
         ln -sf "$p" /usr/local/bin/python3-sysible
-        # VERIFY IT, do not assume it. Without this the task reported success
-        # and exited 0 on a host where the link had not been created -- the
-        # exact shape of failure this whole playbook exists to stop being
-        # silent. Found by the test that runs this script for real.
+        # Verify the link. Without this the task reported success on a host
+        # where it had not been created.
         if [ ! -e /usr/local/bin/python3-sysible ]; then
           echo "FAILED: could not create /usr/local/bin/python3-sysible"
           exit 1

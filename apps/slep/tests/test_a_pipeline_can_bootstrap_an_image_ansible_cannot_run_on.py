@@ -361,3 +361,53 @@ def test_a_cloud_init_that_errored_is_not_waited_on_for_ever(tmp_path):
     r = _run_with_cloud_init(tmp_path, ["status: error"])
     assert r.returncode == 0, r.stderr
     assert "carrying on" not in r.stdout, r.stdout
+
+
+# --- ANSIBLE has to be able to load the task, not just YAML and sh ----------
+
+def test_ansible_can_split_the_raw_arguments():
+    """THE LAYER THAT WAS NEVER TESTED, and the one that broke.
+
+    Reported from a live run:
+
+        [ERROR]: Error loading tasks: failed at splitting arguments, either an
+        unbalanced jinja2 block or quotes
+
+    `raw` takes _raw_params, and Ansible tokenises that with split_args before
+    the task can run. A single apostrophe in a COMMENT inside the script --
+    "the package manager's own error" -- is an unbalanced quote to that
+    splitter, so the whole playbook failed to load. Nothing on the host was
+    wrong; the task never reached it.
+
+    Three layers had tests and all three passed: the YAML parsed, bash parsed
+    it, dash parsed it. Ansible's own tokeniser was the one layer nothing
+    exercised, and it is the one that runs first.
+
+    shlex is that tokeniser's shape -- quote balance -- and needs no ansible
+    installed to run here.
+    """
+    import shlex
+    shlex.split(_raw())          # raises ValueError on an unbalanced quote
+
+
+def test_the_shipped_script_carries_no_apostrophes():
+    """Said as a rule rather than left to shlex, because this is the specific
+    character that did it and a future comment will reach for it again."""
+    for i, line in enumerate(_raw().splitlines(), 1):
+        if line.lstrip().startswith("#"):
+            assert "'" not in line, f"line {i} has an apostrophe in a comment: {line.strip()}"
+
+
+def test_every_quote_in_the_script_is_balanced():
+    raw = _raw()
+    assert raw.count("'") % 2 == 0, "odd number of single quotes"
+    assert raw.count('"') % 2 == 0, "odd number of double quotes"
+
+
+def test_the_scaffolded_and_shipped_copies_split_too():
+    """The runner, the project copy and the scaffold all ship this text."""
+    import shlex
+    import yaml as _y
+    for body in (infra.bootstrap_playbook(), _files()["bootstrap-python.yml"]):
+        task = _y.safe_load(body)[0]["tasks"][0]["ansible.builtin.raw"]
+        shlex.split(task)
