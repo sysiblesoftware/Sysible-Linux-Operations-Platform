@@ -1828,6 +1828,30 @@ _BOOTSTRAP_PLAY = """- name: Give every host a Python that Ansible can use
     - name: Find a usable Python, installing one if this image has none
       # ansible.builtin.raw ships no module, so it runs where nothing else can.
       ansible.builtin.raw: |
+        # WAIT FOR FIRST BOOT TO FINISH BEFORE LOOKING.
+        #
+        # Terraform reports a VM as soon as SSH answers, and cloud-init is still
+        # running then. On openSUSE that matters: the interpreter this play
+        # looks for does not exist until `zypper install python311` has
+        # finished, which is the slowest thing in the whole first boot.
+        #
+        # Proven by the operator, not guessed: the first run failed on both SUSE
+        # hosts and "rerun failed" succeeded minutes later with nothing changed
+        # in between. zypper was never failing; nobody was waiting for it.
+        #
+        # Bounded at five minutes and never fatal: a host with no cloud-init, or
+        # one whose cloud-init is wedged, falls through to the detection below
+        # and reports what it actually finds.
+        if command -v cloud-init >/dev/null 2>&1; then
+          i=0
+          while [ $i -lt 60 ]; do
+            cloud-init status 2>/dev/null | grep -qE 'status: (done|error|disabled)' && break
+            [ $i -eq 0 ] && echo "waiting for cloud-init to finish first boot"
+            sleep 5
+            i=$((i + 1))
+          done
+          [ $i -ge 60 ] && echo "cloud-init still running after 5 minutes; carrying on"
+        fi
         pick() {
           for p in /usr/bin/python3.14 /usr/bin/python3.13 /usr/bin/python3.12 \\
                    /usr/bin/python3.11 /usr/bin/python3.10 /usr/bin/python3.9 \\

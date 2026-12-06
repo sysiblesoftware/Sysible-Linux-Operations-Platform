@@ -294,3 +294,70 @@ def test_a_regenerate_never_overwrites_the_operators_playbook(client):
     assert r.status_code == 200, r.text
     assert _file(client, pid, "configure.yml") == mine, \
         "a regenerate overwrote the operator's playbook"
+
+
+# --- it waits for first boot before deciding the host has no python --------
+
+def test_it_waits_for_cloud_init_before_looking():
+    """PROVEN BY THE OPERATOR, not guessed.
+
+    The first run after a build failed on both SUSE hosts with
+    "/usr/local/bin/python3-sysible: No such file or directory", and "rerun
+    failed" succeeded minutes later with nothing changed in between. zypper was
+    never failing -- nobody was waiting for it.
+
+    Terraform reports a VM as soon as SSH answers, and cloud-init is still
+    running then. On openSUSE the interpreter does not exist until
+    `zypper install python311` has finished, which is the slowest thing in the
+    whole first boot. Ubuntu passed the same run because its fix is one `ln`.
+    """
+    raw = _raw()
+    assert "cloud-init status" in raw
+    assert raw.index("cloud-init status") < raw.index("pick()"), \
+        "the wait must come before the detection it exists to protect"
+
+
+def test_the_wait_is_bounded_and_never_fatal():
+    """A host with no cloud-init, or a wedged one, must still be diagnosed
+    rather than hanging the step for ever."""
+    raw = _raw()
+    assert "command -v cloud-init" in raw, "a host without cloud-init must skip it"
+    assert "-lt 60" in raw and "sleep 5" in raw, "the wait is not bounded"
+    assert "carrying on" in raw, "a wedged cloud-init must fall through, not hang"
+
+
+def _run_with_cloud_init(tmp_path, statuses):
+    """Run the bootstrap with a fake cloud-init that reports `statuses` in turn."""
+    binr = tmp_path / "bin"
+    binr.mkdir(exist_ok=True)
+    (binr / "sleep").write_text("#!/bin/sh\nexit 0\n")
+    (binr / "sleep").chmod(0o755)
+    # A counter in files, so the fake needs nothing but shell builtins.
+    arms = "\n".join(
+        'if [ ! -e %s/c%d ]; then : > %s/c%d; echo "%s"; exit 0; fi'
+        % (tmp_path, i, tmp_path, i, st) for i, st in enumerate(statuses))
+    (binr / "cloud-init").write_text("#!/bin/sh\n%s\necho 'status: done'\n" % arms)
+    (binr / "cloud-init").chmod(0o755)
+    f = binr / "python3.12"
+    f.write_text("#!/bin/sh\nexit 0\n")
+    f.chmod(0o755)
+    local = tmp_path / "local"
+    cmd = _raw().replace("/usr/bin/", str(binr) + "/").replace(
+        "/usr/local/bin", str(local))
+    return subprocess.run(["/bin/sh", "-c", cmd], capture_output=True, text=True,
+                          env={"PATH": str(binr) + ":/usr/bin:/bin",
+                               "HOME": str(tmp_path)}, timeout=120)
+
+
+def test_it_proceeds_once_cloud_init_reports_done(tmp_path):
+    r = _run_with_cloud_init(tmp_path, ["status: running", "status: running"])
+    assert r.returncode == 0, r.stderr
+    assert "waiting for cloud-init" in r.stdout, r.stdout
+    assert "python3-sysible ->" in r.stdout, r.stdout
+
+
+def test_a_cloud_init_that_errored_is_not_waited_on_for_ever(tmp_path):
+    """`error` and `disabled` are terminal: there is nothing more coming."""
+    r = _run_with_cloud_init(tmp_path, ["status: error"])
+    assert r.returncode == 0, r.stderr
+    assert "carrying on" not in r.stdout, r.stdout
