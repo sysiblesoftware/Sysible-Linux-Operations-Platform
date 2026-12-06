@@ -392,7 +392,7 @@ function TerraformViz({ model }) {
     </div>
   )
 }
-export function RunGrid({ stages, seedHosts = [], selectedStep = '', status = '' }) {
+export function RunGrid({ stages, seedHosts = [], selectedStep = '', selectedIndex = -1, status = '' }) {
   const [zoom, setZoom] = useState(1)
   const nudge = (d) => setZoom((z) => Math.min(3, Math.max(0.5, Math.round((z + d) * 10) / 10)))
   const grid = useMemo(() => runGrid(stages, seedHosts), [stages, seedHosts])
@@ -447,6 +447,30 @@ export function RunGrid({ stages, seedHosts = [], selectedStep = '', status = ''
     if (last && last.group === c.group && last.stageIndex === c.stageIndex) last.end = j
     else groups.push({ group: c.group, stageIndex: c.stageIndex, start: j, end: j })
   })
+  // A PIPELINE CAN RUN THE SAME ENGINE TWICE, and a run that builds then
+  // rebuilds has two steps both called "Terraform" over two identical sets of
+  // columns. Numbering them is the difference between "which Terraform is
+  // this" and a graphic you cannot read. Only names that actually repeat are
+  // numbered, so the common one-of-each run is left alone.
+  const seen = {}
+  groups.forEach((g) => { seen[g.group] = (seen[g.group] || 0) + 1 })
+  const nth = {}
+  groups.forEach((g) => {
+    if (seen[g.group] > 1) {
+      nth[g.group] = (nth[g.group] || 0) + 1
+      g.title = `${g.group} ${nth[g.group]}`
+    } else g.title = g.group
+  })
+  // WHAT IS RUNNING, IN WORDS. The dots say it per host; nothing said it once,
+  // and "I'm not sure what step it's on" is what the graphic was for.
+  let nowAt = null
+  for (let j = 0; j < cols.length && !nowAt; j++) {
+    const n = rows.filter((r) => r.cells[j] && r.cells[j].busy).length
+    if (n) {
+      const g = groups.find((x) => j >= x.start && j <= x.end)
+      nowAt = { label: cols[j].label, group: (g && g.title) || cols[j].group, n }
+    }
+  }
 
   return (
     <div className="viz">
@@ -455,6 +479,11 @@ export function RunGrid({ stages, seedHosts = [], selectedStep = '', status = ''
           <div className="flow-title">
             <span className="faint">RUN</span>
             <b>{waiting ? `${groups.length} step(s)` : `${n} machine(s) · ${groups.length} step(s)`}</b>
+            {nowAt && (
+              <span className="flow-now" title={`${nowAt.n} machine(s) in this step right now`}>
+                <i /> {nowAt.group} › {nowAt.label}
+              </span>
+            )}
           </div>
           <div className="spacer" />
           <div className="zoom-ctl">
@@ -465,7 +494,8 @@ export function RunGrid({ stages, seedHosts = [], selectedStep = '', status = ''
         </div>
         <div className="flow-legend faint">
           <span><i style={{ background: STATUS_COLOR.ok }} />done</span>
-          <span><i style={{ background: STATUS_COLOR.changed }} />changed / in progress</span>
+          <span><i style={{ background: STATUS_COLOR.changed }} />changed</span>
+          <span><i className="ring" style={{ borderColor: STATUS_COLOR.changed }} />running now</span>
           <span><i style={{ background: STATUS_COLOR.failed }} />failed</span>
           <span><i style={{ background: STATUS_COLOR.unreachable }} />unreachable</span>
           <span><i style={{ background: '#7d8ca3' }} />not yet</span>
@@ -480,7 +510,12 @@ export function RunGrid({ stages, seedHosts = [], selectedStep = '', status = ''
               {/* step band: name + extent, and a divider before each step after the first */}
               {groups.map((g, gi) => {
                 const x0 = colX(g.start), x1 = colX(g.end)
-                const on = selectedStep && g.group === selectedStep
+                // BY INDEX. Matching on the name lit up BOTH Terraform steps
+                // of a two-Terraform run at once, so the one marker that says
+                // "you are looking at this step" could not point at one.
+                const on = selectedIndex >= 0
+                  ? g.stageIndex === selectedIndex
+                  : (selectedStep && g.group === selectedStep)
                 return (
                   <g key={'g' + gi}>
                     {gi > 0 && (
@@ -503,7 +538,7 @@ export function RunGrid({ stages, seedHosts = [], selectedStep = '', status = ''
                     {g.end > g.start && (
                       <text x={(x0 + x1) / 2} y={12} fontSize="10.5" textAnchor="middle"
                             fill={on ? 'var(--accent)' : 'var(--muted)'}
-                            fontWeight={on ? 700 : 500}>{g.group}</text>
+                            fontWeight={on ? 700 : 500}>{g.title}</text>
                     )}
                   </g>
                 )
@@ -515,7 +550,9 @@ export function RunGrid({ stages, seedHosts = [], selectedStep = '', status = ''
                         stroke="var(--line)" strokeOpacity="0.5" strokeWidth="1" />
                   <text x={colX(j)} y={headerH - 10} fontSize="10.5" textAnchor="start"
                         fill={c.kind === 'stage'
-                          ? (selectedStep === c.group ? 'var(--accent)' : 'var(--text)')
+                          ? ((selectedIndex >= 0 ? c.stageIndex === selectedIndex
+                              : selectedStep === c.group)
+                             ? 'var(--accent)' : 'var(--text)')
                           : 'var(--muted)'}
                         fontWeight={c.kind === 'stage' ? 600 : 400}
                         transform={`rotate(-40 ${colX(j)} ${headerH - 10})`}>{trunc(c.label)}
@@ -566,6 +603,21 @@ export function RunGrid({ stages, seedHosts = [], selectedStep = '', status = ''
                               stroke={segColor(prev.status)} strokeWidth="1.8" strokeOpacity="0.8" />
                       )
                     })}
+                    {/* RUNNING NOW. `busy` has been computed per cell for as
+                        long as fleet.js has existed and was never drawn, so a
+                        step in progress and a step that finished having changed
+                        something were the same amber dot -- which is what made
+                        the graphic unreadable while a run was live. A pulsing
+                        ring, because colour alone was already spent. */}
+                    {r.cells.map((cell, j) => (cell.busy ? (
+                      <circle key={'b' + j} cx={colX(j)} cy={y} r={dotR + 2}
+                              fill="none" stroke={cell.color} strokeWidth="1.5">
+                        <animate attributeName="r" dur="1.4s" repeatCount="indefinite"
+                                 values={`${dotR + 1.5};${dotR + 5};${dotR + 1.5}`} />
+                        <animate attributeName="stroke-opacity" dur="1.4s"
+                                 repeatCount="indefinite" values="0.95;0.1;0.95" />
+                      </circle>
+                    ) : null))}
                     {r.cells.map((cell, j) => (
                       <circle key={'c' + j} cx={colX(j)} cy={y} r={dotR}
                               fill={HOLLOW.has(cell.status) ? 'transparent' : cell.color}
@@ -576,7 +628,9 @@ export function RunGrid({ stages, seedHosts = [], selectedStep = '', status = ''
                             this form. A real browser renders both forms correctly
                             (checked, React 18.3.1), so the tooltip was never broken --
                             this is to keep the dev console quiet. */}
-                        <title>{`${cell.step} · ${cell.label}: ${cell.word}` + (cell.detail ? ` (${cell.detail})` : '')}</title>
+                        <title>{`${cell.step} · ${cell.label}: ${cell.word}`
+                          + (cell.busy ? ' — running now' : '')
+                          + (cell.detail ? ` (${cell.detail})` : '')}</title>
                       </circle>
                     ))}
                     <text x={nameX} y={y + 4} fontSize="12.5" fill="var(--text)"

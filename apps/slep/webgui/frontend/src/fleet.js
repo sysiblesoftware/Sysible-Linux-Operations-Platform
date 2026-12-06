@@ -388,13 +388,28 @@ export function runGrid(stages, extra = []) {
           status: comp.status, word, color: TF_COLOR[comp.status] || HOST_COLOR.pending,
           detail: comp.took ? `in ${comp.took}` : (comp.elapsed || ''),
           step: c.group, label: c.label,
+          // WHAT IS HAPPENING RIGHT NOW. nodeState() has reported this for a
+          // whole step since it was written; the per-column cells never did, so
+          // the graphic drew a run in progress and a run that finished having
+          // changed something in the same amber dot -- the legend said
+          // "changed / in progress" out loud and nobody could tell which.
+          busy: comp.status === 'in-progress',
         }
       }
       if (c.kind === 'task') {
-        const st = effectiveTasks(s.model, name, !!(s.model && s.model.recap))[c.task] || 'pending'
+        const done = !!(s.model && s.model.recap)
+        const eff = effectiveTasks(s.model, name, done)
+        const st = eff[c.task] || 'pending'
+        // The task running NOW is the first still-pending one after a task that
+        // has reported. Task 0 is deliberately left unmarked: "about to start"
+        // and "this host has not been reached" look identical there, and the
+        // graphic must not claim the first.
+        const busy = !done && st === 'pending' && c.task > 0
+          && eff[c.task - 1] !== 'pending' && eff[c.task - 1] !== 'notrun'
         return {
           status: st, word: st === 'notrun' ? 'didn’t run' : st,
           color: HOST_COLOR[st] || HOST_COLOR.pending, step: c.group, label: c.label,
+          busy,
         }
       }
       const ns = nodeState(c.engine, s.model, name)

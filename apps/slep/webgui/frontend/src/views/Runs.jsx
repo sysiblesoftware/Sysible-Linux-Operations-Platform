@@ -398,7 +398,11 @@ export function RunLog({ runId, onBack, onOpenRun, backLabel = 'Runs' }) {
     // rather than changing what is drawn, so this hands over the sequence and
     // which step is selected, and nothing else. RunGrid derives the machines
     // itself (runGrid -> fleetFrom), so there is one place that decides them.
-    return { stageList: list, selectedStep: stepLabel(sel.engine) }
+    // The INDEX as well as the label: two steps of the same engine share a
+    // label, and the grid's selection marker cannot point at one of them
+    // from a name alone.
+    const selIdx = seq.length ? seq.findIndex((x) => x.id === runId) : 0
+    return { stageList: list, selectedStep: stepLabel(sel.engine), selectedIndex: selIdx }
   }, [seq, stages, runId, engine, model, seedHosts])
 
   return (
@@ -482,7 +486,8 @@ export function RunLog({ runId, onBack, onOpenRun, backLabel = 'Runs' }) {
               wanted. Selecting a step now highlights its COLUMNS instead of
               redrawing the diagram. Each cell keeps its own step's word. */}
           <RunGrid stages={fleet.stageList} seedHosts={seedHosts}
-                   selectedStep={fleet.selectedStep} status={status} />
+                   selectedStep={fleet.selectedStep} selectedIndex={fleet.selectedIndex}
+                   status={status} />
           {seq.length > 1 ? (
             // Overview: all stages side by side. Click a stage to MAXIMIZE it — that
             // stage becomes the selected run (log follows) and fills the pane; the
