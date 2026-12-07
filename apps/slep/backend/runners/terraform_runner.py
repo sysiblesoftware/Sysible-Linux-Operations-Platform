@@ -619,9 +619,19 @@ def _state_resources(project_id: int) -> list[dict] | None:
         data = json.loads(state.read_text() or "{}")
     except (OSError, ValueError):
         return None
-    return [{"type": r.get("type") or "", "name": r.get("name") or "",
-             "count": len(r.get("instances") or [])}
-            for r in (data.get("resources") or []) if r.get("mode") != "data"]
+    # `module` is the address prefix for a resource declared inside a module
+    # ("module.net"). SLEP's generated config has none, but the IDE lets the
+    # operator edit main.tf, and a reader that drops them would hand
+    # _destroy_targets a list that silently misses whole resources -- they would
+    # survive a destroy that reported success.
+    out = []
+    for r in (data.get("resources") or []):
+        if r.get("mode") == "data":
+            continue
+        mod = str(r.get("module") or "").strip()
+        out.append({"type": r.get("type") or "", "name": r.get("name") or "",
+                    "module": mod, "count": len(r.get("instances") or [])})
+    return out
 
 
 def _domains_in_state(project_id: int) -> list[str] | None:
@@ -630,7 +640,7 @@ def _domains_in_state(project_id: int) -> list[str] | None:
     res = _state_resources(project_id)
     if res is None:
         return None
-    return [f"libvirt_domain.{r['name']}[{i}]"
+    return [(r["module"] + "." if r.get("module") else "") + f"libvirt_domain.{r['name']}[{i}]"
             for r in res if r["type"] == "libvirt_domain"
             for i in range(r["count"])]
 
@@ -667,7 +677,8 @@ def _destroy_targets(project_id: int) -> list[str] | None:
         return None
     if not any(_is_base_volume(r) for r in res):
         return None
-    out = [f"{r['type']}.{r['name']}" for r in res if not _is_base_volume(r) and r["count"]]
+    out = [(r["module"] + "." if r.get("module") else "") + f"{r['type']}.{r['name']}"
+           for r in res if not _is_base_volume(r) and r["count"]]
     # Nothing but base images left. Destroying "everything else" is nothing, and a
     # plain destroy here would take the images -- so say so and target nothing.
     return out
@@ -1198,6 +1209,11 @@ def launch(run_id: int) -> None:
                 tail = ""
             return any(sig in tail for sig in _SCHEMA_MISMATCH)
 
+        # What the destroy means to KEEP, recorded before it runs so the claim can
+        # be checked against the result rather than asserted. See the check below.
+        _base_before = (_kept_base_volumes(run["project_id"])
+                        if action == "destroy" else set())
+
         rc = run_action(upgrade=False)
 
         # Self-heal tier 1 — stale provider lock: if the action failed with schema-
@@ -1339,6 +1355,24 @@ def launch(run_id: int) -> None:
         # is a true clean slate. Runs whether terraform destroy succeeded or not —
         # by-name removal is safe either way. Scoped to this project's prefix + pool.
         if action == "destroy":
+            # DID THE IMAGES ACTUALLY SURVIVE? A targeted destroy spares the base
+            # images because terraform does not destroy a target's dependencies
+            # and the base volume is upstream of every disk that clones it. That
+            # is the premise the whole change rests on, so it is CHECKED rather
+            # than trusted: if the images are gone, the next apply re-downloads
+            # them -- no worse than before this change, but the operator should
+            # hear it from the run and not from a twenty-minute wait.
+            if _base_before:
+                still = _kept_base_volumes(run["project_id"])
+                lost = sorted(_base_before - still)
+                if lost:
+                    emit(f"\n-- SLEP: the destroy removed base image(s) it meant to keep "
+                         f"({', '.join(lost)}). The next apply will download them again, as "
+                         f"it did before. Nothing is broken -- but the saving is not there, "
+                         f"so say so rather than leave you waiting on it.")
+                elif still:
+                    emit(f"-- SLEP: {len(still)} base image(s) survived the destroy as "
+                         f"intended; the next apply clones them.")
             if rc == 0:
                 # THE MACHINES ARE GONE; TAKE THEM OUT OF THE INVENTORY. Without
                 # this they stayed listed for ever, and the next pipeline's

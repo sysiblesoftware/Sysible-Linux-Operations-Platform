@@ -127,8 +127,12 @@ def test_the_destroy_runner_actually_calls_it(client, lab):
     from pathlib import Path
     src = (Path(__file__).resolve().parents[1] / "backend" / "runners"
            / "terraform_runner.py").read_text(encoding="utf-8")
+    # THE WHOLE BRANCH, not a byte count. This read src[i:i + 1200] and broke the
+    # moment anything was added above the call -- a test that fails because a
+    # comment grew teaches nothing and trains you to widen the window. Slice to
+    # the end of the run instead, which is the one line that always follows.
     i = src.index('if action == "destroy":')
-    block = src[i:i + 1200]
+    block = src[i:src.index('== finished: exit code', i)]
     assert "_reconcile_project_inventory" in block, (
         "a successful destroy does not take its machines out of the inventory")
     assert block.index("if rc == 0:") < block.index("_reconcile_project_inventory"), (

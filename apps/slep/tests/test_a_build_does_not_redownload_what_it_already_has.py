@@ -181,3 +181,106 @@ def test_it_says_which_image_it_is_waiting_on(proj):
     said = []
     tr._apply_parallelism(1, said.append)
     assert "rocky-lab" in "\n".join(said), said
+
+
+# ------------------------------- the premises the whole fix rests on
+
+def test_the_base_image_is_UPSTREAM_of_the_disks_that_clone_it(proj):
+    """THE PREMISE. Keeping the base image through a destroy works because
+    terraform does not destroy a target's DEPENDENCIES -- and the base volume is
+    a dependency of each disk (`base_volume_id = libvirt_volume.base_X.id`), not
+    a dependent of it.
+
+    If the generator ever flips that -- say by giving the base volume a
+    reference to something per-VM -- the direction reverses and targeting the
+    disks would take the image with them. Pinned here because the config is the
+    half of this that lives in SLEP."""
+    import re
+    main = (proj / "main.tf").read_text()
+    for slug in ("rocky_lab", "suse_lab"):
+        disk = re.search(r'resource "libvirt_volume" "disk_%s" \{(.*?)\n\}' % slug,
+                         main, re.S)
+        assert disk, slug
+        assert f"base_volume_id = libvirt_volume.base_{slug}.id" in disk.group(1), disk.group(1)
+        base = re.search(r'resource "libvirt_volume" "base_%s" \{(.*?)\n\}' % slug,
+                         main, re.S)
+        assert base, slug
+        assert "disk_" not in base.group(1) and "vm_" not in base.group(1), (
+            "the base image now references a per-VM resource, which reverses the "
+            "dependency and makes a targeted destroy take it: " + base.group(1))
+
+
+def test_every_resource_the_generator_emits_is_either_targeted_or_a_base_image(proj):
+    """NOTHING MAY BE MISSED. The target list is built from state rather than
+    from a list of types somebody remembered to update, so a resource type added
+    to the generator later is covered without touching this code. Proved by
+    deriving the set from the generated config itself."""
+    import re
+    main = (proj / "main.tf").read_text()
+    declared = set(re.findall(r'resource "([a-z_]+)" "([A-Za-z0-9_]+)"', main))
+    _state(proj, *[(t, n, 2) for t, n in declared])
+    targeted = set(tr._destroy_targets(1))
+    for t, n in declared:
+        addr = f"{t}.{n}"
+        if n.startswith("base_"):
+            assert addr not in targeted, f"{addr} is a base image and must survive"
+        else:
+            assert addr in targeted, f"{addr} would survive a destroy and should not"
+
+
+def test_a_resource_inside_a_module_is_not_dropped(proj):
+    """The IDE lets the operator edit main.tf. A state reader that ignored a
+    module's resources would hand _destroy_targets a list that quietly misses
+    them -- they would survive a destroy that reported success."""
+    proj.joinpath("terraform.tfstate").write_text(json.dumps({"version": 4, "resources": [
+        {"type": "libvirt_volume", "name": "base_rocky_lab", "instances": [{}]},
+        {"module": "module.extra", "type": "libvirt_domain", "name": "vm_extra",
+         "instances": [{"index_key": 0}]},
+    ]}))
+    assert tr._destroy_targets(1) == ["module.extra.libvirt_domain.vm_extra"]
+
+
+def test_a_data_source_is_never_a_destroy_target(proj):
+    """Data sources are read, not created; targeting one is meaningless."""
+    proj.joinpath("terraform.tfstate").write_text(json.dumps({"version": 4, "resources": [
+        {"type": "libvirt_volume", "name": "base_rocky_lab", "instances": [{}]},
+        {"mode": "data", "type": "libvirt_network", "name": "lookup", "instances": [{}]},
+        {"mode": "managed", "type": "libvirt_domain", "name": "vm_rocky_lab",
+         "instances": [{"index_key": 0}]},
+    ]}))
+    assert tr._destroy_targets(1) == ["libvirt_domain.vm_rocky_lab"]
+
+
+# ------------------------------------ the claim is checked, not asserted
+
+def _destroy_block():
+    src = open(tr.__file__.replace(".pyc", ".py")).read()
+    i = src.index('if action == "destroy":\n            # DID THE IMAGES')
+    return src[i:src.index("_deep_destroy_libvirt(run", i)]
+
+
+def test_the_destroy_records_what_it_meant_to_keep_before_it_runs():
+    """A check after the fact needs a before. Reading the state only afterwards
+    could not tell "kept" from "never had one"."""
+    src = open(tr.__file__.replace(".pyc", ".py")).read()
+    i = src.index("_base_before = (_kept_base_volumes(")
+    j = src.index("rc = run_action(upgrade=False)", i)
+    assert j > i, "the snapshot must be taken BEFORE the destroy runs"
+    assert 'if action == "destroy"' in src[i:j]
+
+
+def test_a_destroy_that_loses_the_images_says_so():
+    """THE POINT OF THE CHECK. Keeping them through a targeted destroy rests on
+    terraform sparing a target's dependencies -- true as far as I can establish,
+    and NOT something this repository can execute to prove. So the run checks
+    its own claim: if the images are gone the next apply just re-downloads, as
+    before, and the operator hears it here instead of from a 20-minute wait."""
+    blk = _destroy_block()
+    assert "_base_before - still" in blk, blk
+    assert "download them again" in blk, blk
+
+
+def test_a_destroy_that_keeps_them_says_that_too():
+    """Silence on success would leave the operator guessing which way it went."""
+    blk = _destroy_block()
+    assert "survived the destroy as" in blk, blk
