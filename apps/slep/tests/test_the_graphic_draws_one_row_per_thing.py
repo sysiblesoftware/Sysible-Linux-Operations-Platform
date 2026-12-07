@@ -28,6 +28,7 @@ shared resource is its address -- and labels are only what gets drawn.
 Run: pytest tests/test_the_graphic_draws_one_row_per_thing.py
 """
 import json
+import re
 
 import pytest
 
@@ -90,7 +91,7 @@ def _grid(stages):
         "const g = runGrid(stages)\n"
         "process.stdout.write(JSON.stringify({\n"
         "  cols: g.cols.map((c) => c.label),\n"
-        "  rows: g.rows.map((r) => ({ name: r.name, shared: r.shared,\n"
+        "  rows: g.rows.map((r) => ({ name: r.name,\n"
         "    cells: r.cells.map((c) => ({ word: c.word, status: c.status,\n"
         "                                 detail: c.detail })) })) }))\n"
         % (src("runParse.js"), src("fleet.js")),
@@ -108,31 +109,95 @@ def _cell(g, row, col):
     return next(r for r in g["rows"] if r["name"] == row)["cells"][i]
 
 
-# ------------------------------------------------- the base image is on screen
+# ------------------------------------------ a qcow2 is not a machine
 
-def test_a_base_image_still_downloading_has_its_own_row():
-    """The thing the run was actually waiting for, finally drawn."""
+def test_no_row_is_drawn_for_a_base_image():
+    """Rows are MACHINES. Reported, in capitals: "WHY IS THIS STILL SHOWING
+    QCOWS? ... IT MAKES NO SENSE."
+
+    Base images briefly had rows of their own, as an answer to the step panel
+    listing SHARED INFRASTRUCTURE while the graphic showed nothing of it. That
+    was the wrong answer: it put four disk files in a list of machines and made
+    the header read "12 machine(s)" for eight machines. What the operator needs
+    is on the machine that is held up, not beside it.
+    """
     g = _grid([{"engine": "terraform", "status": "running", "log": APPLY}])
-    assert "rocky-lab-base.qcow2" in _names(g), (
-        "the base image the whole build is waiting on is still invisible")
-    c = _cell(g, "rocky-lab-base.qcow2", "disk")
-    assert c["status"] == "in-progress" and c["word"] == "building", c
-    assert "5m40s" in c["detail"], (
-        f"it does not say how long it has been going: {c['detail']}")
+    assert not [n for n in _names(g) if n.endswith(".qcow2")], _names(g)
+    assert sorted(_names(g)) == ["rocky-lab-1", "rocky-lab-2",
+                                 "suse-lab-1", "suse-lab-2"], _names(g)
 
 
-def test_a_base_image_that_is_done_says_so():
+def test_the_header_counts_machines_and_the_drawing_agrees():
+    """Reported, in capitals: "WHY DOES IT SAY 12 MACHINES? A QCOW IS NOT A
+    MACHINE." Eight machines and four base images read as "12 machine(s)".
+
+    Through RunGrid to the markup, because the model being right is not the
+    picture: four machines, four drawn labels, header says four. The base image
+    appears once -- in the tooltip of the machines it is holding up.
+    """
+    out, err = render_jsx(
+        "import { renderToStaticMarkup } from 'react-dom/server'\n"
+        "import { parseTerraform } from %s\n"
+        "import { RunGrid } from %s\n"
+        "const model = parseTerraform(process.argv[2])\n"
+        "process.stdout.write(renderToStaticMarkup(\n"
+        "  <RunGrid stages={[{ engine: 'terraform', status: 'running', model }]}\n"
+        "           selectedIndex={0} status='running' />))\n"
+        % (src("runParse.js"), src("views", "RunViz.jsx")),
+        _TMP[0], argv=(APPLY,))
+    assert err is None, f"RunGrid threw:\n{err}"
+    assert "<b>4 machine(s) · 1 step(s)</b>" in out, (
+        "the header is counting something that is not a machine: "
+        + str(re.findall(r"<b>[^<]*</b>", out)))
+    drawn = sorted(re.findall(r"<text[^>]*ui-monospace[^>]*>([^<]*)</text>", out))
+    assert drawn == ["rocky-lab-1", "rocky-lab-2", "suse-lab-1", "suse-lab-2"], drawn
+    assert out.count("rocky-lab-base.qcow2") and all(
+        "waiting for rocky-lab-base.qcow2" in out[m.start() - 60:m.end()]
+        for m in re.finditer(r"rocky-lab-base\.qcow2", out)), (
+        "the base image is drawn as something other than a machine's reason for waiting")
+
+
+def test_a_machine_says_which_base_image_it_is_waiting_for():
+    """The original complaint, answered where it belongs.
+
+    rocky's base image is still downloading and suse's is in. A build standing
+    still for ten minutes has to say why, on the machine standing still.
+    """
     g = _grid([{"engine": "terraform", "status": "running", "log": APPLY}])
-    assert _cell(g, "suse-lab-base.qcow2", "disk")["word"] == "created"
+    c = _cell(g, "rocky-lab-1", "disk")
+    assert "waiting for rocky-lab-base.qcow2" in c["detail"], c
+    assert "5m40s" in c["detail"], f"it does not say how long: {c['detail']}"
 
 
-def test_a_shared_resource_is_hollow_where_it_does_not_belong():
-    """It has no cloud-init and no domain, and must not imply it is pending."""
+def test_a_machine_whose_base_image_is_ready_says_nothing_about_it():
+    """Only the ones actually held up. Otherwise it is noise on every row."""
     g = _grid([{"engine": "terraform", "status": "running", "log": APPLY}])
-    for col in ("cloud-init", "machine"):
-        c = _cell(g, "rocky-lab-base.qcow2", col)
-        assert c["status"] == "absent", (col, c)
-        assert "shared infrastructure" in c["detail"], c["detail"]
+    assert "waiting for" not in _cell(g, "suse-lab-1", "disk")["detail"]
+
+
+def test_a_failure_still_wins_over_something_merely_slow():
+    """Failure is the more important thing to say, and must not be replaced.
+
+    This needs a group with TWO shared resources, one failed and one still
+    going -- SLEP's generator emits exactly one per group (the base image), so
+    the state only arises in a hand-edited main.tf, which the IDE invites. Here
+    the base image has failed while a network the operator added is still
+    coming up. The machine says it is blocked, not that it is waiting.
+    """
+    log = APPLY + "\n".join(
+        _plan("libvirt_network", "net_rocky_lab", "rocky-lab-net") + [
+            "libvirt_network.net_rocky_lab: Still creating... [10s elapsed]",
+            "",
+            "Error: context deadline exceeded",
+            "",
+            "  with libvirt_volume.base_rocky_lab,",
+            '  on main.tf line 17, in resource "libvirt_volume" "base_rocky_lab" {',
+            "",
+        ])
+    g = _grid([{"engine": "terraform", "status": "failed", "log": log}])
+    c = _cell(g, "rocky-lab-1", "disk")
+    assert c["word"] == "blocked", c
+    assert "failed" in c["detail"] and "waiting for" not in c["detail"], c
 
 
 # --------------------------------------------------- one machine, one row
@@ -232,55 +297,3 @@ def test_a_host_ansible_knows_but_terraform_never_built_still_gets_a_row():
          "ansible": ANSIBLE_LOG.replace("rocky-lab-1", "bare-metal-7")},
     ])
     assert "bare-metal-7" in _names(g), _names(g)
-
-
-def test_a_shared_resource_of_its_own_kind_still_gets_a_column():
-    """A network is shared infrastructure that no machine has a component of.
-
-    The columns are built from the component kinds present, and that used to
-    mean MACHINE components only — so a row would appear for the network with
-    no column to sit in, and draw "none" across the whole line. Every other
-    test here uses base images, and machines have disks, so the column was
-    already there and this line could be deleted with them all still green.
-    """
-    log = "\n".join(
-        _plan("libvirt_network", "homelab", "homelab")
-        + _plan("libvirt_domain", "vm_web[0]", "web-1")
-        + ["libvirt_network.homelab: Still creating... [12s elapsed]"])
-    g = _grid([{"engine": "terraform", "status": "running", "log": log}])
-    assert "network" in g["cols"], (
-        f"the network has a row but no column to say anything in: {g['cols']}")
-    c = _cell(g, "homelab", "network")
-    assert c["status"] == "in-progress" and c["word"] == "building", c
-    # And the machine honestly has no network component of its own.
-    assert _cell(g, "web-1", "network")["status"] == "absent"
-
-
-# ------------------------------------------------- a disk image is not a machine
-
-def test_the_row_says_whether_it_is_a_machine():
-    """The header counts machines, and the NAME cannot tell it which is which.
-
-    Giving shared infrastructure rows of its own made the header count rows, so
-    eight machines and four qcow2 files read as "12 machine(s)". The row has to
-    carry what it is.
-    """
-    g = _grid([{"engine": "terraform", "status": "running", "log": APPLY}])
-    by = {r["name"]: r for r in g["rows"]}
-    assert by["rocky-lab-1"]["shared"] is False
-    assert by["rocky-lab-base.qcow2"]["shared"] is True
-    machines = [r for r in g["rows"] if not r["shared"]]
-    assert sorted(r["name"] for r in machines) == [
-        "rocky-lab-1", "rocky-lab-2", "suse-lab-1", "suse-lab-2"], machines
-    assert len([r for r in g["rows"] if r["shared"]]) == 2
-
-
-def test_a_host_ansible_knows_is_counted_as_a_machine():
-    """Not everything non-shared is a Terraform machine, and that is fine."""
-    g = _grid([
-        {"engine": "terraform", "status": "success", "log": APPLY},
-        {"engine": "ansible", "status": "success",
-         "ansible": ANSIBLE_LOG.replace("rocky-lab-1", "bare-metal-7")},
-    ])
-    by = {r["name"]: r for r in g["rows"]}
-    assert by["bare-metal-7"]["shared"] is False

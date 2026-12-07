@@ -414,17 +414,9 @@ export function RunGrid({ stages, seedHosts = [], selectedStep = '', selectedInd
   if (!cols.length) return null
   const waiting = rows.length === 0
 
-  // `n` IS EVERY ROW DRAWN, and it has to stay that way: rowH, bodyH, step and
-  // rowY all size the picture from it, so counting anything less draws twelve
-  // rows into eight rows of space. Repointing it at the machine count did
-  // exactly that, and the empty-grid test caught it.
+  // Every row is a machine again -- base images are reported on the machines
+  // waiting for them, not as rows of their own.
   const n = rows.length
-  // The HEADER is the one place that wants machines only. Shared infrastructure
-  // got rows of its own so a base image downloading could be seen, and the
-  // header went on counting rows -- so eight machines and four qcow2 files read
-  // as "12 machine(s)". A disk image is not a machine.
-  const machineCount = rows.filter((r) => !r.shared).length
-  const sharedCount = rows.length - machineCount
   const m = cols.length
   // A label rotated to vertical occupies its FONT HEIGHT horizontally, not its
   // length -- so it fits columns an angled label could not, and the cutoff that
@@ -483,7 +475,7 @@ export function RunGrid({ stages, seedHosts = [], selectedStep = '', selectedInd
   // and "I'm not sure what step it's on" is what the graphic was for.
   let nowAt = null
   for (let j = 0; j < cols.length && !nowAt; j++) {
-    const n = rows.filter((r) => !r.shared && r.cells[j] && r.cells[j].busy).length
+    const n = rows.filter((r) => r.cells[j] && r.cells[j].busy).length
     if (n) {
       const g = groups.find((x) => j >= x.start && j <= x.end)
       nowAt = { label: cols[j].label, group: (g && g.title) || cols[j].group, n }
@@ -497,8 +489,7 @@ export function RunGrid({ stages, seedHosts = [], selectedStep = '', selectedInd
           <div className="flow-title">
             <span className="faint">RUN</span>
             <b>{waiting ? `${groups.length} step(s)`
-              : `${machineCount} machine(s)${sharedCount ? ` · ${sharedCount} shared` : ''}`
-                + ` · ${groups.length} step(s)`}</b>
+              : `${n} machine(s) · ${groups.length} step(s)`}</b>
             {nowAt && (
               <span className="flow-now" title={`${nowAt.n} machine(s) in this step right now`}>
                 <i /> {nowAt.group} › {nowAt.label}

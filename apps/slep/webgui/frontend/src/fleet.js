@@ -137,6 +137,20 @@ export function blockedGroups(model) {
   return out
 }
 
+// The shared resource each group is waiting ON, by group slug -- the base image
+// still downloading while its machines sit at "not yet". Reported on those
+// machines rather than as a row of its own: a build standing still for ten
+// minutes should say WHY on the machine that is standing still.
+export function waitingOnShared(model) {
+  const out = {}
+  for (const r of sharedOf(model)) {
+    if (r.status !== 'in-progress') continue
+    const m = r.addr.match(SHARED_GROUP)
+    if (m) out[m[1]] = r
+  }
+  return out
+}
+
 // Terraform's own sub-steps. A VM is not one action: it is a disk, a cloud-init
 // image, a NIC and the domain itself, and a build that stalls does it on ONE of
 // them. Collapsing all four into a single dot threw that away.
@@ -170,9 +184,6 @@ export function terraformComps(model) {
   // kind, must not produce an empty column or lose one.
   const kinds = new Set()
   for (const m of machinesOf(model)) for (const c of m.comps) kinds.add(c.kind)
-  // Shared infrastructure counts too, or a base image has a row and no column
-  // to put itself in -- it would draw a row of "none" and say nothing.
-  for (const r of sharedOf(model)) kinds.add(r.kind)
   return [...kinds].sort((a, b) =>
     (TF_COMP_ORDER[a] ?? 9) - (TF_COMP_ORDER[b] ?? 9) || a.localeCompare(b))
 }
@@ -181,9 +192,6 @@ export function terraformComps(model) {
 // step happened to know its name. Rows are reconciled on this; labels are only
 // what gets drawn.
 export const machineKey = (m) => `m:${m.group}#${m.idx}`
-// Shared infrastructure is identified by its address -- there is exactly one
-// libvirt_volume.base_rocky_lab however many steps touch it.
-export const sharedKey = (r) => `s:${r.addr}`
 
 // Everything the graphic draws a row for, in order, each with its identity.
 //
@@ -229,12 +237,11 @@ export function rowsFrom(stages, extra = []) {
       for (const m of machinesOf(s.model)) {
         push(machineKey(m), (best.get(machineKey(m)) || {}).name || machineLabel(m), true)
       }
-      // SHARED INFRASTRUCTURE GETS ROWS. A base image is a resource with its
-      // own lifecycle and it is routinely the slowest thing in the run -- the
-      // step panel has always listed these, and the graphic drew nothing, so a
-      // build sitting still for ten minutes on a base image that is downloading
-      // looked like a build sitting still for no reason.
-      for (const r of sharedOf(s.model)) push(sharedKey(r), sharedLabel(r), !!r.name)
+      // NO ROWS FOR SHARED INFRASTRUCTURE. A qcow2 is not a machine, and rows
+      // in this graphic are machines. Giving base images rows of their own to
+      // show their progress was the wrong answer to "this is not being
+      // reflected" -- it is reflected on the machines WAITING for it, below,
+      // where it means something to the person reading.
     } else {
       for (const n of namesOf(s && s.engine, s && s.model)) if (n) push(rowKey(n), n, true)
     }
@@ -242,10 +249,6 @@ export function rowsFrom(stages, extra = []) {
   for (const n of extra || []) if (n) push(rowKey(n), n, true)
   return [...byKey.values()].map(({ key, name }) => ({ key, name }))
 }
-
-// What a shared resource is called on the graph: its own name when terraform's
-// plan gave one (rocky-lab-base.qcow2), else its address.
-export const sharedLabel = (r) => r.name || r.addr
 
 export const machineLabel = (m) =>
   m.name || (m.group ? `${m.group} #${m.idx + 1}` : `Machine ${m.idx + 1}`)
@@ -470,30 +473,17 @@ export function runGrid(stages, extra = []) {
   })
   const rows = fleetRows.map(({ name, key }) => ({
     name,
-    // The row's identity travels with it: a view that counts machines has to be
-    // able to tell a machine from a base image, and the NAME cannot say.
     key,
-    shared: key.startsWith('s:'),
     cells: cols.map((c) => {
       const s = list[c.stageIndex] || {}
       if (c.kind === 'tfcomp') {
-        // A SHARED RESOURCE IS ITS OWN ROW with one component -- itself. It has
-        // no cloud-init and no domain, so every other column is honestly
-        // "not part of this machine" rather than a dot implying it is pending.
-        const shared = key.startsWith('s:')
-          ? sharedOf(s.model).find((r) => sharedKey(r) === key) : null
-        const m = shared ? null
-          : machinesOf(s.model).find((x) => machineKey(x) === key)
-        const comp = shared
-          ? (shared.kind === c.comp ? shared : null)
-          : m && m.comps.find((x) => x.kind === c.comp)
+        const m = machinesOf(s.model).find((x) => machineKey(x) === key)
+        const comp = m && m.comps.find((x) => x.kind === c.comp)
         if (!comp) {
           // This machine has no component of this kind. Saying "not yet" would be
           // a lie about something that is never coming.
           return { status: 'absent', word: 'none', color: HOST_COLOR.absent,
-                   detail: key.startsWith('s:')
-                     ? 'shared infrastructure — not part of a machine'
-                     : `this machine has no ${c.comp}`,
+                   detail: `this machine has no ${c.comp}`,
                    step: c.group, label: c.label }
         }
         const d = isDestroy(s.model)
@@ -502,6 +492,10 @@ export function runGrid(stages, extra = []) {
         // so this component never got its turn. It is not "planned" -- nothing
         // more is coming for it.
         const blocker = (pending && m) ? blockedGroups(s.model)[m.group] : null
+        // SAY WHAT IT IS WAITING FOR. Not a row of its own -- the reason sits
+        // on the machine that is held up by it.
+        const waitingFor = (pending && m && !blocker)
+          ? waitingOnShared(s.model)[m.group] : null
         // The step is over. Anything still planned or building never ran and
         // never will: the same lie effectiveTasks() already stopped telling
         // about Ansible tasks, told here about Terraform resources.
@@ -518,6 +512,9 @@ export function runGrid(stages, extra = []) {
             : (TF_COLOR[status] || HOST_COLOR.pending),
           detail: blocker
             ? `${blocker.addr} failed: ${blocker.error || 'see the step output'}`
+            : waitingFor
+              ? `waiting for ${waitingFor.name || waitingFor.addr}`
+                + (waitingFor.elapsed ? ` (${waitingFor.elapsed})` : '')
             : comp.error ? comp.error
               : comp.took ? `in ${comp.took}` : (comp.elapsed || ''),
           step: c.group, label: c.label,
