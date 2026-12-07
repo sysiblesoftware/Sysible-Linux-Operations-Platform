@@ -297,3 +297,65 @@ def test_a_host_ansible_knows_but_terraform_never_built_still_gets_a_row():
          "ansible": ANSIBLE_LOG.replace("rocky-lab-1", "bare-metal-7")},
     ])
     assert "bare-metal-7" in _names(g), _names(g)
+
+
+# ------------------------- what a row is called when the VM was never built
+
+#: The destroy the operator asked about: six VMs removed, and rocky's two
+#: cloud-init ISOs with nothing else, because run #175 died on rocky's base
+#: image before any rocky disk or domain existed.
+def _destroyed(kind, res, name):
+    return ['  # %s.%s will be destroyed' % (kind, res),
+            '  - resource "%s" "%s" {' % (kind, res),
+            '      - name = "%s" -> null' % name, '    }']
+
+
+DESTROY_175 = "\n".join(
+    [l for i in (0, 1)
+     for l in _destroyed("libvirt_cloudinit_disk", "ci_rocky_lab[%d]" % i,
+                         "rocky-lab-%d-ci.iso" % (i + 1))]
+    + [l for g in ("arch", "suse") for i in (0, 1) for l in
+       (_destroyed("libvirt_cloudinit_disk", "ci_%s_lab[%d]" % (g, i),
+                   "%s-lab-%d-ci.iso" % (g, i + 1))
+        + _destroyed("libvirt_domain", "vm_%s_lab[%d]" % (g, i),
+                     "%s-lab-%d" % (g, i + 1)))])
+
+
+def test_a_vm_that_only_left_an_iso_is_still_called_by_its_name():
+    """Reported: "Why does the destroy look like this" -- six rows of hostnames
+    and two reading "rocky_lab #1", the internal terraform slug.
+
+    Those two VMs never existed, so the only thing to destroy was their
+    cloud-init ISO, and naming a machine after its ISO is the mistake that drew
+    twelve rows for eight machines. But the hostname is IN the filename: SLEP
+    writes it as "<hostname>-ci.iso", so rocky-lab-1-ci.iso is rocky-lab-1."""
+    g = _grid([{"engine": "terraform", "status": "success", "log": DESTROY_175}])
+    assert sorted(_names(g)) == ["arch-lab-1", "arch-lab-2", "rocky-lab-1",
+                                 "rocky-lab-2", "suse-lab-1", "suse-lab-2"], _names(g)
+
+
+def test_the_iso_filename_is_never_the_row_label():
+    """The twelve-rows bug, which this must not reintroduce: the LABEL is the
+    hostname, never the filename."""
+    g = _grid([{"engine": "terraform", "status": "success", "log": DESTROY_175}])
+    assert not [n for n in _names(g) if n.endswith(".iso")], _names(g)
+
+
+def test_a_name_is_only_read_out_of_something_shaped_like_an_iso():
+    """The guard. Without the -ci.iso suffix there is no known format to read,
+    and stripping a suffix off an arbitrary filename is how the label became a
+    filename in the first place."""
+    log = "\n".join(_destroyed("libvirt_cloudinit_disk", "ci_rocky_lab[0]",
+                               "rocky-lab-seed.img"))
+    assert _names(_grid([{"engine": "terraform", "status": "success", "log": log}])) \
+        == ["rocky-lab #1"], _names(_grid([{"engine": "terraform", "status": "success", "log": log}]))
+
+
+def test_the_last_resort_label_is_not_an_internal_slug():
+    """"rocky_lab #1" put terraform's own identifier on screen next to six real
+    hostnames. If there is nothing to read a name from, at least spell it the way
+    every other row is spelled."""
+    log = "\n".join(_destroyed("libvirt_cloudinit_disk", "ci_rocky_lab[0]",
+                               "rocky-lab-seed.img"))
+    assert "_" not in _names(_grid([{"engine": "terraform", "status": "success",
+                                     "log": log}]))[0]

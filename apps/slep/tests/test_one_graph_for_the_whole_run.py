@@ -727,6 +727,13 @@ def test_the_legend_names_every_state_the_grid_can_draw():
         assert word in legend, word
     # The apostrophe is an HTML entity in the source (&rsquo;), not the glyph.
     assert "didn&rsquo;t run" in legend or "didn\u2019t run" in legend
+    # The hollow grey dot, which had no entry at all and is the one that prompts
+    # the question -- a destroy of a group whose VMs were never built draws it on
+    # every column but cloud-init. Asked about verbatim: "Why does the destroy
+    # look like this".
+    assert "not part of this machine" in legend, legend
+    assert "HOST_COLOR.absent" in legend, (
+        "the legend swatch is a copy of the colour, not the colour the dot uses")
 
 
 def test_the_selected_step_is_marked_by_a_rule_not_a_wash():

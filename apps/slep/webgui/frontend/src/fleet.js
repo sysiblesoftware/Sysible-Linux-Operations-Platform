@@ -250,8 +250,29 @@ export function rowsFrom(stages, extra = []) {
   return [...byKey.values()].map(({ key, name }) => ({ key, name }))
 }
 
+// WHAT A ROW IS CALLED. The domain's own name first; then the hostname read out
+// of the cloud-init ISO; then group + index.
+//
+// The middle one is why this is not a one-liner. A destroy of a group whose VMs
+// never got built has only the ISOs to work with -- run #175 died on rocky's
+// base image, so rocky's disks and domains were never created -- and the rows
+// came out "rocky_lab #1": the internal terraform slug, underscore and all,
+// beside six rows of real hostnames.
+//
+// The hostname is right there in the filename. SLEP generates the ISO as
+// "<hostname>-ci.iso" (infra.py), so rocky-lab-1-ci.iso IS rocky-lab-1. That is
+// reading a name out of a known format, not the mistake that drew twelve rows
+// for eight machines -- THAT was using the filename itself as the label, and the
+// guard is the suffix: no -ci.iso, no derivation.
+const CI_NAME = /^(.+)-ci\.iso$/i
+const fromCloudInit = (m) => {
+  const c = (m.comps || []).find((x) => x.kind === 'cloud-init' && CI_NAME.test(x.name || ''))
+  return c ? c.name.match(CI_NAME)[1] : ''
+}
+
 export const machineLabel = (m) =>
-  m.name || (m.group ? `${m.group} #${m.idx + 1}` : `Machine ${m.idx + 1}`)
+  m.name || fromCloudInit(m)
+  || (m.group ? `${m.group.replace(/_/g, '-')} #${m.idx + 1}` : `Machine ${m.idx + 1}`)
 
 // Is this Terraform run tearing down rather than building? Drives the wording so a
 // teardown reads destroyed/destroying instead of created/building.

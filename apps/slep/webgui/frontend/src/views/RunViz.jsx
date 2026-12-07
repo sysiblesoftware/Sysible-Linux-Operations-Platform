@@ -2,7 +2,7 @@ import { CopyButton } from '../ui.jsx'
 import React, { useState, useMemo } from 'react'
 import {
   TF_COLOR, TF_COMP_ORDER, compKind, machinesOf, machineLabel, sharedOf,
-  isDestroy as isTeardown, runGrid, HOLLOW, ENDED_STEP,
+  isDestroy as isTeardown, runGrid, HOLLOW, ENDED_STEP, HOST_COLOR,
 } from '../fleet.js'
 
 // AAP-style run visualizations. Each takes the parsed model from runParse.js and
@@ -512,6 +512,10 @@ export function RunGrid({ stages, seedHosts = [], selectedStep = '', selectedInd
           <span><i style={{ background: '#7d8ca3' }} />not yet</span>
           <span><i style={{ background: 'transparent', border: `2px solid ${STATUS_COLOR.ok}` }} />no change</span>
           <span><i style={{ background: 'transparent', border: `2px solid ${STATUS_COLOR.notrun}` }} />didn&rsquo;t run</span>
+          {/* The hollow grey dot had no entry at all, and it is exactly the one
+              that prompts the question: a destroy of a group whose VMs were
+              never built shows it on every column but cloud-init. */}
+          <span><i style={{ background: 'transparent', border: `2px solid ${HOST_COLOR.absent}` }} />not part of this machine</span>
           <span className="faint">&mdash; hover a dot for the step&rsquo;s own word</span>
         </div>
         <div className="flow-resize flow-fit">
