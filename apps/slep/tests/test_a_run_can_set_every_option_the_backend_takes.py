@@ -176,10 +176,31 @@ def test_forks_passes_a_sane_value_through(good, expect):
     assert any("at a time" in n for n in notes), notes
 
 
-def test_an_unset_forks_leaves_ansibles_own_default_alone():
-    """Empty means 'do not pass the flag', not 'pass zero'. Ansible's default is
-    5 and a run that does not mention forks must keep it."""
+def test_an_unset_forks_is_not_turned_into_zero():
+    """Empty means 'the step did not say', not 'pass zero' -- `--forks 0` is not
+    a thing. build_options reports only what the step asked for, so it stays out
+    of argv here.
+
+    IT DOES NOT MEAN ANSIBLE'S 5 SURVIVES. The runner fills that silence with
+    FORKS_DEFAULT when it assembles the command (see the test below): 5 is a
+    number from an era of far smaller fleets, and at a hundred VMs it is twenty
+    waves. This test used to assert the 5, in the same file as a runner comment
+    calling it "a 1970s-polite number on a fleet"."""
     from backend.runners.ansible_runner import build_options
     for empty in (None, "", 0, "0"):
         argv, _, err = build_options({"forks": empty})
         assert not err and "--forks" not in argv, (empty, argv, err)
+
+
+def test_a_run_that_says_nothing_about_forks_still_gets_a_fleet_sized_one():
+    """The default is applied where the command is built, so build_options stays
+    a faithful report of the step and every exact-argv test keeps working."""
+    import re
+    from backend.runners import ansible_runner as ar
+    src = open(ar.__file__.replace(".pyc", ".py")).read()
+    i = src.index("opt_argv, opt_notes, opt_err = build_options(opts)")
+    j = src.index("for note in opt_notes:", i)
+    assert 'if "--forks" not in opt_argv' in src[i:j], src[i:j]
+    assert "FORKS_DEFAULT" in src[i:j]
+    assert ar.FORKS_DEFAULT > 5, "that is ansible's own default, which is the thing being fixed"
+    assert ar.FORKS_DEFAULT <= ar.FORKS_MAX

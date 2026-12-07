@@ -6292,6 +6292,51 @@ def _autobuild_infra_inventory(project_id: int, run=None, emit=None):
     return iid, name, n
 
 
+# ----------------------------------------------------- per-host work, in parallel
+#
+# Every "do this to each VM" loop here was a plain `for`, and each turn of it is a
+# subprocess that waits on the network: an SSH probe (30s timeout), an agent
+# install (180s). That is invisible at four VMs and decides the product at a
+# hundred -- 100 enrolments at 15s each is 25 minutes in series and about two
+# minutes twenty at a time, and a single unreachable host costs its whole timeout
+# before the next one is even tried.
+#
+# Bounded on purpose. Each worker holds an SSH process and its file handles on the
+# SLEP container, and the enrolment workers also each ask the Controller for a
+# one-time bundle; turning a hundred of those loose at once trades one scaling
+# problem for another. The same reasoning caps Ansible's --forks.
+_PER_HOST_WORKERS = 20
+
+
+def _per_host(items, fn, workers: int = _PER_HOST_WORKERS):
+    """Run fn over items concurrently, returning results IN INPUT ORDER.
+
+    Order matters: these results are printed as a per-host verdict list and
+    zipped back against the host list, so completion order would scramble which
+    line belongs to which machine. An exception in fn comes back as the result
+    for that item rather than killing the batch -- one unreachable VM must not
+    take the other ninety-nine with it."""
+    items = list(items)
+    if not items:
+        return []
+    if len(items) == 1:
+        try:
+            return [fn(items[0])]
+        except Exception as e:  # noqa: BLE001
+            return [e]
+    import concurrent.futures as _cf
+    out = [None] * len(items)
+    with _cf.ThreadPoolExecutor(max_workers=max(1, min(workers, len(items)))) as ex:
+        futs = {ex.submit(fn, it): i for i, it in enumerate(items)}
+        for f in _cf.as_completed(futs):
+            i = futs[f]
+            try:
+                out[i] = f.result()
+            except Exception as e:  # noqa: BLE001
+                out[i] = e
+    return out
+
+
 def _verify_infra_key_access(project_id: int, inventory_id: int, emit) -> None:
     """After apply, confirm SLEP can actually SSH into the new VMs with its managed
     key (through the project's jump host), streaming a per-host verdict into the
@@ -6351,15 +6396,23 @@ def _verify_infra_key_access(project_id: int, inventory_id: int, emit) -> None:
                 break
             if delay:
                 time.sleep(delay)
-            pending = [h for h in pending if not (reachable(h) and good.add(h["name"]) is None)]
+            # PROBED IN PARALLEL. One at a time, a host that is still booting
+            # costs its full 30-second timeout before the next is even tried, so
+            # at a hundred VMs a single pass of this loop was up to fifty minutes.
+            up = _per_host(pending, reachable)
+            good.update(h["name"] for h, ok in zip(pending, up) if ok is True)
+            pending = [h for h, ok in zip(pending, up) if ok is not True]
             if pending and i < 3:
                 emit(f"   … {len(pending)} not up yet — waiting (VMs may still be booting) …")
         # Last resort: install the key over the password login for the stragglers.
         if pending and password and shutil.which("sshpass"):
             emit(f"-- SLEP: {len(pending)} still unreachable by key — installing SLEP's key over the "
                  f"password login and re-checking …")
-            for h in list(pending):
-                if distribute(h) and reachable(h):
+            def _fix(h):
+                return distribute(h) and reachable(h)
+            fixed = _per_host(list(pending), _fix)
+            for h, ok in zip(list(pending), fixed):
+                if ok is True:
                     good.add(h["name"]); pending.remove(h)
                     emit(f"   ✓ {h['name']} — key installed over the password login, now reachable.")
         elif pending and password and not shutil.which("sshpass"):
@@ -7014,29 +7067,45 @@ def _enroll_infra_agents(project_id: int, controller_id=None, environment=None):
         raise HTTPException(status_code=400,
                             detail="SLEP has no managed SSH key yet — distribute it to the VMs first.")
     hosts = _infra_applied_hosts(project_id)
-    results, ok_n = [], 0
-    for h in hosts:
+
+    def _enroll_one(h):
+        """Fetch this VM's one-time bundle and install the agent over SSH.
+
+        ONE HOST'S WORTH OF WORK, so it can be run for many at once. As a serial
+        loop this was a Controller round-trip plus an SSH install (180s timeout)
+        per VM, in series: a hundred VMs at fifteen seconds each is twenty-five
+        minutes, and one unreachable VM cost three minutes before the next was
+        tried. Nothing here is shared between hosts -- each bundle is single-use
+        and fetched for that host alone -- so there is no order to preserve
+        beyond the result list, which _per_host keeps."""
         nm, ip = str(h.get("name") or ""), str(h.get("ip") or "")
         huser = str(h.get("user") or meta.get("ssh_user") or "root")
         if not ip:
-            results.append({"name": nm, "ip": "", "ok": False, "detail": "no IP yet"})
-            continue
+            return {"name": nm, "ip": "", "ok": False, "detail": "no IP yet"}
         try:
             zip_bytes = _fetch_agent_bundle_tofu(ctrl, environment=environment)
         except controller_import.ControllerImportError as e:
-            results.append({"name": nm, "ip": ip, "ok": False, "detail": str(e)})
-            continue
+            return {"name": nm, "ip": ip, "ok": False, "detail": str(e)}
         cmd = keydist.agent_install_cmd(bastion, f"{huser}@{ip}", mk)
         try:
             r = subprocess.run(cmd, input=base64.b64encode(zip_bytes).decode(),
                                capture_output=True, text=True, timeout=180)
         except subprocess.TimeoutExpired:
-            results.append({"name": nm, "ip": ip, "ok": False, "detail": "timed out installing the agent"})
-            continue
+            return {"name": nm, "ip": ip, "ok": False,
+                    "detail": "timed out installing the agent"}
         ok = r.returncode == 0 and "SLEP_AGENT_OK" in (r.stdout or "")
         detail = "agent installed — self-enrolling" if ok else keydist._err_line(r, bool(bastion))
-        ok_n += 1 if ok else 0
-        results.append({"name": nm, "ip": ip, "ok": ok, "detail": detail})
+        return {"name": nm, "ip": ip, "ok": ok, "detail": detail}
+
+    results = []
+    for h, r in zip(hosts, _per_host(hosts, _enroll_one)):
+        if isinstance(r, Exception):
+            # _per_host hands an exception back as that host's result rather than
+            # losing the other ninety-nine with it. Report it as that host's.
+            r = {"name": str(h.get("name") or ""), "ip": str(h.get("ip") or ""),
+                 "ok": False, "detail": f"enrolment failed: {r}"}
+        results.append(r)
+    ok_n = sum(1 for r in results if r.get("ok"))
     # Everything above only proves the installer ran. Ask the Controller what it
     # actually has before calling any of it enrolment.
     _confirm_enrolled(ctrl, results, bastion=bastion, keyfile=mk)

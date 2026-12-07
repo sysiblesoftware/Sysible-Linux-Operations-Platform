@@ -330,6 +330,13 @@ VERBOSITY_MAX = 4
 # connection on the control node, so a large value fails as resource errors that
 # read like target faults.
 FORKS_MAX = 100
+# What SLEP uses when the step does not say. Ansible's own default is 5
+# (config/base.yml DEFAULT_FORKS), a number from an era of far smaller fleets:
+# at 5 a hundred VMs configure in twenty waves, and even eight roll through in
+# two for no reason. 20 is a quarter of the ceiling above, so it stays inside the
+# same file-handle budget that FORKS_MAX was chosen for, while putting a typical
+# lab in one wave and a hundred VMs in five. A step that sets `forks` still wins.
+FORKS_DEFAULT = 20
 # Ansible tag names: identifiers, optionally comma-separated. Deliberately strict
 # — a typo here silently selects NO tasks and the run "succeeds" having done
 # nothing, which is the worst failure shape available.
@@ -1060,6 +1067,16 @@ def launch(run_id: int) -> None:
             if opt_err:
                 emit(f"!! {opt_err}")
                 raise RuntimeError(opt_err)
+            # THE FLEET DEFAULT, applied here rather than in build_options, which
+            # reports only what the step itself asked for. Ansible's own default
+            # is 5 (config/base.yml DEFAULT_FORKS) -- a number from an era of far
+            # smaller fleets. At 5 a hundred VMs configure in twenty waves and
+            # even a lab of eight rolls through in two, for nothing. A step that
+            # sets `forks` still wins; this only fills the silence.
+            if "--forks" not in opt_argv:
+                opt_argv += ["--forks", str(FORKS_DEFAULT)]
+                opt_notes.append(f"forks: {FORKS_DEFAULT} hosts at a time (SLEP's default; "
+                                 f"ansible's own is 5)")
             for note in opt_notes:
                 emit(f"-- {note}")
             # Extra vars go through a 0600 @file, not `-e k=v` on argv — a value the
