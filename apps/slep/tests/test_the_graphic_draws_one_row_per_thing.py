@@ -81,11 +81,12 @@ DESTROY = "\n".join(
 
 def _grid(stages):
     out, err = render_jsx(
-        "import { parseTerraform } from %s\n"
+        "import { parseTerraform, parseAnsible } from %s\n"
         "import { runGrid } from %s\n"
         "const inp = JSON.parse(process.argv[2])\n"
         "const stages = inp.map((s) => ({ engine: s.engine, status: s.status,\n"
-        "  model: s.log === undefined ? s.model : parseTerraform(s.log) }))\n"
+        "  model: s.log !== undefined ? parseTerraform(s.log)\n"
+        "       : s.ansible !== undefined ? parseAnsible(s.ansible) : s.model }))\n"
         "const g = runGrid(stages)\n"
         "process.stdout.write(JSON.stringify({\n"
         "  cols: g.cols.map((c) => c.label),\n"
@@ -177,16 +178,60 @@ def test_a_machine_with_no_name_anywhere_still_gets_one_stable_row():
 
 # --------------------------------------------------------- no regressions
 
-def test_ansible_hosts_still_line_up_with_their_machines():
-    """A terraform row and the Ansible play's host are the same row."""
+# REAL ansible output. The first version of the test below hand-built a model
+# with `hostTasks` set and `hosts` empty -- and namesOf() reads `hosts`, so it
+# produced NO host names, no row was ever created for one, and the merge it
+# claimed to check was never exercised. It passed while the shipped graphic drew
+# every machine twice. Parsed output cannot be wrong about its own shape.
+ANSIBLE_LOG = """PLAY [Configure the lab] *******************************************************
+
+TASK [Gathering Facts] *********************************************************
+ok: [rocky-lab-1]
+ok: [rocky-lab-2]
+
+TASK [Ping the host] ***********************************************************
+ok: [rocky-lab-1]
+ok: [rocky-lab-2]
+
+PLAY RECAP *********************************************************************
+rocky-lab-1                : ok=2    changed=0    unreachable=0    failed=0
+rocky-lab-2                : ok=2    changed=0    unreachable=0    failed=0
+"""
+
+
+def test_ansible_hosts_land_on_the_machine_terraform_built():
+    """THE SECOND REPORT: "now it's doing 20 machines".
+
+    Eight machines drawn twice -- once from the build, once from the play that
+    configured them -- because machines were keyed by identity and hosts by
+    name, two namespaces that could never meet.
+    """
+    g = _grid([
+        {"engine": "terraform", "status": "success", "log": APPLY},
+        {"engine": "ansible", "status": "success", "ansible": ANSIBLE_LOG},
+    ])
+    for host in ("rocky-lab-1", "rocky-lab-2"):
+        assert _names(g).count(host) == 1, (
+            f"{host} is drawn twice: once as the machine Terraform built and "
+            f"once as the host Ansible configured. {_names(g)}")
+    # And the Ansible column really is on that one row, not on a second one.
+    assert _cell(g, "rocky-lab-1", "Ping the host")["status"] == "ok"
+    # The machine columns are on the SAME row. "notrun" rather than "planned"
+    # because that Terraform step has ENDED and the domain never completed --
+    # the rule that stops a finished step saying "not yet". Asserting "planned"
+    # here was my mistake, not the code's.
+    assert _cell(g, "rocky-lab-1", "machine")["status"] == "notrun"
+    assert _cell(g, "rocky-lab-1", "cloud-init")["status"] == "notrun"
+
+
+def test_a_host_ansible_knows_but_terraform_never_built_still_gets_a_row():
+    """The merge must not swallow hosts that have no machine of their own."""
     g = _grid([
         {"engine": "terraform", "status": "success", "log": APPLY},
         {"engine": "ansible", "status": "success",
-         "model": {"engine": "ansible", "tasks": 1, "taskList": [{"name": "Ping"}],
-                   "hostTasks": {"rocky-lab-1": ["ok"]}, "recap": {"rocky-lab-1": {}}}},
+         "ansible": ANSIBLE_LOG.replace("rocky-lab-1", "bare-metal-7")},
     ])
-    assert _names(g).count("rocky-lab-1") == 1, _names(g)
-    assert _cell(g, "rocky-lab-1", "Ping")["status"] == "ok"
+    assert "bare-metal-7" in _names(g), _names(g)
 
 
 def test_a_shared_resource_of_its_own_kind_still_gets_a_column():

@@ -194,15 +194,41 @@ export const sharedKey = (r) => `s:${r.addr}`
 // learned it -- which also matters because the Ansible columns match hosts by
 // that name.
 export function rowsFrom(stages, extra = []) {
+  const list = stages || []
+  // PASS ONE: the label each Terraform machine ENDS UP with, worked out before
+  // anything is placed. It has to be known up front because a host that Ansible
+  // names must land ON the machine Terraform built, and that machine's real
+  // name may only appear in a later step than the one being read.
+  const best = new Map()
+  for (const s of list) {
+    if (!s || s.engine !== 'terraform') continue
+    for (const m of machinesOf(s.model)) {
+      const k = machineKey(m), cur = best.get(k)
+      if (!cur || (m.named && !cur.named)) {
+        best.set(k, { name: machineLabel(m), named: m.named })
+      }
+    }
+  }
+  const keyOfLabel = new Map()
+  for (const [k, v] of best) keyOfLabel.set(v.name, k)
+  // ANSIBLE NAMES A HOST BY ITS HOSTNAME, AND THAT IS THE MACHINE TERRAFORM
+  // BUILT -- the same row, not a neighbour. Keying machines by identity and
+  // hosts by name put them in separate namespaces that could never meet, so
+  // every machine was drawn twice: once from the build, once from the play that
+  // configured it. Eight machines, twenty rows.
+  const rowKey = (n) => keyOfLabel.get(n) || ('h:' + n)
+
   const byKey = new Map()
   const push = (key, label, strong) => {
     const cur = byKey.get(key)
     if (!cur) byKey.set(key, { key, name: label, strong })
     else if (strong && !cur.strong) { cur.name = label; cur.strong = true }
   }
-  for (const s of stages || []) {
+  for (const s of list) {
     if (s && s.engine === 'terraform') {
-      for (const m of machinesOf(s.model)) push(machineKey(m), machineLabel(m), m.named)
+      for (const m of machinesOf(s.model)) {
+        push(machineKey(m), (best.get(machineKey(m)) || {}).name || machineLabel(m), true)
+      }
       // SHARED INFRASTRUCTURE GETS ROWS. A base image is a resource with its
       // own lifecycle and it is routinely the slowest thing in the run -- the
       // step panel has always listed these, and the graphic drew nothing, so a
@@ -210,10 +236,10 @@ export function rowsFrom(stages, extra = []) {
       // looked like a build sitting still for no reason.
       for (const r of sharedOf(s.model)) push(sharedKey(r), sharedLabel(r), !!r.name)
     } else {
-      for (const n of namesOf(s && s.engine, s && s.model)) if (n) push('h:' + n, n, true)
+      for (const n of namesOf(s && s.engine, s && s.model)) if (n) push(rowKey(n), n, true)
     }
   }
-  for (const n of extra || []) if (n) push('h:' + n, n, true)
+  for (const n of extra || []) if (n) push(rowKey(n), n, true)
   return [...byKey.values()].map(({ key, name }) => ({ key, name }))
 }
 
