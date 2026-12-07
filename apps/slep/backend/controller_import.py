@@ -133,7 +133,7 @@ def gateway_instead_of_controller(pem: str, url: str) -> str:
     """
     if certificate_common_name(pem).strip().lower() != SLOP_GATEWAY_CN:
         return ""
-    u = urlparse(url if "://" in url else "https://" + url)
+    u = urlparse(_with_scheme(url))
     host = u.hostname or url
     return (f"{url} is the Sysible platform gateway, not a Controller — the "
             f"certificate it presents is the gateway's own ({SLOP_GATEWAY_CN}). "
@@ -265,18 +265,46 @@ def _is_cert_error(exc) -> bool:
             or "fingerprints did not match" in s)
 
 
+# A SCHEME NEEDS ITS COLON, and the helpful guess below hides it when it is
+# missing. "https//host" contains no "://", so `url if "://" in url else
+# "https://" + url` builds "https://https//host": urlparse then reads the
+# HOSTNAME as "https", and the failure comes back as
+#
+#   could not fetch the Controller's certificate: [Errno -2] Name or service not known
+#
+# which sends an operator to look at their DNS for a typo that is on the screen
+# in front of them -- and the Controller they are trying to reach is up and
+# answering the whole time. Caught BEFORE the guess, because after it the
+# evidence is gone.
+_SCHEME_NO_COLON = re.compile(r"^(https?)//", re.I)
+
+
+def _with_scheme(url: str) -> str:
+    """A Controller URL with its scheme, or a refusal that names the mistake."""
+    raw = (url or "").strip()
+    if not raw:
+        raise ControllerImportError("No Controller URL was given.")
+    m = _SCHEME_NO_COLON.match(raw)
+    if m:
+        rest = raw[len(m.group(0)):]
+        raise ControllerImportError(
+            "The Controller URL is missing the colon after the scheme: write "
+            "%s://%s rather than %s" % (m.group(1).lower(), rest, raw))
+    return raw if "://" in raw else "https://" + raw
+
+
 def fetch_server_cert(base_url: str) -> str:
     """Retrieve the Controller's leaf TLS certificate as PEM WITHOUT verifying it — for
     trust-on-first-use pinning of a self-signed/on-prem Controller. https only; SSRF-guarded
     (no loopback/metadata). Raises ControllerImportError if it can't be fetched."""
     import ssl
-    u = urlparse(base_url if "://" in base_url else "https://" + base_url)
+    u = urlparse(_with_scheme(base_url))
     if u.scheme != "https":
         raise ControllerImportError("A certificate can only be pinned for an https Controller.")
     host = u.hostname
     if not host:
         raise ControllerImportError("Invalid Controller URL.")
-    _guard_url(base_url if "://" in base_url else "https://" + base_url)
+    _guard_url(_with_scheme(base_url))
     try:
         return ssl.get_server_certificate((host, u.port or 443), timeout=15)
     except Exception as e:  # noqa: BLE001
