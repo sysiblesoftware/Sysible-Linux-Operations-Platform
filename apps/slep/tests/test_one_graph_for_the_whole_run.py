@@ -641,10 +641,18 @@ def test_an_empty_fleet_says_which_empty_it_is():
 
 
 def test_the_empty_grid_still_has_a_body_to_draw_in():
-    """n is 0 then, and a height of 0 * rowH collapses the box to its header."""
+    """n is 0 then, and a height of 0 * rowH collapses the box to its header.
+
+    Reads the WHOLE function, not its first 3000 characters. The window was
+    arbitrary, and adding comments above bodyH pushed the line it looks for out
+    of range -- so the test failed over a change that did not touch it, and
+    the only way to "fix" that would have been to write less explanation.
+    """
     viz = _read("views", "RunViz.jsx")
     i = viz.index("export function RunGrid(")
-    body = viz[i:i + 3000]
+    nxt = viz.find("\nexport function ", i + 1)
+    body = viz[i:nxt if nxt > i else len(viz)]
+    assert "const bodyH" in body, "bodyH moved out of RunGrid; fix this test"
     assert "(n || 1)" in body, "bodyH collapses when there are no rows"
 
 

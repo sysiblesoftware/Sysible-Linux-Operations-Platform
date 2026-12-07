@@ -470,6 +470,10 @@ export function runGrid(stages, extra = []) {
   })
   const rows = fleetRows.map(({ name, key }) => ({
     name,
+    // The row's identity travels with it: a view that counts machines has to be
+    // able to tell a machine from a base image, and the NAME cannot say.
+    key,
+    shared: key.startsWith('s:'),
     cells: cols.map((c) => {
       const s = list[c.stageIndex] || {}
       if (c.kind === 'tfcomp') {

@@ -90,7 +90,7 @@ def _grid(stages):
         "const g = runGrid(stages)\n"
         "process.stdout.write(JSON.stringify({\n"
         "  cols: g.cols.map((c) => c.label),\n"
-        "  rows: g.rows.map((r) => ({ name: r.name,\n"
+        "  rows: g.rows.map((r) => ({ name: r.name, shared: r.shared,\n"
         "    cells: r.cells.map((c) => ({ word: c.word, status: c.status,\n"
         "                                 detail: c.detail })) })) }))\n"
         % (src("runParse.js"), src("fleet.js")),
@@ -254,3 +254,33 @@ def test_a_shared_resource_of_its_own_kind_still_gets_a_column():
     assert c["status"] == "in-progress" and c["word"] == "building", c
     # And the machine honestly has no network component of its own.
     assert _cell(g, "web-1", "network")["status"] == "absent"
+
+
+# ------------------------------------------------- a disk image is not a machine
+
+def test_the_row_says_whether_it_is_a_machine():
+    """The header counts machines, and the NAME cannot tell it which is which.
+
+    Giving shared infrastructure rows of its own made the header count rows, so
+    eight machines and four qcow2 files read as "12 machine(s)". The row has to
+    carry what it is.
+    """
+    g = _grid([{"engine": "terraform", "status": "running", "log": APPLY}])
+    by = {r["name"]: r for r in g["rows"]}
+    assert by["rocky-lab-1"]["shared"] is False
+    assert by["rocky-lab-base.qcow2"]["shared"] is True
+    machines = [r for r in g["rows"] if not r["shared"]]
+    assert sorted(r["name"] for r in machines) == [
+        "rocky-lab-1", "rocky-lab-2", "suse-lab-1", "suse-lab-2"], machines
+    assert len([r for r in g["rows"] if r["shared"]]) == 2
+
+
+def test_a_host_ansible_knows_is_counted_as_a_machine():
+    """Not everything non-shared is a Terraform machine, and that is fine."""
+    g = _grid([
+        {"engine": "terraform", "status": "success", "log": APPLY},
+        {"engine": "ansible", "status": "success",
+         "ansible": ANSIBLE_LOG.replace("rocky-lab-1", "bare-metal-7")},
+    ])
+    by = {r["name"]: r for r in g["rows"]}
+    assert by["bare-metal-7"]["shared"] is False
