@@ -74,8 +74,14 @@ case "$1" in
         [ "${FAKE_FIX_FAIL:-0}" = 1 ] && { echo 'Traceback: boom' >&2; exit 1; }
         printf '%b\n' "${FAKE_FIX_OUT:-fixed\n\n172.16.100.135 controller localhost\n1}"
         exit 0 ;;
+      *CERT_FILE*)
+        # server.crt: the LEAF first, then the chain. The command takes the
+        # first block, so this file is what proves it takes the right one.
+        cat "${FAKE_SERVER_CRT:-$FAKE_NEW_PEM}"; exit 0 ;;
       *trust_bundle_bytes*)
-        cat "$FAKE_NEW_PEM"; exit 0 ;;
+        # trust.crt: the CA. DISTINCT from the leaf, which is the whole point --
+        # while these two were the same file, pinning the wrong one looked fine.
+        cat "${FAKE_CA_PEM:-$FAKE_NEW_PEM}"; exit 0 ;;
       *s_client*)
         # What the Controller is SERVING. `none` = the probe could not run.
         [ "${FAKE_SERVED_PEM:-}" = "none" ] && exit 0
@@ -147,7 +153,56 @@ def _pems():
              "-days", "1", "-subj", "/CN=controller-" + name],
             check=True, capture_output=True, timeout=120)
         out.append(pem)
-    return tuple(out)
+
+    # A REAL LOCAL CA, AND A LEAF IT SIGNS.
+    #
+    # Everything above is self-signed, and while that was the only shape here,
+    # trust.crt and server.crt were the same bytes -- so pinning the CA where
+    # the leaf was meant looked indistinguishable from pinning the leaf. That is
+    # exactly the bug that shipped: `certs --fix` re-pinned SLEP with
+    # trust_bundle_bytes(), SLEP compares its pin's fingerprint against the leaf
+    # on the wire, and a CA fingerprint can never equal its leaf's -- so every
+    # SLEP call failed, permanently, after a successful rotation.
+    ca = os.path.join(d, "ca.pem")
+    cakey = os.path.join(d, "ca.key")
+    subprocess.run(
+        ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+         "-keyout", cakey, "-out", ca, "-days", "1",
+         "-subj", "/CN=Sysible Local CA",
+         "-addext", "basicConstraints=critical,CA:TRUE"],
+        check=True, capture_output=True, timeout=120)
+    csr = os.path.join(d, "leaf.csr")
+    subprocess.run(
+        ["openssl", "req", "-newkey", "rsa:2048", "-nodes",
+         "-keyout", os.path.join(d, "leaf.key"), "-out", csr,
+         "-subj", "/CN=controller-ca-issued"],
+        check=True, capture_output=True, timeout=120)
+    leaf = os.path.join(d, "leaf.pem")
+    subprocess.run(
+        ["openssl", "x509", "-req", "-in", csr, "-CA", ca, "-CAkey", cakey,
+         "-CAcreateserial", "-out", leaf, "-days", "1"],
+        check=True, capture_output=True, timeout=120)
+    # server.crt as tls_manager documents it: the leaf, then the chain.
+    bundle = os.path.join(d, "server.crt")
+    with open(bundle, "w", encoding="utf-8") as fh:
+        fh.write(open(leaf, encoding="utf-8").read())
+        fh.write(open(ca, encoding="utf-8").read())
+    return tuple(out) + (ca, leaf, bundle)
+
+
+def _ca():
+    """trust.crt — the anchor. Never what SLEP should be pinned to."""
+    return _pems()[2]
+
+
+def _leaf():
+    """The certificate the Controller actually serves."""
+    return _pems()[3]
+
+
+def _server_crt():
+    """server.crt: the leaf followed by the chain."""
+    return _pems()[4]
 
 
 # The agent section only runs when an agent is actually installed here, which
@@ -198,6 +253,11 @@ def run(sandbox, args="", **env):
         "FAKE_REPORT": CLEAN,
         "FAKE_PINS": "",
         "FAKE_NEW_PEM": _pems()[0],
+        # Default the CA/leaf pair to the self-signed cert, so every existing
+        # test keeps the shape it was written for; the tests that care about a
+        # local CA pass FAKE_SERVER_CRT / FAKE_CA_PEM / FAKE_NEW_PEM themselves.
+        "FAKE_SERVER_CRT": _pems()[0],
+        "FAKE_CA_PEM": _pems()[0],
         # Don't make every other test in this file wait out the retry loop.
         "SYSIBLE_CERT_VERIFY_TRIES": "1",
         "HOME": os.environ.get("HOME", "/root"),
@@ -600,3 +660,82 @@ def test_the_hosts_own_agent_pinned_to_a_ca_issued_leaf_is_reported_broken(sandb
     both = out + err
     assert rc == 1, both
     assert "cannot anchor itself" in both, both
+
+
+# ----------------------------------------------------------- under a local CA
+#
+# Everything above runs with a self-signed certificate, where trust.crt and
+# server.crt are the same bytes. That is the shape in which this bug is
+# INVISIBLE, and it is the only shape this file had. Under a local CA they are
+# two different certificates, and which one gets pinned is the whole question.
+#
+# What shipped: `certs --fix` fetched trust_bundle_bytes() -- the CA -- and
+# re-pinned SLEP with it. SLEP pins by SHA-256 of the certificate it is handed
+# and compares that against the leaf on the wire (controller_import._fingerprint
+# -> urllib3 assert_fingerprint). A CA's fingerprint is never its leaf's, so a
+# successful rotation left SLEP permanently unable to reach the Controller:
+#
+#   Fingerprints did not match. Expected "808cb948..." got "383d816d..."
+#
+# and the operator's reasonable question, "How is this even possible? The certs
+# were already fixed." The certs WERE fixed. Fixing them is what broke SLEP.
+
+def _ca_env():
+    """A stack whose Controller serves a CA-ISSUED leaf, as it does now."""
+    return {"FAKE_NEW_PEM": _leaf(),          # what is on the wire
+            "FAKE_SERVER_CRT": _server_crt(),  # leaf + chain, as on disk
+            "FAKE_CA_PEM": _ca()}              # trust.crt — the anchor
+
+
+def test_slep_is_repinned_to_the_leaf_not_the_ca(sandbox):
+    """The certificate SLEP is given must be the one the Controller SERVES."""
+    rc, out, err = run(sandbox, "--fix", FAKE_REPORT=BROKEN,
+                       FAKE_PINS=f"Local\thttps://172.16.100.135:9000\t{_b64(_pems()[1])}",
+                       **_ca_env())
+    assert rc == 0, err
+    sent = open(sandbox["repin"], encoding="utf-8").read().strip()
+    leaf = open(_leaf(), encoding="utf-8").read().strip()
+    ca = open(_ca(), encoding="utf-8").read().strip()
+    assert sent != ca, (
+        "SLEP was re-pinned with the CA. It fingerprints what it is given and "
+        "compares that to the leaf on the wire, so this breaks every SLEP call "
+        "permanently — the rotation does not leave it stale, it leaves it dead")
+    assert sent == leaf, "SLEP must be pinned to the certificate being served"
+
+
+def test_the_chain_is_not_pinned_along_with_the_leaf(sandbox):
+    """server.crt is leaf + chain; only the first block is the served cert."""
+    rc, _out, err = run(sandbox, "--fix", FAKE_REPORT=BROKEN,
+                        FAKE_PINS=f"Local\thttps://172.16.100.135:9000\t{_b64(_pems()[1])}",
+                        **_ca_env())
+    assert rc == 0, err
+    sent = open(sandbox["repin"], encoding="utf-8").read()
+    assert sent.count("-----BEGIN CERTIFICATE-----") == 1, (
+        "the whole chain was pinned; SLEP fingerprints the FIRST block, so "
+        "anything after it is dead weight at best and the wrong cert at worst")
+
+
+def test_a_correct_rotation_under_a_ca_is_not_called_a_failure(sandbox):
+    """The second victim of the same line.
+
+    `want` is compared against the fingerprint ON THE WIRE, which is the leaf.
+    Reading the CA made that comparison impossible to satisfy, so a rotation
+    that worked perfectly reported "STILL SERVING THE OLD CERTIFICATE" and
+    exited 1 — every time, under every local CA.
+    """
+    rc, out, err = run(sandbox, "--fix", FAKE_REPORT=BROKEN, **_ca_env())
+    both = out + err
+    assert "STILL SERVING THE OLD CERTIFICATE" not in both, (
+        "a correct rotation was reported as a failure: the fingerprint it "
+        "checks the wire against is the CA's, which the wire can never present")
+    assert rc == 0, err
+    assert "SERVING the new certificate" in out
+
+
+def test_a_genuinely_stale_wire_is_still_caught_under_a_ca(sandbox):
+    """And the check must still WORK — not merely stop crying wolf."""
+    env = _ca_env()
+    env["FAKE_SERVED_PEM"] = _pems()[1]          # the Controller never restarted
+    rc, out, err = run(sandbox, "--fix", FAKE_REPORT=BROKEN, **env)
+    assert rc == 1, "a Controller serving the old certificate is still a failure"
+    assert "STILL SERVING THE OLD CERTIFICATE" in out + err
