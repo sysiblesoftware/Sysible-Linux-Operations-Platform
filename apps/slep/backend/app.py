@@ -6812,23 +6812,48 @@ def _resolve_enroll_controller(project_id, controller_id=None):
     meta = db.get_infra(project_id)
     if not meta:
         raise HTTPException(status_code=404, detail="Not an infrastructure project.")
-    cid = controller_id or meta.get("controller_id")
-    if not cid:
-        raise HTTPException(status_code=400, detail="No Controller was chosen for this infrastructure.")
-    ctrl = db.get_controller(cid, include_key=True)
+    def _live(cid):
+        return db.get_controller(cid, include_key=True) if cid else None
+
+    # A DANGLING ID IS NOT A CHOICE. It is a pointer to something that was
+    # deleted, and honouring it as though somebody had just picked it is how
+    # "I deleted my Controller and re-added it with the same name" became a
+    # failed run: the id changed, and the saved Enroll step still named the old
+    # one. The step's id was passed straight in as the operator's intent, so the
+    # fallback this function documents -- "the project's stored/only
+    # Controller" -- was never reached, and the only id that COULD be cleared
+    # was the infra row's. The run failed identically every time.
+    #
+    # Same shape as a pipeline step pointing at a deleted inventory: what is
+    # stored is checked against what exists before it is treated as a decision.
+    ctrl = _live(controller_id)
+    if controller_id and not ctrl:
+        controller_id = None
     if not ctrl:
-        # The saved Controller was removed (e.g. disconnected + reconnected as a new one).
-        # Clear the dangling reference so the UI stops re-sending it and offers the picker,
-        # and tell the operator to choose a current Controller.
-        if not controller_id and meta.get("controller_id"):
+        ctrl = _live(meta.get("controller_id"))
+        if not ctrl and meta.get("controller_id"):
+            # Clear it so the UI stops re-sending it and offers the picker.
             db.set_infra_controller(project_id, None)
+    if not ctrl:
+        live = db.list_controllers()
+        if len(live) == 1:
+            # Exactly one is connected, so there is nothing to choose between.
+            # Refusing here is pure friction -- it is the answer to the question
+            # it would be asking.
+            ctrl = _live(live[0]["id"])
+    if not ctrl:
+        if not db.list_controllers():
+            raise HTTPException(status_code=400,
+                                detail="No Controller is connected — connect one under "
+                                       "Controllers, then re-run this step.")
         raise HTTPException(status_code=400,
-                            detail="The saved Controller was removed — pick a Controller to enroll into.")
-    # Persist an operator-picked Controller (new, or replacing a stale/absent one), so
-    # later enrolls and the key-bake on the next apply reuse it. Targeted update — the
-    # full set_infra would wipe the infra's other columns.
-    if controller_id and meta.get("controller_id") != int(controller_id):
-        db.set_infra_controller(project_id, int(controller_id))
+                            detail="The saved Controller was removed, and more than one is "
+                                   "connected — pick which to enroll into.")
+    # Remember the Controller actually used, so later enrolls and the key-bake on
+    # the next apply reuse it. Targeted update — the full set_infra would wipe
+    # the infra's other columns.
+    if meta.get("controller_id") != int(ctrl["id"]):
+        db.set_infra_controller(project_id, int(ctrl["id"]))
     return meta, ctrl
 
 

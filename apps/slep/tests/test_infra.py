@@ -1958,6 +1958,13 @@ def test_enroll_with_removed_controller_clears_and_reprompts(client, monkeypatch
     import backend.db as db
     monkeypatch.setattr(ci.requests, "get", lambda url, **k: Resp(200, {"agents": []}))
     monkeypatch.setattr(ci, "get_controller_key", lambda url, key, **kw: "ssh-ed25519 CTRL")
+    # The `client` fixture is session-scoped, so Controllers other tests created
+    # are still here. This test is about what happens when the saved one is gone
+    # and NOTHING is left, so start from nothing -- otherwise the answer depends
+    # on which tests ran first, which is how it passed alone and failed in the
+    # file.
+    for _c in db.list_controllers():
+        client.delete(f"/controllers/{_c['id']}")
     cid = client.post("/controllers", json={"name": "Old", "base_url": "http://c:9000", "api_key": "K"}).json()["controller"]["id"]
     pid = client.post("/infra", json={"name": "rc", "provider": "aws",
                                      "options": {"count": 1, "name_prefix": "web", "ssh_user": "ubuntu"},
@@ -1967,8 +1974,18 @@ def test_enroll_with_removed_controller_clears_and_reprompts(client, monkeypatch
     assert db.get_infra(pid)["controller_id"] == cid          # still dangling
 
     # Enroll with no override → clear message + the dangling ref is cleared.
+    #
+    # The message used to be "pick a Controller" in every case. It now depends
+    # on what is actually there, because those are different problems with
+    # different answers: NONE connected means connect one, and SEVERAL means
+    # choose. "Pick one" when there is nothing to pick sends an operator looking
+    # for a dropdown that has no entries. (A single connected Controller is no
+    # longer a question at all -- see
+    # test_a_readded_controller_is_found_again.py.)
     r = client.post(f"/infra/{pid}/enroll", json={"method": "ssh"})
-    assert r.status_code == 400 and "pick a controller" in r.json()["detail"].lower()
+    detail = r.json()["detail"]
+    assert r.status_code == 400
+    assert "No Controller is connected" in detail, detail
     assert db.get_infra(pid)["controller_id"] in (None, 0)     # cleared
 
     # Connect a NEW Controller and enroll into it explicitly (the picker's action).
