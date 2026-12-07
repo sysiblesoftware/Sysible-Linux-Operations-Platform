@@ -1338,18 +1338,34 @@ def test_orphan_cloudinit_iso_parse(tmp_path):
     assert "realdisk.qcow2" not in got
 
 
-def test_libvirt_default_hostname_sysible():
-    """VMs SLEP builds default to hostname 'sysible', set per-VM via the cloud-init
-    meta-data local-hostname (the shared user_data can't differ per VM). A single VM
-    gets the bare name; several get it suffixed so they stay unique."""
+def test_libvirt_hostname_matches_the_name_slep_gives_the_vm():
+    """A VM answers to the name SLEP knows it by, set per-VM via the cloud-init
+    meta-data local-hostname (the shared user_data can't differ per VM).
+
+    THIS TEST USED TO REQUIRE THE OPPOSITE, in both halves, and both were the
+    bug written down as a requirement:
+
+      * `default = "sysible"` — a CONSTANT, while every other name a VM has
+        comes from name_prefix. Every single-VM project on the installation
+        therefore built a machine called "sysible", and they collided in the
+        Controller's host list the moment more than one was enrolled.
+      * `var.vm_count > 1 ? "${var.hostname}-${n}" : var.hostname` — a single VM
+        got the BARE name while sysible_hosts called it "<name_prefix>-1". At
+        count=1 no value of the Hostname field could make the two agree.
+
+    Reported as "the enrollment worked but the hostname isn't there": a machine
+    built as app-1 appeared in the Controller as "sysible", beside another
+    "sysible" from a different project. See
+    test_a_vm_answers_to_the_name_slep_gave_it.py.
+    """
     files = infra.generate("libvirt", {"count": 1, "base_image": "x"})
     main = files["main.tf"]
-    # hostname is a parameter, default sysible, overridable.
+    # hostname is a parameter, defaulting to the name prefix, overridable.
     assert 'variable "hostname"' in files["variables.tf"]
-    assert 'default = "sysible"' in files["variables.tf"]
-    # per-VM meta-data drives the hostname (bare for one, suffixed for many)
+    assert 'default = "app"' in files["variables.tf"]
+    # per-VM meta-data drives the hostname, numbered for one VM as for many
     assert "meta_data" in main and "local-hostname:" in main
-    assert 'var.vm_count > 1 ? "${var.hostname}-${count.index + 1}" : var.hostname' in main
+    assert "local-hostname: ${var.hostname}-${count.index + 1}" in main
     # instance-id is per-VM too (also stops cloud-init treating a clone as configured)
     assert "instance-id: ${var.name_prefix}-${count.index + 1}" in main
     # the meta_data stays a single HCL line (literal \n escapes, not real newlines)
@@ -1363,10 +1379,18 @@ def test_libvirt_default_hostname_sysible():
 
 
 def test_libvirt_hostname_option_in_schema(client):
-    """The wizard exposes a Hostname field for libvirt (default sysible)."""
+    """The wizard exposes a Hostname field for libvirt, empty by default.
+
+    Empty rather than "sysible": the field OVERRIDES the name the VM would
+    otherwise take from the name prefix, and a prefilled constant meant every
+    operator who left it alone built a machine with the same name as everyone
+    else's.
+    """
     opts = client.get("/infra/providers").json()["providers"]["libvirt"]["options"]
     ho = next((o for o in opts if o["key"] == "hostname"), None)
-    assert ho and ho["default"] == "sysible"
+    assert ho and ho["default"] == ""
+    assert "name prefix" in ho["help"], (
+        "the field no longer says what an empty value does")
 
 
 def test_orphan_domain_parse_and_delete(tmp_path, monkeypatch):

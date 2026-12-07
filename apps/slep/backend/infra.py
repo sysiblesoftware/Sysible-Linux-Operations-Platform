@@ -22,9 +22,17 @@ import subprocess
 _COUNT = {"key": "count", "label": "How many VMs", "type": "number", "default": 1}
 _PREFIX = {"key": "name_prefix", "label": "Name prefix", "type": "text", "default": "app"}
 _HOSTNAME = {"key": "hostname", "label": "Hostname (base name set on the VMs)", "type": "text",
-             "default": "sysible",
-             "help": "The OS hostname the VMs boot with. A single VM gets exactly this; several get "
-                     "it suffixed (sysible-1, sysible-2, …). Set per-VM via the cloud-init meta-data."}
+             "default": "",
+             "help": "The OS hostname the VMs boot with, numbered per VM (web-1, web-2, …). "
+                     "Leave it empty to use the name prefix, so a machine answers to the same "
+                     "name the inventory and the Controller know it by. "
+                     "Set per-VM via the cloud-init meta-data."}
+# A SINGLE VM USED TO GET THE BARE NAME, unsuffixed ("sysible", not "sysible-1"),
+# while sysible_hosts called it "<name_prefix>-1". So at count=1 there was NO
+# value of this field that made the OS hostname match the name SLEP itself uses:
+# the machine enrolled under one name and sat in the inventory under another.
+# Numbering is now unconditional, which is what groups mode has always done --
+# there the group name IS the hostname, always suffixed.
 # libvirt only: how the provider learns each VM's IP after boot. On a libvirt-managed
 # NAT network the IP is read from libvirt's own DHCP lease (the reliable default). On a
 # network BRIDGED to the host LAN, the VMs get their IPs from the LAN's DHCP server,
@@ -963,7 +971,7 @@ resource "libvirt_cloudinit_disk" "ci" {{
   # tying it to filemd5(cloudinit.cfg) means editing the account (e.g. a new password)
   # and re-applying forces cloud-init to apply it — a fixed instance-id would make
   # cloud-init treat the machine as "already configured" and silently skip the change.
-  meta_data = "instance-id: ${{var.name_prefix}}-${{count.index + 1}}-${{substr(filemd5("${{path.module}}/cloudinit.cfg"), 0, 10)}}\\nlocal-hostname: ${{var.vm_count > 1 ? "${{var.hostname}}-${{count.index + 1}}" : var.hostname}}\\n"
+  meta_data = "instance-id: ${{var.name_prefix}}-${{count.index + 1}}-${{substr(filemd5("${{path.module}}/cloudinit.cfg"), 0, 10)}}\\nlocal-hostname: ${{var.hostname}}-${{count.index + 1}}\\n"
 }}
 
 {storage}
@@ -1019,7 +1027,16 @@ resource "libvirt_domain" "vm" {{
         "base_volume": ("string", base_volume),
         "disk_size": ("number", int(spec.get("disk_size", 20))),   # GB; grows the CoW clone
         "network": ("string", spec.get("network", "default")),
-        "hostname": ("string", spec.get("hostname", "sysible")),
+        # THE MACHINE'S ONE NAME. Defaults to the name prefix, because that is
+        # what everything else calls it: the libvirt domain, the disk, the ISO,
+        # the sysible_hosts output and therefore the inventory and the
+        # Controller are all "<name_prefix>-<n>". A separate constant default
+        # ("sysible") meant every VM of every project booted answering to the
+        # same name, enrolled under it, and collided in the Controller's host
+        # list -- reported as two hosts called "sysible" where one "app-1" was
+        # expected.
+        "hostname": ("string", _one_line(str(spec.get("hostname") or "")).strip()
+                     or spec.get("name_prefix", "app")),
         "vm_count": ("number", spec.get("count", 1)),
         "name_prefix": ("string", spec.get("name_prefix", "app")),
         "environment": ("string", spec.get("environment", "production")),
