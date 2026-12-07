@@ -1,6 +1,7 @@
 import React, { useEffect, useState, useCallback, useRef } from 'react'
 import Editor from '@monaco-editor/react'
 import { api, getTheme } from '../api.js'
+import { defaultInventoryId } from '../inventory.js'
 import { Field, Modal, useErr, CopyButton, SecretInput } from '../ui.jsx'
 import { SNIPPET_GROUPS as ANSIBLE_SNIPPETS, PLAY_GROUPS } from '../ansibleSnippets.js'
 import CollectionsInstall from '../components/CollectionsInstall.jsx'
@@ -1094,7 +1095,11 @@ export function RunModal({ project, currentFile, onClose, onLaunched, initial })
 
   // Load inventories; also called on dropdown focus so an inventory created since
   // the modal opened (e.g. in Infrastructure) shows up without reopening.
-  const loadInvs = () => api('inventories').then((d) => { setInvs(d.inventories); setInv((cur) => cur || (d.inventories[0] ? String(d.inventories[0].id) : '')) })
+  // DEFAULT TO ONE OF THIS PROJECT'S INVENTORIES, never to whatever inventory
+  // happens to sort first across the whole installation. `api('inventories')`
+  // is unscoped on purpose -- you may deliberately target another project's
+  // hosts -- but it must not be the default, and `d.inventories[0]` was.
+  const loadInvs = () => api('inventories').then((d) => { setInvs(d.inventories); setInv((cur) => cur || defaultInventoryId(d.inventories, project.id)) })
   useEffect(() => { loadInvs() }, [])
   // Default the SSH credential to the ACCOUNT this project's VMs were built with —
   // the deploy credential set in ⚙ Access (or SLEP's managed key) — so Ansible and
@@ -1157,7 +1162,7 @@ export function RunModal({ project, currentFile, onClose, onLaunched, initial })
       {needsInv && (
         <Field label="Inventory">
           <select value={inv} onFocus={loadInvs} onChange={(e) => { if (e.target.value === '__new') setNewInvOpen(true); else setInv(e.target.value) }}>
-            {invs.length === 0 && <option value="">(no inventories — create one first)</option>}
+            {(invs.length === 0 || !inv) && <option value="">{invs.length === 0 ? '(no inventories — create one first)' : '(none selected)'}</option>}
             {invs.map((i) => <option key={i.id} value={i.id}>{i.name}</option>)}
             <option value="__new">＋ New inventory…</option>
           </select>
@@ -1420,8 +1425,21 @@ export function PipelineModal({ project, currentFile, initialSteps, initialName,
   const [files, setFiles] = useState([])   // project files → target autocomplete
   // Load inventories; re-called on dropdown focus so one created since the modal
   // opened (e.g. in Infrastructure, or built by a prior step) appears without reopening.
+  // A STEP DEFAULTS TO THIS PROJECT'S OWN INVENTORY OR TO NOTHING.
+  //
+  // This used to be `d.inventories[0]` -- the first inventory on the whole
+  // installation, sorted by name. A brand-new project's Ansible step silently
+  // adopted an unrelated project's inventory; the auto-Inventory step then saw
+  // a downstream step naming one, honoured it, and wrote the new VMs in beside
+  // eight machines from a lab that no longer existed. The run reported 8/9
+  // failed, all of them corpses.
+  //
+  // Blank is the right answer when this project has no inventory of its own:
+  // the pipeline's Inventory step creates the project's inventory and points
+  // the later steps at it (_build_infra_inventory), so an empty value here
+  // resolves correctly and a guessed one does not.
   const loadInvs = () => api('inventories').then((d) => { setInvs(d.inventories)
-    setSteps((s) => s.map((st) => ({ ...st, inventory_id: st.inventory_id || (d.inventories[0] ? String(d.inventories[0].id) : '') }))) })
+    setSteps((s) => s.map((st) => ({ ...st, inventory_id: st.inventory_id || defaultInventoryId(d.inventories, project.id) }))) })
   useEffect(() => { loadInvs() }, [])
   // Connected Controllers → the Enroll step's Controller picker. Default the first
   // enroll step to the only/first Controller so a single-Controller setup needs no pick.
@@ -1481,7 +1499,10 @@ export function PipelineModal({ project, currentFile, initialSteps, initialName,
   // nothing. Reported twice as "the save button isn't working", over a message that
   // belonged to a Run attempt several edits earlier.
   const upd = (i, patch) => { setErr(''); setSteps((s) => s.map((st, j) => (j === i ? { ...st, ...patch } : st))) }
-  const add = () => { setErr(''); setSteps((s) => [...s, blank({ inventory_id: invs[0] ? String(invs[0].id) : '' })]) }
+  const add = () => { setErr(''); setSteps((s) => [...s, blank({ inventory_id: defaultInventoryId(invs, project.id) })]) }
+  // An earlier Inventory step fills this in at run time, so "nothing selected"
+  // is a real answer here and the dropdown has to say which kind it is.
+  const invFromStep = (i) => steps.slice(0, i).some((st) => st.kind === 'inventory')
   const del = (i) => setSteps((s) => (s.length > 1 ? s.filter((_, j) => j !== i) : s))
   const move = (i, d) => setSteps((s) => { const a = [...s]; const j = i + d; if (j < 0 || j >= a.length) return a;[a[i], a[j]] = [a[j], a[i]]; return a })
   const defTarget = (k) => (k === 'terraform' ? 'apply' : k === 'inventory' ? 'from VMs' : k === 'enroll' ? '→ Controller' : 'site.yml')
@@ -1557,7 +1578,9 @@ export function PipelineModal({ project, currentFile, initialSteps, initialName,
                 {st.kind === 'terraform'
                   ? <select value={st.tool} onChange={(e) => upd(i, { tool: e.target.value })} title="Tool" style={{ width: 150 }}><option value="terraform">Terraform</option><option value="tofu">OpenTofu</option></select>
                   : <select value={st.inventory_id} onFocus={loadInvs} onChange={(e) => invChange(i, e.target.value)} title="Inventory (hosts to target)" style={{ width: 150 }}>
-                    {invs.length === 0 && <option value="">(no inventory)</option>}
+                    {(invs.length === 0 || !st.inventory_id) && <option value="">
+                      {invs.length === 0 ? '(no inventory)'
+                        : invFromStep(i) ? '(from the Inventory step)' : '(none selected)'}</option>}
                     {invs.map((v) => <option key={v.id} value={v.id}>{v.name}</option>)}
                     <option value="__new">＋ New inventory…</option>
                   </select>}
