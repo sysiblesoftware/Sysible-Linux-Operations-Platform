@@ -6076,6 +6076,48 @@ def _infra_applied_hosts(project_id: int):
     return hosts
 
 
+def _reconcile_project_inventory(project_id: int, keep_names, emit=None) -> list:
+    """Take out of a project's inventory the VMs terraform no longer has.
+
+    THE INVENTORY WAS APPEND-ONLY. _build_infra_inventory upserts the applied
+    VMs and nothing anywhere removed one -- `delete_host` had exactly one
+    caller, the manual DELETE endpoint. So a destroy left every machine it had
+    just destroyed sitting in the inventory, and the next Ansible step dutifully
+    tried to reach eight corpses:
+
+        "My guess is it's because when you do a terraform destroy the vms
+         aren't taken out of the inventory"
+
+    Right. An apply has the same hole from the other end -- drop a group's count
+    from 2 to 1 and the second VM is gone from terraform and immortal here.
+
+    Two refusals, both deliberate:
+
+      * SHARED INVENTORIES ARE LEFT ALONE. When another infra project also
+        targets it, this project's terraform output does not describe what is
+        in there, and "not in my output" is not evidence that a machine is gone.
+      * MANUALLY ADDED HOSTS ARE LEFT ALONE -- prune_infra_hosts only ever
+        touches source='infra'. Somebody typed those in; terraform has no
+        opinion about them.
+    """
+    meta = db.get_infra(project_id) or {}
+    iid = meta.get("inventory_id")
+    if not iid:
+        return []
+    others = [p for p in db.infra_projects_for_inventory(iid) if p != project_id]
+    if others:
+        if emit:
+            emit("\n-- SLEP: inventory #%s is shared with %d other infrastructure "
+                 "project(s), so stale machines were left in place — this project's "
+                 "plan does not describe what else lives there." % (iid, len(others)))
+        return []
+    gone = db.prune_infra_hosts(iid, keep_names)
+    if gone and emit:
+        emit("\n-- SLEP: removed %d machine(s) from the inventory that no longer "
+             "exist: %s." % (len(gone), ", ".join(gone)))
+    return gone
+
+
 def _project_may_use_inventory(project_id: int, iid) -> bool:
     """May THIS project's VMs be written into inventory `iid`?
 
@@ -6102,7 +6144,7 @@ def _project_may_use_inventory(project_id: int, iid) -> bool:
     return row.get("project_id") in (None, project_id)
 
 
-def _build_infra_inventory(project, meta, target_inventory_id=None):
+def _build_infra_inventory(project, meta, target_inventory_id=None, emit=None):
     """Read the applied VMs (sysible_hosts) into an Ansible inventory (created once,
     refreshed on re-run): name → address = ip, ansible_user set, grouped by the
     environment tag. Returns (inventory_id, name, host_count). Raises HTTPException
@@ -6167,6 +6209,7 @@ def _build_infra_inventory(project, meta, target_inventory_id=None):
     except (ValueError, TypeError):
         wanted = {}
     n = 0
+    live = []
     for h in hosts:
         nm, ip = str(h.get("name") or ""), str(h.get("ip") or "")
         huser = str(h.get("user") or meta.get("ssh_user") or "root")
@@ -6185,7 +6228,12 @@ def _build_infra_inventory(project, meta, target_inventory_id=None):
         else:
             hvars["ansible_python_interpreter"] = infra.SYSIBLE_PYTHON
         db.upsert_host(iid, nm, ip, groups=group, variables=hvars, source="infra")
+        live.append(nm)
         n += 1
+    # Now take out whatever terraform no longer has. Writing the live machines
+    # in and leaving the dead ones beside them is how an inventory fills up with
+    # the remains of every lab it ever held.
+    _reconcile_project_inventory(project["id"], live, emit=emit)
     return iid, db.get_inventory(iid)["name"], n
 
 
@@ -6220,7 +6268,8 @@ def _autobuild_infra_inventory(project_id: int, run=None, emit=None):
     target = next((r.get("inventory_id") for r in later_steps if usable(r)), None)
 
     try:
-        iid, name, n = _build_infra_inventory(project, meta, target_inventory_id=target)
+        iid, name, n = _build_infra_inventory(project, meta, target_inventory_id=target,
+                                              emit=emit)
     except HTTPException:
         return None
 

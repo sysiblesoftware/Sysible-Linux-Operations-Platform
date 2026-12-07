@@ -998,6 +998,17 @@ def launch(run_id: int) -> None:
         # is a true clean slate. Runs whether terraform destroy succeeded or not —
         # by-name removal is safe either way. Scoped to this project's prefix + pool.
         if action == "destroy":
+            if rc == 0:
+                # THE MACHINES ARE GONE; TAKE THEM OUT OF THE INVENTORY. Without
+                # this they stayed listed for ever, and the next pipeline's
+                # Ansible step tried to reach every one of them -- a run that
+                # built one VM reported 8/9 failed and cancelled its Enroll step,
+                # so the machine that DID build was never registered.
+                try:
+                    from .. import app as _app
+                    _app._reconcile_project_inventory(run["project_id"], [], emit=emit)
+                except Exception:  # noqa: BLE001 — never mask the destroy result
+                    pass
             try:
                 swept = _deep_destroy_libvirt(run["project_id"], emit)
                 if swept and rc != 0:

@@ -1677,6 +1677,46 @@ def get_host(hid: int):
         return dict(r) if r else None
 
 
+def infra_projects_for_inventory(inventory_id) -> list:
+    """Which infrastructure projects write their VMs into this inventory.
+
+    More than one means it is shared, and no single project's terraform output
+    describes everything in it — so nothing may be pruned from it on that
+    project's say-so.
+    """
+    if not inventory_id:
+        return []
+    with _connect() as c:
+        rows = c.execute("SELECT project_id FROM infra WHERE inventory_id=?",
+                         (inventory_id,)).fetchall()
+    return [r["project_id"] for r in rows]
+
+
+def prune_infra_hosts(inventory_id, keep_names) -> list:
+    """Drop terraform-built hosts this inventory still lists but terraform no
+    longer reports. Returns the names removed.
+
+    `source='infra'` ONLY: a host somebody typed in by hand is theirs, and no
+    amount of terraform output is evidence about it. An empty keep set means
+    everything terraform built here is gone — what a destroy leaves behind.
+    """
+    keep = [n for n in (keep_names or []) if n]
+    with _connect() as c:
+        if keep:
+            q = ("SELECT name FROM hosts WHERE inventory_id=? AND source='infra' "
+                 "AND name NOT IN (%s)" % ",".join("?" * len(keep)))
+            args = (inventory_id, *keep)
+        else:
+            q, args = ("SELECT name FROM hosts WHERE inventory_id=? AND source='infra'",
+                       (inventory_id,))
+        doomed = [r["name"] for r in c.execute(q, args).fetchall()]
+        if doomed:
+            c.execute("DELETE FROM hosts WHERE inventory_id=? AND source='infra' "
+                      "AND name IN (%s)" % ",".join("?" * len(doomed)),
+                      (inventory_id, *doomed))
+    return sorted(doomed)
+
+
 def delete_host(hid: int):
     with _connect() as c:
         c.execute("DELETE FROM hosts WHERE id=?", (hid,))
