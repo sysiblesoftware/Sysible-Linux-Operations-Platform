@@ -78,6 +78,69 @@ _AGENT_REFRESH_ERR = (
 # answer was one click away.
 _NO_IP_ERR = ("couldn't retrieve IP address of domain",)
 
+# The SDK's own words when a create runs out of clock. libvirt_volume declares no
+# Timeouts block in the provider (checked against v0.7.6), so it gets the
+# helper/schema default of 20 minutes and NOTHING in the .tf can raise it.
+_VOLUME_DEADLINE_ERR = ("context deadline exceeded",)
+
+
+def _deadline_guidance(project_id: int, log_path) -> list[str]:
+    """What "context deadline exceeded" on a libvirt_volume actually means.
+
+    On its own it is a Go error with no subject, no limit and no advice, and it
+    reads like the hypervisor hung. It means one thing: a volume create used up
+    the provider's fixed 20 minutes. Say which volume, what it was fetching, and
+    that the clock is not configurable — the operator cannot find any of that out
+    from the message, and the obvious reading (the image URL is dead) is wrong
+    when the download never got a chance to start."""
+    import re  # module convention: local, like every other regex helper here
+    try:
+        text = log_path.read_text()
+    except OSError:
+        return []
+    vols = []
+    for m in re.finditer(r"^\s+with\s+(libvirt_volume\.[A-Za-z0-9_\[\]\".-]+?),\s*$",
+                         text, re.M):
+        if m.group(1) not in vols:
+            vols.append(m.group(1))
+    if not vols:
+        return []
+    out = ["\n-- 'context deadline exceeded' here is the libvirt provider's own 20-minute",
+           "-- limit on creating a volume. It is fixed: the provider declares no timeouts",
+           "-- block on libvirt_volume, so no setting in main.tf can raise it."]
+    for addr in vols:
+        src = _volume_source(project_id, addr)
+        out.append(f"--   {addr} ran out of that time" + (f" fetching {src}" if src else ""))
+    out += [
+        "-- The clock starts when terraform BEGINS the resource, not when it gets to",
+        "-- work: the provider holds one lock per storage pool across every volume and",
+        "-- cloud-init image, so anything queued behind a slow download spends its own",
+        "-- budget waiting. SLEP now applies one resource at a time (-parallelism=1) so",
+        "-- each image gets the full 20 minutes to itself.",
+        "-- If an image genuinely needs longer than 20 minutes on this link, that is the",
+        "-- remaining case: fetch it to the pool once, by hand, and point the group at",
+        "-- the local file instead of the URL.",
+    ]
+    return out
+
+
+def _volume_source(project_id: int, addr: str) -> str:
+    """The `source = "..."` of a volume resource, read out of the project's main.tf,
+    so the operator is told WHAT was downloading rather than just which address."""
+    import re
+    try:
+        name = addr.split(".", 1)[1].split("[")[0]
+        text = (db.project_dir(project_id) / "main.tf").read_text()
+        blk = re.search(r'resource\s+"libvirt_volume"\s+"' + re.escape(name) + r'"\s*\{(.*?)\n\}',
+                        text, re.S)
+        if not blk:
+            return ""
+        m = re.search(r'^\s*source\s*=\s*"([^"]+)"', blk.group(1), re.M)
+        return m.group(1) if m else ""
+    except Exception:  # noqa: BLE001
+        return ""
+
+
 
 def _no_ip_already_excluded(project_id: int) -> list[str]:
     """Causes of the lease timeout this project's OWN Terraform already rules out.
@@ -428,27 +491,90 @@ def _delete_libvirt_domains(project_id: int, names: list[str], emit) -> bool:
     return any_ok
 
 
+def _domains_in_state(project_id: int) -> list[str] | None:
+    """The libvirt domains terraform has in state, by resource address, or None if
+    the state is there but could not be read.
+
+    Read from terraform.tfstate directly rather than by shelling out to
+    `terraform state list`: no binary to find, no 25-second timeout, and it works
+    the same under test as in production.
+
+    THREE OUTCOMES, and the caller must keep them apart:
+      []    terraform wrote no state, or state holding no domains -- nothing came up.
+      [...] these domains exist.
+      None  there is a state file and it could not be read -- NOTHING IS KNOWN.
+
+    None is not []. Deleting an operator's inventory on None is run #175's mistake
+    wearing a different coat: acting on an absence of evidence. An empty inventory
+    is tidied by hand; a deleted one that held running machines is not."""
+    try:
+        state = db.project_dir(project_id) / "terraform.tfstate"
+    except Exception:  # noqa: BLE001 -- a cleanup helper never fails the run
+        return None
+    if not state.exists():
+        # terraform writes state the moment it creates anything, so no file means
+        # the apply died before it built a thing (bad credentials, init, plan).
+        return []
+    try:
+        data = json.loads(state.read_text() or "{}")
+    except (OSError, ValueError):
+        return None
+    out = []
+    for res in (data.get("resources") or []):
+        if res.get("type") != "libvirt_domain":
+            continue
+        name = res.get("name") or ""
+        for inst in (res.get("instances") or []):
+            idx = inst.get("index_key")
+            out.append(f"libvirt_domain.{name}"
+                       + ("" if idx is None else f"[{idx!r}]".replace("'", '"')))
+    return out
+
+
 def _cleanup_empty_infra_inventory(project_id: int, emit) -> bool:
     """After a FAILED Create-Infrastructure apply, delete this project's inventory if
-    it was created for the provision but never got hosts (the apply died before any
-    VM came up) — so retrying doesn't pile up empty "double" inventories. Strictly
-    bounded: only an EMPTY, infra-sourced inventory is removed; one already holding
-    hosts from a prior good apply is left untouched. Returns True if it deleted one."""
+    the provision created NOTHING — so retrying doesn't pile up empty "double"
+    inventories. Returns True if it deleted one.
+
+    IT MUST ASK THE STATE FIRST. An empty inventory does not mean no VM came up:
+    the inventory is filled by the "Build inventory from VMs" step, and that step
+    is CANCELED when the apply fails, so a partial apply ALWAYS leaves it empty.
+    Run #175 built six VMs — suse-lab-1/2, ubuntu-lab-1/2, arch-lab-1/2, every one
+    of them "Creation complete" — then one base image hit the provider's 20-minute
+    deadline, and this function deleted the inventory saying "the apply failed
+    before any VM came up". Six machines were running at the time. The operator
+    was told the opposite of what had happened."""
     try:
         meta = db.get_infra(project_id)
         iid = (meta or {}).get("inventory_id")
         if not iid:
             return False
         inv = db.get_inventory(iid)
-        if inv and inv.get("source") == "infra" and not db.list_hosts(iid):
-            db.delete_inventory(iid)
-            db.set_infra_inventory(project_id, None)
-            emit(f"\n-- SLEP: removed the empty inventory “{inv.get('name')}” (#{iid}) — "
-                 f"the apply failed before any VM came up, so it had no hosts to keep.")
-            return True
+        if not inv or inv.get("source") != "infra" or db.list_hosts(iid):
+            return False
+        live = _domains_in_state(project_id)
+        if live is None:
+            emit(f"\n-- SLEP: leaving the inventory “{inv.get('name')}” (#{iid}) alone — the "
+                 f"apply failed and terraform's state could not be read, so there is no "
+                 f"telling whether any VM came up. An empty inventory is tidied by hand; "
+                 f"a deleted one that held running machines is not.")
+            return False
+        if live:
+            emit(f"\n-- SLEP: keeping the inventory “{inv.get('name')}” (#{iid}) — the apply "
+                 f"failed, but {len(live)} VM(s) did come up and terraform still has them.")
+            emit("-- it is empty only because the 'Build inventory from VMs' step never ran. "
+                 "Use the '→ Inventory' action to take in what exists, or re-run the apply "
+                 "to finish the rest.")
+            return False
+        db.delete_inventory(iid)
+        db.set_infra_inventory(project_id, None)
+        emit(f"\n-- SLEP: removed the empty inventory “{inv.get('name')}” (#{iid}) — "
+             f"terraform has no VMs in state, so it had no hosts to keep.")
+        return True
     except Exception:  # noqa: BLE001 — never let cleanup mask the real failure
         pass
     return False
+
 
 
 def _libvirt_uri_for(project_id: int) -> str:
@@ -842,7 +968,33 @@ def launch(run_id: int) -> None:
             if action == "plan":
                 cmd = [tool, "plan", "-input=false", "-no-color", *ref, *var_args]
             elif action == "apply":
-                cmd = [tool, "apply", "-input=false", "-auto-approve", "-no-color", *ref, *var_args]
+                # -parallelism=1. NOT a performance choice -- a correctness one.
+                #
+                # The libvirt provider takes ONE mutex per storage pool for the whole
+                # of a create: resource_libvirt_volume.go locks client.poolMutexKV on
+                # the pool name and holds it while the base image downloads, and
+                # cloudinit_def.go takes the SAME lock. Every volume and every
+                # cloud-init ISO in pool "default" is therefore serialized no matter
+                # what terraform does -- parallelism buys nothing for them.
+                #
+                # What parallelism DOES change is when each resource's clock starts.
+                # libvirt_volume declares no Timeouts block, so it gets the SDK's
+                # fixed 20 minutes, and that deadline starts when terraform INVOKES
+                # the create, not when it wins the lock. At the default -parallelism=10
+                # all ten started at once and spent the wait burning their own budget.
+                #
+                # Run #175 is the whole story: four base images finished one after the
+                # other at 4m15s, 13m5s and 18m0s; the fourth got the lock with two
+                # minutes left of a twenty-minute budget and died "context deadline
+                # exceeded"; and every cloud-init ISO -- 4 KB files -- reported
+                # "Creation complete after 20m27s", which is not how long they took,
+                # it is how long they queued.
+                #
+                # One at a time, each create gets its own full 20 minutes and waits on
+                # nothing. The volumes were serial anyway; only the domains lose any
+                # real concurrency, and those take ~35s each.
+                cmd = [tool, "apply", "-input=false", "-auto-approve", "-no-color",
+                       "-parallelism=1", *ref, *var_args]
             else:  # destroy
                 cmd = [tool, "destroy", "-input=false", "-auto-approve", "-no-color", *ref, *var_args]
             return _common.stream(cmd, workdir, env, log, redact=redact, run_id=run_id)
@@ -942,6 +1094,10 @@ def launch(run_id: int) -> None:
         # succeeded never prints advice about a failure that no longer exists.
         if rc != 0 and action == "apply" and _log_has(_NO_IP_ERR):
             for _ln in _no_ip_guidance(run["project_id"]):
+                emit(_ln)
+
+        if rc != 0 and action == "apply" and _log_has(_VOLUME_DEADLINE_ERR):
+            for _ln in _deadline_guidance(run["project_id"], log_path):
                 emit(_ln)
 
         # After a successful apply of a Create-Infrastructure project, read the new
