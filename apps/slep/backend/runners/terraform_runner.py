@@ -1176,7 +1176,7 @@ def launch(run_id: int) -> None:
             else:  # destroy
                 # KEEP THE BASE IMAGES -- see _destroy_targets. Targeted by resource
                 # address, so it is a few flags whether a group builds 2 VMs or 200.
-                tgts = _destroy_targets(run["project_id"])
+                tgts = None if _destroy_untargeted[0] else _destroy_targets(run["project_id"])
                 if tgts is None:
                     cmd = [tool, "destroy", "-input=false", "-auto-approve", "-no-color",
                            *ref, *var_args]
@@ -1213,8 +1213,25 @@ def launch(run_id: int) -> None:
         # be checked against the result rather than asserted. See the check below.
         _base_before = (_kept_base_volumes(run["project_id"])
                         if action == "destroy" else set())
+        # Set when the targeted destroy has already been tried and failed, so the
+        # retry below builds the plain command instead of the same one again.
+        _destroy_untargeted = [False]
 
         rc = run_action(upgrade=False)
+
+        # A TARGETED DESTROY MUST NEVER BE WORSE THAN A PLAIN ONE. Keeping the
+        # base images is an optimisation; the destroy itself is the job. If
+        # targeting is what broke it, fall back once to the destroy this step
+        # always used to run -- that gives up the saving (the next apply
+        # re-downloads, as it did before) and gets the operator their teardown.
+        # If the failure had nothing to do with targeting, the plain run fails
+        # the same way and nothing is lost but one retry.
+        if action == "destroy" and rc != 0 and _base_before:
+            emit("\n-- SLEP: the targeted destroy failed. Retrying as a plain destroy, which "
+                 "also removes the shared base image(s) — the teardown matters more than "
+                 "saving the download.")
+            _destroy_untargeted[0] = True
+            rc = run_action(upgrade=False)
 
         # Self-heal tier 1 — stale provider lock: if the action failed with schema-
         # mismatch errors and a lock file is present, re-init with -upgrade (which

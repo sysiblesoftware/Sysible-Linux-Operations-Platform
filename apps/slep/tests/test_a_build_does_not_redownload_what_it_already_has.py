@@ -284,3 +284,32 @@ def test_a_destroy_that_keeps_them_says_that_too():
     """Silence on success would leave the operator guessing which way it went."""
     blk = _destroy_block()
     assert "survived the destroy as" in blk, blk
+
+
+def test_a_targeted_destroy_that_fails_falls_back_to_a_plain_one():
+    """THE FLOOR. Keeping the images is an optimisation; the teardown is the job.
+    If targeting is what broke the destroy, the step must still tear down -- by
+    running the destroy it always used to run, giving up the saving. Without
+    this, a change made to save a download could cost somebody their teardown,
+    which is a strictly worse trade than the one it was meant to improve."""
+    src = open(tr.__file__.replace(".pyc", ".py")).read()
+    i = src.index("A TARGETED DESTROY MUST NEVER BE WORSE")
+    j = src.index("Self-heal tier 1", i)
+    blk = src[i:j]
+    assert 'action == "destroy" and rc != 0' in blk, blk
+    assert "_destroy_untargeted[0] = True" in blk, blk
+    assert "rc = run_action(" in blk, blk
+
+
+def test_the_fallback_builds_a_plain_command_not_the_same_one_again():
+    """A retry that re-targets is not a fallback, it is the same failure twice."""
+    src = open(tr.__file__.replace(".pyc", ".py")).read()
+    assert "tgts = None if _destroy_untargeted[0] else _destroy_targets(" in src
+
+
+def test_the_flag_exists_before_the_first_run():
+    """run_action closes over it, so it has to be bound before the first call or
+    the destroy dies with NameError instead of running."""
+    src = open(tr.__file__.replace(".pyc", ".py")).read()
+    assert src.index("_destroy_untargeted = [False]") < src.index(
+        "        rc = run_action(upgrade=False)")
