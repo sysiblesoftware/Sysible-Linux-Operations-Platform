@@ -78,6 +78,9 @@ _AGENT_REFRESH_ERR = (
 # answer was one click away.
 _NO_IP_ERR = ("couldn't retrieve IP address of domain",)
 
+# Terraform's own default. Named so the apply's choice reads as a choice.
+_TF_DEFAULT_PARALLELISM = 10
+
 # The SDK's own words when a create runs out of clock. libvirt_volume declares no
 # Timeouts block in the provider (checked against v0.7.6), so it gets the
 # helper/schema default of 20 minutes and NOTHING in the .tf can raise it.
@@ -381,12 +384,94 @@ def _tf_var_default(project_id: int, name: str, fallback: str = "") -> str:
     return m.group(1).strip() if m else fallback
 
 
+def _project_name_slugs(project_id: int) -> list[str]:
+    """Every name prefix THIS project's VMs are built under.
+
+    It used to ask only for the `name_prefix` terraform variable, defaulting to
+    "app". A MULTI-GROUP project declares no such variable -- its groups are named
+    independently ("rocky-lab", "suse-lab") -- so the default stood, every regex
+    below looked for "app-*", and the sweep has matched nothing at all for every
+    multi-group project since they were added. It ran, found nothing, reported
+    nothing, and the orphans it exists to remove stayed on the hypervisor.
+
+    Read the slugs out of the generated main.tf, which is where they actually are,
+    and keep name_prefix for the single-group config that does declare it."""
+    import re
+    out = []
+    try:
+        text = (db.project_dir(project_id) / "main.tf").read_text()
+    except OSError:
+        text = ""
+    # A group's base image is `name = "<slug>-base.qcow2"`; a group with no base
+    # image of its own still names its disks `name = "<slug>-${count.index + 1}"`.
+    for m in re.finditer(r'name\s+=\s+"([A-Za-z0-9][A-Za-z0-9_-]*)-base\.qcow2"', text):
+        out.append(m.group(1))
+    for m in re.finditer(r'name\s+=\s+"([A-Za-z0-9][A-Za-z0-9_-]*)-\$\{count\.index', text):
+        out.append(m.group(1))
+    pref = _tf_var_default(project_id, "name_prefix", "")
+    if pref:
+        out.append(pref)
+    seen, uniq = set(), []
+    for x in out:
+        if x not in seen:
+            seen.add(x)
+            uniq.append(x)
+    return uniq or ([_tf_var_default(project_id, "name_prefix", "app")] if not uniq else uniq)
+
+
+def _base_volume_files(project_id: int) -> dict:
+    """{terraform resource name -> the file it creates in the pool}, read out of
+    main.tf: `resource "libvirt_volume" "base_rocky_lab" { name = "rocky-lab-base.qcow2" }`.
+
+    Parsed as a PAIR rather than derived by turning underscores into hyphens: the
+    resource name and the volume name come from two different slug functions, and
+    a rule that happens to hold for "rocky lab" is a guess for the next group
+    somebody names."""
+    import re
+    try:
+        text = (db.project_dir(project_id) / "main.tf").read_text()
+    except OSError:
+        return {}
+    out = {}
+    for m in re.finditer(r'resource\s+"libvirt_volume"\s+"(base_[A-Za-z0-9_]+)"\s*\{(.*?)\n\}',
+                         text, re.S):
+        nm = re.search(r'^\s*name\s*=\s*"([^"]+)"', m.group(2), re.M)
+        if nm:
+            out[m.group(1)] = nm.group(1)
+    return out
+
+
+def _kept_base_volumes(project_id: int) -> set[str]:
+    """Base image FILES this project means to keep: the ones terraform has in state.
+
+    The sweep has to tell a kept image from a wrecked one. A base volume terraform
+    holds in state is one it finished building -- the image a destroy now leaves
+    behind on purpose so the next apply clones it instead of re-downloading. A
+    base volume sitting in the pool that terraform does NOT have is the opposite:
+    the leftover of a create that failed partway, which is exactly what a fixed
+    20-minute deadline on a 1 GB download produces. Keeping that would have every
+    future VM clone a truncated image, so it is swept like any other orphan.
+
+    An unreadable state keeps everything the config declares: a sweep that cannot
+    tell removes nothing rather than removing something good."""
+    files = _base_volume_files(project_id)
+    res = _state_resources(project_id)
+    if res is None:
+        return set(files.values())
+    have = {r["name"] for r in res if _is_base_volume(r) and r["count"]}
+    return {f for rname, f in files.items() if rname in have}
+
+
 def _deep_destroy_libvirt(project_id: int, emit) -> int:
     """After a libvirt `destroy`, sweep the hypervisor for THIS project's leftover
-    objects that terraform state didn't track (a partial earlier apply, the shared
-    base volume, cloud-init ISOs) and remove them — so a destroy really means a clean
-    slate and the next apply neither collides nor re-downloads. Scoped strictly to
-    the project's own name_prefix + pool, so it never touches another project's VMs.
+    objects that terraform state didn't track (a partial earlier apply, cloud-init
+    ISOs, a base image whose download died partway) and remove them, so the next
+    apply neither collides nor clones something broken.
+
+    A base image terraform HAS in state is deliberately left alone: it is the one
+    part of a build that costs ~1-2 GB over the wire and never changes between
+    runs. Scoped strictly to this project's own name slugs + pool, so it never
+    touches another project's VMs.
     virsh-only (the orphan-on-destroy behaviour is the libvirt provider's); returns
     the count removed."""
     import re
@@ -394,10 +479,11 @@ def _deep_destroy_libvirt(project_id: int, emit) -> int:
     uri = _libvirt_uri_for(project_id)
     if not uri or not shutil.which("virsh"):
         return 0
-    prefix = _tf_var_default(project_id, "name_prefix", "app")
+    slugs = _project_name_slugs(project_id)
     pool = _tf_var_default(project_id, "pool", "default")
-    if not prefix:
+    if not slugs:
         return 0
+    keep = _kept_base_volumes(project_id)
     removed = 0
 
     # A FAILED LISTING IS NOT AN EMPTY HYPERVISOR. Both listings below used to read
@@ -428,20 +514,35 @@ def _deep_destroy_libvirt(project_id: int, emit) -> int:
 
     # Domains named "<prefix>-<n>" — destroy (power off) then undefine (disks stay,
     # they're swept separately below). List all and match this project's pattern.
+    alt = "|".join(re.escape(s) for s in slugs)
     doms = _names("list", "--all")
-    dom_re = re.compile(r'^' + re.escape(prefix) + r'-\d+$')
+    dom_re = re.compile(r'^(?:' + alt + r')-\d+$')
     stale_doms = [d for d in doms if dom_re.match(d)]
     if stale_doms and _delete_libvirt_domains(project_id, stale_doms, emit):
         removed += len(stale_doms)
-    # Volumes: "<prefix>-base.qcow2", "<prefix>-<n>.qcow2", "<prefix>-<n>-ci.iso".
+    # Volumes: "<slug>-base.qcow2", "<slug>-<n>.qcow2", "<slug>-<n>-ci.iso".
     vols = _names("vol-list", pool)
-    vol_re = re.compile(r'^' + re.escape(prefix) + r'-(base\.qcow2|\d+\.qcow2|\d+-ci\.iso)$')
+    vol_re = re.compile(r'^(?:' + alt + r')-(base\.qcow2|\d+\.qcow2|\d+-ci\.iso)$')
     stale_vols = [v for v in vols if vol_re.match(v)]
+    # A BASE IMAGE TERRAFORM HAS IN STATE IS DELIBERATELY KEPT, so a destroy stops
+    # throwing away the one expensive thing and the next apply clones it. One that
+    # is NOT in state is the leftover of a create that failed partway -- a
+    # truncated download -- and every VM cloning it would inherit the damage.
+    orphan_bases = [v for v in stale_vols if v.endswith("-base.qcow2") and v not in keep]
+    stale_vols = [v for v in stale_vols
+                  if not v.endswith("-base.qcow2") or v in orphan_bases]
+    if orphan_bases:
+        emit(f"-- SLEP: {len(orphan_bases)} base image(s) are on the hypervisor but not in "
+             f"terraform's state — leftovers of a create that did not finish, so they are "
+             f"removed rather than cloned: {', '.join(orphan_bases)}.")
+    if keep:
+        emit(f"-- SLEP: keeping {len(keep)} built base image(s) — the next apply clones them "
+             f"instead of downloading again: {', '.join(sorted(keep))}.")
     if stale_vols and _delete_libvirt_volumes(project_id, stale_vols, emit):
         removed += len(stale_vols)
     if removed:
-        emit(f"-- SLEP: swept {removed} leftover libvirt object(s) for “{prefix}-*” — "
-             f"the next apply starts clean.")
+        emit(f"-- SLEP: swept {removed} leftover libvirt object(s) for "
+             + ", ".join(f"“{s}-*”" for s in slugs) + ".")
     return removed
 
 
@@ -491,45 +592,132 @@ def _delete_libvirt_domains(project_id: int, names: list[str], emit) -> bool:
     return any_ok
 
 
-def _domains_in_state(project_id: int) -> list[str] | None:
-    """The libvirt domains terraform has in state, by resource address, or None if
-    the state is there but could not be read.
+def _state_resources(project_id: int) -> list[dict] | None:
+    """Every resource in terraform's state as {type, name, count}, or None if the
+    state is there and could not be read.
 
-    Read from terraform.tfstate directly rather than by shelling out to
-    `terraform state list`: no binary to find, no 25-second timeout, and it works
-    the same under test as in production.
+    Read from terraform.tfstate directly rather than shelling out to `terraform
+    state list`: no binary to find, no 25-second timeout, same under test as in
+    production.
 
-    THREE OUTCOMES, and the caller must keep them apart:
-      []    terraform wrote no state, or state holding no domains -- nothing came up.
-      [...] these domains exist.
-      None  there is a state file and it could not be read -- NOTHING IS KNOWN.
+    THREE OUTCOMES, which callers must keep apart:
+      []    no state written, or state holding nothing -- nothing exists.
+      [...] these resources exist.
+      None  there IS a state file and it could not be read -- NOTHING IS KNOWN.
 
-    None is not []. Deleting an operator's inventory on None is run #175's mistake
-    wearing a different coat: acting on an absence of evidence. An empty inventory
-    is tidied by hand; a deleted one that held running machines is not."""
+    None is not []. Acting on None is run #175's mistake wearing a different coat:
+    treating an absence of evidence as evidence of absence."""
     try:
         state = db.project_dir(project_id) / "terraform.tfstate"
-    except Exception:  # noqa: BLE001 -- a cleanup helper never fails the run
+    except Exception:  # noqa: BLE001 -- a helper here never fails the run
         return None
     if not state.exists():
         # terraform writes state the moment it creates anything, so no file means
-        # the apply died before it built a thing (bad credentials, init, plan).
+        # nothing was ever built (a failure at init or plan).
         return []
     try:
         data = json.loads(state.read_text() or "{}")
     except (OSError, ValueError):
         return None
-    out = []
-    for res in (data.get("resources") or []):
-        if res.get("type") != "libvirt_domain":
-            continue
-        name = res.get("name") or ""
-        for inst in (res.get("instances") or []):
-            idx = inst.get("index_key")
-            out.append(f"libvirt_domain.{name}"
-                       + ("" if idx is None else f"[{idx!r}]".replace("'", '"')))
+    return [{"type": r.get("type") or "", "name": r.get("name") or "",
+             "count": len(r.get("instances") or [])}
+            for r in (data.get("resources") or []) if r.get("mode") != "data"]
+
+
+def _domains_in_state(project_id: int) -> list[str] | None:
+    """The libvirt domains in state, by resource address. None if unreadable --
+    see _state_resources for why that is not the same as none."""
+    res = _state_resources(project_id)
+    if res is None:
+        return None
+    return [f"libvirt_domain.{r['name']}[{i}]"
+            for r in res if r["type"] == "libvirt_domain"
+            for i in range(r["count"])]
+
+
+def _is_base_volume(res: dict) -> bool:
+    """A shared base image: the downloaded qcow2 every VM in a group clones from.
+    infra.py names these resources base_<group slug>, one per group."""
+    return res.get("type") == "libvirt_volume" and str(res.get("name", "")).startswith("base_")
+
+
+def _destroy_targets(project_id: int) -> list[str] | None:
+    """The resource addresses a destroy should remove -- everything EXCEPT the
+    shared base images -- or None to destroy the lot in the usual way.
+
+    WHY A DESTROY KEEPS THE BASE IMAGES. The saved pipeline is destroy -> apply,
+    so a plain destroy threw away four downloaded base images and the apply then
+    re-fetched ~4 GB from four mirrors, every run. The libvirt provider holds one
+    mutex per storage pool for the whole of a create and libvirt_volume gets the
+    SDK's fixed, unraisable 20-minute deadline counted from when terraform STARTS
+    the resource -- so those four downloads queue up and whichever is last runs
+    out of clock. Run #175: 4m15s, 13m5s, 18m0s, then "context deadline exceeded".
+    The images are the one part of the build that never changes between runs.
+
+    Targeting by resource address, NOT by instance, so this is three targets per
+    group whether the group builds two VMs or two hundred: `-target=X` covers
+    every instance of X. A base image is upstream of its disks (base_volume_id),
+    and terraform does not destroy a target's dependencies, so leaving it off the
+    list keeps it in state and on the hypervisor.
+
+    None means "no targets, destroy normally": an unreadable state, or a project
+    with no base images at all, where the old behaviour is still right."""
+    res = _state_resources(project_id)
+    if res is None:
+        return None
+    if not any(_is_base_volume(r) for r in res):
+        return None
+    out = [f"{r['type']}.{r['name']}" for r in res if not _is_base_volume(r) and r["count"]]
+    # Nothing but base images left. Destroying "everything else" is nothing, and a
+    # plain destroy here would take the images -- so say so and target nothing.
     return out
 
+
+def _pending_base_downloads(project_id: int) -> list[str]:
+    """Base images main.tf declares that state does not have yet -- i.e. images
+    THIS apply will have to download. Empty once they are built and kept."""
+    import re
+    try:
+        text = (db.project_dir(project_id) / "main.tf").read_text()
+    except OSError:
+        return []
+    declared = re.findall(r'resource\s+"libvirt_volume"\s+"(base_[A-Za-z0-9_]+)"', text)
+    if not declared:
+        return []
+    res = _state_resources(project_id)
+    if res is None:
+        return declared  # unknown: assume the slow path, which is the safe one
+    have = {r["name"] for r in res if _is_base_volume(r) and r["count"]}
+    return [d for d in declared if d not in have]
+
+
+def _apply_parallelism(project_id: int, emit=None) -> int:
+    """How many resources this apply may start at once.
+
+    ONE while a base image still has to be downloaded, and terraform's default
+    otherwise. Not a performance dial -- a deadline one. Every volume and
+    cloud-init ISO in a pool is serialized by the provider's pool mutex whatever
+    terraform does, but each one's fixed 20-minute SDK deadline starts when
+    terraform INVOKES it, so anything started alongside a slow download spends
+    its own budget queueing. That is what killed run #175.
+
+    It must NOT stay at one. 1 is right for the handful of resources an image
+    download blocks; it is ruinous for the rest, because domains do not take the
+    pool lock and each waits ~35s for its DHCP lease -- a hundred of them is an
+    hour in series and six minutes ten at a time. Once the images are in state and
+    kept there, nothing in the apply is slow enough to eat anyone else's clock."""
+    pending = _pending_base_downloads(project_id)
+    if not pending:
+        return _TF_DEFAULT_PARALLELISM
+    if emit:
+        emit(f"-- SLEP: {len(pending)} base image(s) still to download "
+             f"({', '.join(p[5:].replace('_', '-') for p in pending)}), so this apply runs one "
+             f"resource at a time —")
+        emit("-- the provider shares one lock per storage pool and each create has a fixed "
+             "20-minute deadline that starts whether or not it has the lock, so starting ten "
+             "at once makes nine of them queue on their own clock. Later runs reuse the "
+             "images and go back to full speed.")
+    return 1
 
 def _cleanup_empty_infra_inventory(project_id: int, emit) -> bool:
     """After a FAILED Create-Infrastructure apply, delete this project's inventory if
@@ -968,35 +1156,32 @@ def launch(run_id: int) -> None:
             if action == "plan":
                 cmd = [tool, "plan", "-input=false", "-no-color", *ref, *var_args]
             elif action == "apply":
-                # -parallelism=1. NOT a performance choice -- a correctness one.
-                #
-                # The libvirt provider takes ONE mutex per storage pool for the whole
-                # of a create: resource_libvirt_volume.go locks client.poolMutexKV on
-                # the pool name and holds it while the base image downloads, and
-                # cloudinit_def.go takes the SAME lock. Every volume and every
-                # cloud-init ISO in pool "default" is therefore serialized no matter
-                # what terraform does -- parallelism buys nothing for them.
-                #
-                # What parallelism DOES change is when each resource's clock starts.
-                # libvirt_volume declares no Timeouts block, so it gets the SDK's
-                # fixed 20 minutes, and that deadline starts when terraform INVOKES
-                # the create, not when it wins the lock. At the default -parallelism=10
-                # all ten started at once and spent the wait burning their own budget.
-                #
-                # Run #175 is the whole story: four base images finished one after the
-                # other at 4m15s, 13m5s and 18m0s; the fourth got the lock with two
-                # minutes left of a twenty-minute budget and died "context deadline
-                # exceeded"; and every cloud-init ISO -- 4 KB files -- reported
-                # "Creation complete after 20m27s", which is not how long they took,
-                # it is how long they queued.
-                #
-                # One at a time, each create gets its own full 20 minutes and waits on
-                # nothing. The volumes were serial anyway; only the domains lose any
-                # real concurrency, and those take ~35s each.
+                # How many resources may start at once is a DEADLINE question, not a
+                # speed one -- see _apply_parallelism. One while an image still has to
+                # be downloaded, terraform's default once they are built and kept.
+                par = _apply_parallelism(run["project_id"], emit)
                 cmd = [tool, "apply", "-input=false", "-auto-approve", "-no-color",
-                       "-parallelism=1", *ref, *var_args]
+                       f"-parallelism={par}", *ref, *var_args]
             else:  # destroy
-                cmd = [tool, "destroy", "-input=false", "-auto-approve", "-no-color", *ref, *var_args]
+                # KEEP THE BASE IMAGES -- see _destroy_targets. Targeted by resource
+                # address, so it is a few flags whether a group builds 2 VMs or 200.
+                tgts = _destroy_targets(run["project_id"])
+                if tgts is None:
+                    cmd = [tool, "destroy", "-input=false", "-auto-approve", "-no-color",
+                           *ref, *var_args]
+                elif not tgts:
+                    emit("-- SLEP: nothing left to destroy but the shared base image(s), "
+                         "which are kept so the next build clones them instead of "
+                         "re-downloading. To clear them, change the group's image (terraform "
+                         "replaces it) or remove the volume on the hypervisor: "
+                         "virsh vol-delete <name>-base.qcow2 --pool <pool>.")
+                    return 0
+                else:
+                    emit(f"-- SLEP: destroying {len(tgts)} resource group(s); the shared base "
+                         f"image(s) stay, so the next apply clones them instead of "
+                         f"re-downloading ~1-2 GB each.")
+                    cmd = [tool, "destroy", "-input=false", "-auto-approve", "-no-color",
+                           *[f"-target={t}" for t in tgts], *ref, *var_args]
             return _common.stream(cmd, workdir, env, log, redact=redact, run_id=run_id)
 
         def _log_has(sigs) -> bool:

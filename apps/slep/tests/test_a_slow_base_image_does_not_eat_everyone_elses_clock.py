@@ -38,17 +38,27 @@ import backend.runners.terraform_runner as tr
 
 # ---------------------------------------------------- one lock, one clock
 
-def test_the_apply_runs_one_resource_at_a_time():
+def test_the_apply_chooses_its_parallelism_from_the_work_ahead():
     """Ten creates sharing one pool lock means nine of them burn their own
-    deadline queueing. The only lever from outside the provider is to stop
-    starting them all at once."""
+    deadline queueing, so the first build runs one at a time.
+
+    THE FIRST VERSION OF THIS FIX PINNED IT AT ONE FOR EVER, and this test
+    asserted that. It was wrong in the other direction: domains do not take the
+    pool lock and each waits ~35s for a DHCP lease, so a hundred of them in
+    series is an hour where ten at a time is six minutes. The flag has to be a
+    decision -- see _apply_parallelism and
+    tests/test_a_build_does_not_redownload_what_it_already_has.py."""
     src = tr.__file__.replace(".pyc", ".py")
     with open(src) as fh:
         text = fh.read()
     i = text.index('elif action == "apply":')
     j = text.index("else:  # destroy", i)
-    assert '"-parallelism=1"' in text[i:j], (
-        "the apply starts every resource at once again; run #175 is what that does")
+    apply_cmd = text[i:j]
+    assert "_apply_parallelism(" in apply_cmd, (
+        "the apply no longer decides its parallelism at all")
+    assert '"-parallelism=1"' not in apply_cmd, (
+        "pinned back at one: that is an hour of domains in series at 100 VMs")
+    assert "-parallelism={" in apply_cmd, apply_cmd
 
 
 def test_a_plan_is_not_slowed_down_for_no_reason():
