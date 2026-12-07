@@ -6076,6 +6076,32 @@ def _infra_applied_hosts(project_id: int):
     return hosts
 
 
+def _project_may_use_inventory(project_id: int, iid) -> bool:
+    """May THIS project's VMs be written into inventory `iid`?
+
+    Only into one of its own, or an unowned one. Not into another project's --
+    that is a project boundary, and crossing it is how run #116 configured nine
+    machines in a project that built one: a new project's Ansible step had been
+    defaulted to the first inventory on the installation, the auto-inventory
+    step read that as intent, and the new VM was written in beside eight hosts
+    from a lab that no longer existed. Ansible then ran against all nine, 8/9
+    failed, and Enroll was cancelled -- so the machine that DID build was never
+    registered, because of eight it had nothing to do with.
+
+    The UI no longer offers that default, but a UI fix cannot reach a pipeline
+    already saved with the wrong inventory_id, nor an infra row already pinned
+    to it by an earlier run. Both are stored. So the rule lives here, below
+    anything a stored value can say, and the pin is rewritten on the way
+    through.
+    """
+    if not iid:
+        return False
+    row = db.get_inventory(iid)
+    if not row:
+        return False
+    return row.get("project_id") in (None, project_id)
+
+
 def _build_infra_inventory(project, meta, target_inventory_id=None):
     """Read the applied VMs (sysible_hosts) into an Ansible inventory (created once,
     refreshed on re-run): name → address = ip, ansible_user set, grouped by the
@@ -6093,7 +6119,7 @@ def _build_infra_inventory(project, meta, target_inventory_id=None):
     #   explicit target → the project's pinned infra inventory → any existing
     #   'infra'-sourced inventory → get-or-create the canonical "<name> (VMs)".
     target = target_inventory_id or meta.get("inventory_id")
-    if target and db.get_inventory(target):
+    if target and _project_may_use_inventory(project["id"], target):
         iid = target
     else:
         inv = db.find_inventory(project["id"], "infra")
@@ -6163,7 +6189,7 @@ def _build_infra_inventory(project, meta, target_inventory_id=None):
     return iid, db.get_inventory(iid)["name"], n
 
 
-def _autobuild_infra_inventory(project_id: int, run=None):
+def _autobuild_infra_inventory(project_id: int, run=None, emit=None):
     """Best-effort: read a project's applied VMs into an inventory. Returns
     (inventory_id, name, host_count), or None when it's not an infra project or
     apply hasn't produced hosts yet. Called automatically by the terraform runner
@@ -6185,20 +6211,35 @@ def _autobuild_infra_inventory(project_id: int, run=None):
                        if r.get("id", 0) > run.get("id", 0)
                        and r.get("kind") == "ansible"]
 
-    # If a downstream step already names an inventory, that's where the operator
-    # expects the machines — target it directly instead of the default.
-    target = next((r.get("inventory_id") for r in later_steps if r.get("inventory_id")), None)
+    # If a downstream step already names an inventory THIS PROJECT MAY USE,
+    # that's where the operator expects the machines — target it directly
+    # instead of the default. One belonging to another project is not intent,
+    # whatever put it there.
+    usable = lambda r: _project_may_use_inventory(project_id, r.get("inventory_id"))  # noqa: E731
+    ignored = [r for r in later_steps if r.get("inventory_id") and not usable(r)]
+    target = next((r.get("inventory_id") for r in later_steps if usable(r)), None)
 
     try:
         iid, name, n = _build_infra_inventory(project, meta, target_inventory_id=target)
     except HTTPException:
         return None
 
-    # Point any downstream Ansible/Salt steps that didn't pick an inventory at the
-    # one we just populated, so the whole sequence configures these VMs.
+    # Point any downstream Ansible/Salt step that didn't pick an inventory -- or
+    # picked one this project may not write to -- at the one we just populated,
+    # so the whole sequence configures these VMs and only these VMs.
     for r in later_steps:
-        if not r.get("inventory_id"):
+        if not usable(r):
             db.set_run_inventory(r["id"], iid)
+    # Say so. Silently retargeting a step the operator can see configured is
+    # worse than the bug: they would be left reading a pipeline that says one
+    # thing and a run that did another.
+    if ignored and emit:
+        which = ", ".join(sorted({
+            "“%s” (#%s)" % ((db.get_inventory(r["inventory_id"]) or {}).get("name", "?"),
+                            r["inventory_id"]) for r in ignored}))
+        emit("\n-- SLEP: %s belongs to another project, so this project's VMs were "
+             "not written there. Pointed the Ansible step(s) at “%s” (#%s) instead."
+             % (which, name, iid))
     return iid, name, n
 
 

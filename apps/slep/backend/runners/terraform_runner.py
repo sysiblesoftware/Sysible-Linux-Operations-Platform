@@ -964,7 +964,7 @@ def launch(run_id: int) -> None:
         if action == "apply" and rc == 0:
             try:
                 from .. import app as _app
-                built = _app._autobuild_infra_inventory(run["project_id"], run=run)
+                built = _app._autobuild_infra_inventory(run["project_id"], run=run, emit=emit)
                 if built:
                     iid, iname, n = built
                     if n > 0:
