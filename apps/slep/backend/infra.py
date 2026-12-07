@@ -1060,7 +1060,21 @@ def _render_libvirt_groups(spec, keys, groups):
         # (hostname-safe slug), so the group name IS the hostname — there is no separate
         # global "name prefix" / "hostname" in groups mode.
         hostslug = _hostslug(g.get("name"), f"vm{i + 1}")
-        n = max(1, int(g.get("count", 1) or 1))
+        # A count of 0 means BUILD NONE OF THIS GROUP, and the group keeps its
+        # image, memory and disk settings for when it is turned back on. This
+        # used to be max(1, ...): the form took the 0, the generator silently
+        # built one anyway, and the only way to leave a distro out was to delete
+        # the group and retype it later.
+        #
+        # Blank or missing still means 1 -- that is "not set", not "none".
+        raw = g.get("count", 1)
+        n = 1 if raw is None or str(raw).strip() == "" else max(0, int(raw))
+        # Skipped AFTER the slug bookkeeping above, deliberately: slugs must not
+        # shift when a group is zeroed, or the groups either side of it get
+        # renamed and terraform destroys and rebuilds machines that did not
+        # change.
+        if n == 0:
+            continue
         mem = int(g.get("memory", 2048) or 2048)
         vcpu = int(g.get("vcpu", 2) or 2)
         disk_gb = int(g.get("disk_size", 20) or 20)
@@ -1121,6 +1135,13 @@ def _render_libvirt_groups(spec, keys, groups):
             f'    ip   = try(d.network_interface[0].addresses[0], "")\n'
             f'    user = {_hcl(ssh_user)}\n  }} ]')
 
+    # Nothing to build. Generating it anyway yields a config with no resources
+    # and `concat()` with no arguments, which is not valid HCL -- terraform would
+    # fail at init with a parse error instead of saying what the operator did.
+    if not blocks:
+        raise ValueError(
+            "every group is set to build 0 VMs, so there is nothing to create — "
+            "set at least one group's count to 1 or more")
     main = ('terraform {\n  required_providers {\n'
             '    libvirt = { source = "dmacvicar/libvirt", version = "~> 0.7.0" }\n  }\n}\n\n'
             'provider "libvirt" {\n  uri = var.uri\n}\n\n'
