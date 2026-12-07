@@ -471,6 +471,30 @@ export function RunGrid({ stages, seedHosts = [], selectedStep = '', selectedInd
       g.title = `${g.group} ${nth[g.group]}`
     } else g.title = g.group
   })
+  // DOES THIS STEP'S NAME APPEAR ANYWHERE ELSE? A one-column step used to be
+  // left to its own angled column label, which is right for Inventory and
+  // Enroll -- that label IS the step's name. It is wrong for Ansible, whose
+  // columns are TASK names: a step with one task parsed so far drew a column
+  // reading "Find a usable Python, ins…" and nothing on the graphic said
+  // "Ansible" at all. Reported as "there's nothing for ansible yet" when the
+  // step had in fact already run a task on six machines.
+  groups.forEach((g) => {
+    g.wants = g.end > g.start || dense || (cols[g.start] || {}).label !== g.group
+  })
+  // ROOM TO SAY IT. A one-column band is ~24px, which truncates "Ansible" to
+  // "Ans…". But a neighbour that draws no band label leaves its own strip of
+  // the title row empty, so this band may use it. Bounded by the NEAREST
+  // labelled neighbour on each side, and taken symmetrically because the title
+  // is centre-anchored -- so a band can never reach over one that is drawn.
+  const labelled = groups.filter((g) => g.wants)
+  labelled.forEach((g, i) => {
+    const prev = labelled[i - 1], next = labelled[i + 1]
+    const leftFree = prev ? (g.start - prev.end - 1) * dotGap : g.start * dotGap
+    const rightFree = next ? (next.start - g.end - 1) * dotGap
+      : (cols.length - 1 - g.end) * dotGap
+    g.room = (colX(g.end) - colX(g.start)) + dotGap + 2 * Math.max(0, Math.min(leftFree, rightFree))
+  })
+
   // WHAT IS RUNNING, IN WORDS. The dots say it per host; nothing said it once,
   // and "I'm not sure what step it's on" is what the graphic was for.
   let nowAt = null
@@ -546,16 +570,17 @@ export function RunGrid({ stages, seedHosts = [], selectedStep = '', selectedInd
                       <rect x={x0 - dotGap / 2} y={groupH - 3} width={(x1 - x0) + dotGap}
                             height={2.5} rx={1.25} fill="var(--accent)" />
                     )}
-                    {/* Only a step that SPANS columns gets a band label. A
-                        one-column step is named by its own angled label, and
-                        printing both put "Terraform" and "Inventory" on top of
-                        each other 24px apart. */}
-                    {g.end > g.start && (() => {
+                    {/* A step gets a band label unless its own column already
+                        says the same word -- see g.wants. Printing both put
+                        "Terraform" and "Inventory" on top of each other 24px
+                        apart, but suppressing it by column COUNT hid the name
+                        of every Ansible step with one task parsed. */}
+                    {g.wants && (() => {
                       // SHRINK, THEN TRUNCATE. Numbering a repeated step made
                       // these titles wider than the columns they sit over, and
                       // two neighbouring ones overlapped into "TerraformTerraform 2".
                       // The full name is always on the tooltip.
-                      const room = (x1 - x0) + dotGap
+                      const room = g.room
                       const fs = room < g.title.length * 5.9 ? 9 : 10.5
                       const fit = Math.max(3, Math.floor(room / (fs * 0.56)))
                       const shown = g.title.length > fit
