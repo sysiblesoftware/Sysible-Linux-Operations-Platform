@@ -91,12 +91,17 @@ export function machinesOf(model) {
     .sort((a, b) => (a.group || '').localeCompare(b.group || '') || a.idx - b.idx)
     // Prefer the real VM name (the domain resource's `name = "…"`, e.g. prod-web-1)
     // over a generic label; fall back to any named component, then group + index.
-    .map((m) => ({
-      ...m,
-      status: aggStatus(m.comps),
-      name: (m.comps.find((c) => c.kind === 'machine') || {}).name
-        || (m.comps.find((c) => c.name) || {}).name || '',
-    }))
+    .map((m) => {
+      // ONLY THE DOMAIN'S OWN NAME NAMES THE MACHINE. The fallback used to be
+      // "any component that has a name", and a cloud-init disk's name is a
+      // FILENAME -- so a step that had only the ISO to work with labelled the
+      // machine "rocky-lab-1-ci.iso". The fleet dedupes by label, so the same
+      // machine appeared twice: once as its ISO (from the destroy, which was
+      // all that existed for a group whose VMs never got built) and once as
+      // itself (from the apply). Eight machines drew twelve rows.
+      const named = (m.comps.find((c) => c.kind === 'machine') || {}).name || ''
+      return { ...m, status: aggStatus(m.comps), name: named, named: !!named }
+    })
 }
 
 // The complement of machinesOf: everything that is NOT part of a machine -- base
@@ -165,9 +170,56 @@ export function terraformComps(model) {
   // kind, must not produce an empty column or lose one.
   const kinds = new Set()
   for (const m of machinesOf(model)) for (const c of m.comps) kinds.add(c.kind)
+  // Shared infrastructure counts too, or a base image has a row and no column
+  // to put itself in -- it would draw a row of "none" and say nothing.
+  for (const r of sharedOf(model)) kinds.add(r.kind)
   return [...kinds].sort((a, b) =>
     (TF_COMP_ORDER[a] ?? 9) - (TF_COMP_ORDER[b] ?? 9) || a.localeCompare(b))
 }
+
+// A machine's IDENTITY, stable across steps and independent of what any one
+// step happened to know its name. Rows are reconciled on this; labels are only
+// what gets drawn.
+export const machineKey = (m) => `m:${m.group}#${m.idx}`
+// Shared infrastructure is identified by its address -- there is exactly one
+// libvirt_volume.base_rocky_lab however many steps touch it.
+export const sharedKey = (r) => `s:${r.addr}`
+
+// Everything the graphic draws a row for, in order, each with its identity.
+//
+// RECONCILED BY IDENTITY, NOT BY LABEL. A machine whose domain resource is in
+// one step's plan but not another's is still one machine; keying on the string
+// a step could produce split it in two. The best label seen in any step wins,
+// so the row carries the real VM name even when the step being looked at never
+// learned it -- which also matters because the Ansible columns match hosts by
+// that name.
+export function rowsFrom(stages, extra = []) {
+  const byKey = new Map()
+  const push = (key, label, strong) => {
+    const cur = byKey.get(key)
+    if (!cur) byKey.set(key, { key, name: label, strong })
+    else if (strong && !cur.strong) { cur.name = label; cur.strong = true }
+  }
+  for (const s of stages || []) {
+    if (s && s.engine === 'terraform') {
+      for (const m of machinesOf(s.model)) push(machineKey(m), machineLabel(m), m.named)
+      // SHARED INFRASTRUCTURE GETS ROWS. A base image is a resource with its
+      // own lifecycle and it is routinely the slowest thing in the run -- the
+      // step panel has always listed these, and the graphic drew nothing, so a
+      // build sitting still for ten minutes on a base image that is downloading
+      // looked like a build sitting still for no reason.
+      for (const r of sharedOf(s.model)) push(sharedKey(r), sharedLabel(r), !!r.name)
+    } else {
+      for (const n of namesOf(s && s.engine, s && s.model)) if (n) push('h:' + n, n, true)
+    }
+  }
+  for (const n of extra || []) if (n) push('h:' + n, n, true)
+  return [...byKey.values()].map(({ key, name }) => ({ key, name }))
+}
+
+// What a shared resource is called on the graph: its own name when terraform's
+// plan gave one (rocky-lab-base.qcow2), else its address.
+export const sharedLabel = (r) => r.name || r.addr
 
 export const machineLabel = (m) =>
   m.name || (m.group ? `${m.group} #${m.idx + 1}` : `Machine ${m.idx + 1}`)
@@ -358,7 +410,8 @@ export const ENDED_STEP = new Set(['success', 'failed', 'canceled', 'cancelled',
 
 export function runGrid(stages, extra = []) {
   const list = stages || []
-  const fleet = fleetFrom(list, extra)
+  const fleetRows = rowsFrom(list, extra)
+  const fleet = fleetRows.map((r) => r.name)
   const cols = []
   list.forEach((s, si) => {
     const tasks = (s && s.engine === 'ansible' && s.model && s.model.tasks) || 0
@@ -389,25 +442,36 @@ export function runGrid(stages, extra = []) {
       })
     }
   })
-  const rows = fleet.map((name) => ({
+  const rows = fleetRows.map(({ name, key }) => ({
     name,
     cells: cols.map((c) => {
       const s = list[c.stageIndex] || {}
       if (c.kind === 'tfcomp') {
-        const m = machinesOf(s.model).find((x) => machineLabel(x) === name)
-        const comp = m && m.comps.find((x) => x.kind === c.comp)
+        // A SHARED RESOURCE IS ITS OWN ROW with one component -- itself. It has
+        // no cloud-init and no domain, so every other column is honestly
+        // "not part of this machine" rather than a dot implying it is pending.
+        const shared = key.startsWith('s:')
+          ? sharedOf(s.model).find((r) => sharedKey(r) === key) : null
+        const m = shared ? null
+          : machinesOf(s.model).find((x) => machineKey(x) === key)
+        const comp = shared
+          ? (shared.kind === c.comp ? shared : null)
+          : m && m.comps.find((x) => x.kind === c.comp)
         if (!comp) {
           // This machine has no component of this kind. Saying "not yet" would be
           // a lie about something that is never coming.
           return { status: 'absent', word: 'none', color: HOST_COLOR.absent,
-                   detail: `this machine has no ${c.comp}`, step: c.group, label: c.label }
+                   detail: key.startsWith('s:')
+                     ? 'shared infrastructure — not part of a machine'
+                     : `this machine has no ${c.comp}`,
+                   step: c.group, label: c.label }
         }
         const d = isDestroy(s.model)
         const pending = comp.status === 'planned' || comp.status === 'in-progress'
         // A shared resource this machine's group needed (its base image) failed,
         // so this component never got its turn. It is not "planned" -- nothing
         // more is coming for it.
-        const blocker = pending ? blockedGroups(s.model)[m.group] : null
+        const blocker = (pending && m) ? blockedGroups(s.model)[m.group] : null
         // The step is over. Anything still planned or building never ran and
         // never will: the same lie effectiveTasks() already stopped telling
         // about Ansible tasks, told here about Terraform resources.
