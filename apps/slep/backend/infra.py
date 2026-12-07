@@ -1866,17 +1866,25 @@ _BOOTSTRAP_PLAY = """- name: Give every host a Python that Ansible can use
     - name: Find a usable Python, installing one if this image has none
       # raw ships no module, so it runs where nothing else can.
       ansible.builtin.raw: |
-        # Wait for cloud-init: on SUSE the interpreter does not exist until
-        # it has installed one. Bounded at 5 minutes, never fatal.
+        # WAIT FOR CLOUD-INIT, AND WAIT PROPERLY. On SUSE it is installing the
+        # very interpreter this task is looking for, and it HOLDS THE PACKAGE
+        # MANAGER LOCK the whole time it does. Five minutes was a number with
+        # nothing behind it: cloud-init was still going, this gave up, said
+        # "carrying on", and walked straight into
+        #   System management is locked by the application with pid 1465 (zypper).
+        # Giving up early does not get the work done sooner, it guarantees a
+        # collision with the process doing the work.
         if command -v cloud-init >/dev/null 2>&1; then
           i=0
-          while [ $i -lt 60 ]; do
+          while [ $i -lt 240 ]; do
             cloud-init status 2>/dev/null | grep -qE 'status: (done|error|disabled)' && break
             [ $i -eq 0 ] && echo "waiting for cloud-init to finish first boot"
+            [ $i -gt 0 ] && [ $((i % 60)) -eq 0 ] \
+              && echo "still waiting for cloud-init ($((i / 12)) minutes)"
             sleep 5
             i=$((i + 1))
           done
-          [ $i -ge 60 ] && echo "cloud-init still running after 5 minutes; carrying on"
+          [ $i -ge 240 ] && echo "cloud-init still running after 20 minutes; continuing anyway"
         fi
         pick() {
           for p in /usr/bin/python3.14 /usr/bin/python3.13 /usr/bin/python3.12 \\
@@ -1894,25 +1902,69 @@ _BOOTSTRAP_PLAY = """- name: Give every host a Python that Ansible can use
           echo "no usable python on this host; installing one"
           # Output is kept: the package manager error is the thing that
           # was missing every time this failed at first boot.
-          if command -v zypper >/dev/null 2>&1; then
-            zypper --non-interactive --gpg-auto-import-keys refresh 2>&1 || true
-            for n in python313 python312 python311; do
-              if zypper --non-interactive install "$n" 2>&1; then
-                echo "INSTALLED $n"; break
-              fi
-            done
-          elif command -v apt-get >/dev/null 2>&1; then
-            apt-get update 2>&1 || true
-            apt-get install -y python3 2>&1 && echo "INSTALLED python3"
-          elif command -v dnf >/dev/null 2>&1; then
-            dnf install -y python3 2>&1 && echo "INSTALLED python3"
-          elif command -v yum >/dev/null 2>&1; then
-            yum install -y python3 2>&1 && echo "INSTALLED python3"
-          fi
+          install_python() {
+            if command -v zypper >/dev/null 2>&1; then
+              zypper --non-interactive --gpg-auto-import-keys refresh 2>&1 || true
+              for n in python313 python312 python311; do
+                zypper --non-interactive install "$n" 2>&1 \
+                  && { echo "INSTALLED $n"; return 0; }
+              done
+              return 1
+            elif command -v apt-get >/dev/null 2>&1; then
+              apt-get update 2>&1 || true
+              apt-get install -y python3 2>&1 && { echo "INSTALLED python3"; return 0; }
+              return 1
+            elif command -v dnf >/dev/null 2>&1; then
+              dnf install -y python3 2>&1 && { echo "INSTALLED python3"; return 0; }
+              return 1
+            elif command -v yum >/dev/null 2>&1; then
+              yum install -y python3 2>&1 && { echo "INSTALLED python3"; return 0; }
+              return 1
+            fi
+            echo "no supported package manager on this host"
+            return 1
+          }
+          # A HELD LOCK IS NOT A MISSING PACKAGE. Every package manager refuses
+          # while another holds it, and the right answer is to wait, not to
+          # report the package unavailable. Three installs fired back to back
+          # produced four lock messages and a verdict of "no Python is
+          # available" on a host where Python was being installed at that
+          # moment. Up to ten minutes, which is a wait, not a hang.
+          busy=0
+          t=0
+          # Overridable so a test can exercise the retry in a second rather than
+          # in ten minutes. Same reason sysiblectl takes SYSIBLE_CERT_VERIFY_TRIES:
+          # the right wait for an operator is the wrong one for a test suite, and
+          # a retry nothing ever runs is a retry nobody has checked.
+          _pmsleep="${SLEP_PM_RETRY_SLEEP:-20}"
+          while [ $t -lt 30 ]; do
+            out="$(install_python 2>&1)"
+            rc=$?
+            printf '%s\\n' "$out"
+            [ $rc -eq 0 ] && break
+            case "$out" in
+              *"is locked"*|*"Could not get lock"*|*"currently holding"*|*"Unable to acquire"*)
+                busy=1
+                [ $t -eq 0 ] && echo "the package manager is busy; waiting for it to finish"
+                sleep "$_pmsleep"
+                t=$((t + 1))
+                continue ;;
+            esac
+            break
+          done
           p="$(pick)" || p=""
         fi
         if [ -z "$p" ]; then
-          echo "FAILED: no Python >= 3.9 is available on this host"
+          # SAY WHAT ACTUALLY STOPPED IT. "No Python is available" sent a day of
+          # debugging at the image and the repositories, when the host was
+          # simply busy installing it.
+          if [ "$busy" = 1 ]; then
+            echo "FAILED: the package manager stayed locked by another process"
+            echo "        (usually cloud-init still running its own installs),"
+            echo "        so no Python could be installed here"
+          else
+            echo "FAILED: no Python >= 3.9 is available on this host"
+          fi
           exit 1
         fi
         mkdir -p /usr/local/bin

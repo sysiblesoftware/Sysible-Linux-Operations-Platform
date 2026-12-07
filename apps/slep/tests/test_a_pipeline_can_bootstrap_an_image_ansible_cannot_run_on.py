@@ -319,11 +319,33 @@ def test_it_waits_for_cloud_init_before_looking():
 
 def test_the_wait_is_bounded_and_never_fatal():
     """A host with no cloud-init, or a wedged one, must still be diagnosed
-    rather than hanging the step for ever."""
+    rather than hanging the step for ever.
+
+    This used to assert `-lt 60` and the words "carrying on" -- the FIVE MINUTE
+    bound, which run #154 proved too short. While cloud-init runs it holds the
+    package manager lock, so giving up early does not start the work sooner, it
+    walks into the lock; SUSE failed with "System management is locked by the
+    application with pid 1465 (zypper)". The length now lives in
+    test_the_bootstrap_waits_for_a_busy_package_manager.py, which asserts a
+    MINIMUM rather than an exact number. What belongs here is the shape:
+    bounded, skippable, and not fatal.
+
+    Comments are stripped first. "carrying on" still appears in the script --
+    in the comment explaining why it was wrong -- so the old assertion passed
+    on its own documentation, which is no assertion at all.
+    """
     raw = _raw()
-    assert "command -v cloud-init" in raw, "a host without cloud-init must skip it"
-    assert "-lt 60" in raw and "sleep 5" in raw, "the wait is not bounded"
-    assert "carrying on" in raw, "a wedged cloud-init must fall through, not hang"
+    code = "\n".join(l for l in raw.splitlines() if not l.lstrip().startswith("#"))
+    assert "command -v cloud-init" in code, "a host without cloud-init must skip it"
+    import re
+    m = re.search(r"while \[ \$i -lt (\d+) \]", code)
+    assert m, "the wait is not bounded -- a wedged cloud-init would hang the step"
+    assert "sleep 5" in code
+    # Not fatal: the loop falls through to the interpreter search. If it exited,
+    # a host whose cloud-init never settles could never be bootstrapped at all.
+    after = code.split("done", 1)[1].split("pick()", 1)[0]
+    assert "exit" not in after, (
+        f"a cloud-init that never settles now kills the step:\n{after}")
 
 
 def _run_with_cloud_init(tmp_path, statuses):
