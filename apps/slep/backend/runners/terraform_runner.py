@@ -1396,6 +1396,25 @@ def launch(run_id: int) -> None:
                 # Ansible step tried to reach every one of them -- a run that
                 # built one VM reported 8/9 failed and cancelled its Enroll step,
                 # so the machine that DID build was never registered.
+                # AND OUT OF THE CONTROLLER. A destroyed VM cannot disenroll
+                # itself -- disenroll_agent.sh runs ON the host and signs with
+                # the agent secret in its state file, and both went with the
+                # disk -- so nothing ever told the Controller, and the next
+                # build enrolled the same hostnames on new DHCP leases as
+                # brand-new agents beside the dead ones. Two runs, sixteen
+                # records for eight machines.
+                #
+                # The names come from the project's inventory, read BEFORE the
+                # reconcile below empties it. That ordering is the whole of the
+                # scoping: only machines this project recorded are touched.
+                try:
+                    from .. import app as _app
+                    _gone = [h.get("name") for h in
+                             _app._infra_inventory_hosts(run["project_id"])]
+                    if _gone:
+                        _app._disenroll_infra_hosts(run["project_id"], _gone, emit=emit)
+                except Exception:  # noqa: BLE001 — a destroy is not failed by this
+                    pass
                 try:
                     from .. import app as _app
                     _app._reconcile_project_inventory(run["project_id"], [], emit=emit)

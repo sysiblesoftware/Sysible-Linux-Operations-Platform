@@ -24,7 +24,7 @@ import ipaddress
 import os
 import re
 import socket
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 import requests
 
@@ -410,6 +410,52 @@ def _get(base_url: str, path: str, api_key: str, allow_404: bool = False):
         return resp.json()
     except ValueError:
         raise ControllerImportError(f"The Controller's {path} response was not JSON.")
+
+
+def _delete(base_url: str, path: str, api_key: str, allow_404: bool = False):
+    """DELETE base_url+path with the Controller API key. Mirrors _get: same URL
+    guard, same auth header, same error vocabulary. Returns True when the
+    Controller removed it, False on a tolerated 404."""
+    url = base_url + path
+    _guard_url(url)
+    try:
+        resp = _http().delete(url, headers={"X-API-Key": api_key}, timeout=20)
+    except requests.exceptions.RequestException as e:
+        raise ControllerImportError(f"Could not reach the Controller at {url}: {e}")
+    if resp.status_code in (401, 403):
+        raise ControllerImportError("The Controller rejected that API key.")
+    if resp.status_code == 404:
+        if allow_404:
+            return False
+        raise ControllerImportError(f"The Controller has no {path}.")
+    if resp.status_code not in (200, 202, 204):
+        raise ControllerImportError(f"The Controller returned HTTP {resp.status_code} for {path}.")
+    return True
+
+
+@_accepts_cert
+def delete_agent(controller_url: str, api_key: str, host_id: str) -> bool:
+    """Remove ONE agent's record from the Controller (DELETE /agents/{host_id}).
+
+    For a machine that no longer exists. A destroyed VM cannot disenroll itself:
+    disenroll_agent.sh runs ON the host and authenticates with the agent secret
+    from its state file, and both went with the disk. So nothing ever told the
+    Controller, every rebuild self-enrolled as a NEW agent -- same hostname, new
+    DHCP lease -- and the host list doubled on every run.
+
+    It cannot be deduplicated at the Controller's end instead:
+    _find_supersedable_agent() adopts a stale record rather than creating a
+    duplicate, but requires the IP to match, and deliberately so -- hostname and
+    IP arrive in an unauthenticated request body, so adopting on hostname alone
+    would let anyone holding a fresh enroll token seize another host's record.
+    The caller that destroyed the machine is the one that knows, so it tells.
+
+    Returns True if the Controller removed it, False if it had no such host."""
+    base = _normalize_base(controller_url)
+    hid = str(host_id or "").strip()
+    if not hid:
+        return False
+    return _delete(base, "/agents/" + quote(hid, safe=""), api_key, allow_404=True)
 
 
 class ControllerMFARequired(ControllerImportError):

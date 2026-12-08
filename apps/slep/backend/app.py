@@ -6076,6 +6076,31 @@ def _infra_applied_hosts(project_id: int):
     return hosts
 
 
+def _infra_inventory_hosts(project_id: int) -> list:
+    """The machines THIS project's own terraform put in its inventory.
+
+    Scoped the same way _reconcile_project_inventory scopes its deletes, and for
+    the same reasons:
+
+      * a SHARED inventory returns nothing -- when another infra project also
+        targets it, this project's plan does not describe what lives there, and
+        a name in it is not evidence that this project built the machine;
+      * only source='infra' hosts are returned -- somebody typed the others in
+        by hand and terraform has no opinion about them.
+
+    The caller uses this to decide what to delete from the Controller, so being
+    narrow is the point: a name that reaches that list is a machine this project
+    created and has just destroyed, or it does not go."""
+    meta = db.get_infra(project_id) or {}
+    iid = meta.get("inventory_id")
+    if not iid:
+        return []
+    if [p for p in db.infra_projects_for_inventory(iid) if p != project_id]:
+        return []
+    return [h for h in (db.list_hosts(iid) or [])
+            if str(h.get("source") or "") == "infra"]
+
+
 def _reconcile_project_inventory(project_id: int, keep_names, emit=None) -> list:
     """Take out of a project's inventory the VMs terraform no longer has.
 
@@ -7036,6 +7061,75 @@ def _fetch_agent_bundle_tofu(ctrl: dict, environment: str = "") -> bytes:
     one-time enrollment token for the host."""
     return _controller_call(ctrl, lambda c: controller_import.fetch_agent_bundle(
         ctrl["base_url"], ctrl["api_key"], environment=environment, cert_pem=c))
+
+
+def _disenroll_infra_hosts(project_id: int, names, emit=None) -> int:
+    """Remove this project's destroyed VMs from the Controller. Returns the count.
+
+    WHY THIS EXISTS. A destroyed VM cannot disenroll itself: disenroll_agent.sh
+    runs ON the host and authenticates with the agent secret in its state file,
+    and both went with the disk. So a destroy removed the machines from the
+    hypervisor and from SLEP's inventory while the Controller went on listing
+    them for ever, and the next build -- same hostnames, new DHCP leases --
+    enrolled as brand-new agents beside them. Two runs, sixteen records for
+    eight machines, half of them dead.
+
+    STRICTLY SCOPED. It removes only agents whose hostname is one THIS project
+    just destroyed, passed in by the caller from the project's own inventory.
+    Nothing is matched by address, by prefix or by guesswork: deleting a
+    Controller record is destructive and outward-facing, so the rule is "a name
+    this project built, or nothing".
+
+    Best-effort by design and never raises: a destroy that tore the machines
+    down is not a failed destroy because the Controller could not be reached.
+    Whatever happened is said in the log instead."""
+    say = emit or (lambda _m: None)
+    want = {str(n).strip().lower() for n in (names or []) if str(n).strip()}
+    if not want:
+        return 0
+    try:
+        meta, ctrl = _resolve_enroll_controller(project_id)
+    except Exception as e:  # noqa: BLE001 -- no Controller configured is not an error here
+        say(f"-- SLEP: not removing the destroyed VM(s) from a Controller — none resolved ({e}).")
+        return 0
+    try:
+        reply = _controller_call(ctrl, lambda c: controller_import.fetch_hosts(
+            ctrl["base_url"], ctrl["api_key"], cert_pem=c))
+        hosts = reply.get("hosts", []) if isinstance(reply, dict) else (reply or [])
+    except Exception as e:  # noqa: BLE001
+        say(f"-- SLEP: could not ask {ctrl.get('name') or 'the Controller'} what it has, so "
+            f"the destroyed VM(s) are still enrolled there ({e}).")
+        return 0
+
+    targets = []
+    for h in hosts:
+        if str(h.get("source") or "") != "agent":
+            continue          # an SSH-managed host is not ours to delete
+        if str(h.get("name") or "").strip().lower() not in want:
+            continue
+        hid = str(((h.get("variables") or {}).get("sysible_host_id")) or "").strip()
+        if hid:
+            targets.append((h.get("name"), h.get("address"), hid))
+    if not targets:
+        return 0
+
+    gone, failed = 0, []
+    for nm, addr, hid in targets:
+        try:
+            if _controller_call(ctrl, lambda c, _h=hid: controller_import.delete_agent(
+                    ctrl["base_url"], ctrl["api_key"], _h, cert_pem=c)):
+                gone += 1
+            else:
+                failed.append(f"{nm} (the Controller had no such host)")
+        except Exception as e:  # noqa: BLE001
+            failed.append(f"{nm} ({e})")
+    if gone:
+        say(f"-- SLEP: removed {gone} destroyed VM(s) from {ctrl.get('name') or 'the Controller'} "
+            f"— they cannot disenroll themselves once their disk is gone, and leaving them "
+            f"would double the host list on the next build.")
+    for f in failed:
+        say(f"-- SLEP: still enrolled in the Controller: {f}")
+    return gone
 
 
 def _enroll_infra_agents(project_id: int, controller_id=None, environment=None):
