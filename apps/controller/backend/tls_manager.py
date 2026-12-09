@@ -587,9 +587,22 @@ def reissue_server_cert(hostnames=None, ips=None, days=LEAF_DAYS) -> dict:
     # Key first, then cert, then the anchor — each atomic (temp+fsync+replace),
     # so a crash mid-reissue cannot leave a truncated pair that fails the restart.
     _write_key_file(KEY_FILE, key_pem)
-    _atomic_write(CERT_FILE, cert_pem, 0o644)
+    # SERVE THE CHAIN, not a bare leaf. install_certificate() has always written
+    # leaf+chain here "so uvicorn presents the whole chain to connecting
+    # clients"; this path wrote the leaf alone, so a client holding the CA could
+    # still verify but a client that had to BUILD the path had nothing to build
+    # it from. Sysible Connect reported it exactly:
+    #
+    #   certificate verify failed: unable to get local issuer certificate
+    #
+    # Its trust-on-first-use pins the certificate it is served, which worked for
+    # years because that certificate was self-signed and so was its own issuer.
+    # A CA-signed leaf alone is not verifiable by anything that does not already
+    # hold the CA, and nothing on the wire said where to get it.
+    ca_pem = ca_cert.public_bytes(serialization.Encoding.PEM)
+    _atomic_write(CERT_FILE, cert_pem.rstrip(b"\n") + b"\n" + ca_pem.rstrip(b"\n") + b"\n", 0o644)
     # THE ANCHOR IS THE CA, not the leaf. This one line is the whole point.
-    _atomic_write(TRUST_FILE, ca_cert.public_bytes(serialization.Encoding.PEM), 0o644)
+    _atomic_write(TRUST_FILE, ca_pem, 0o644)
     return _cert_metadata(cert)
 
 

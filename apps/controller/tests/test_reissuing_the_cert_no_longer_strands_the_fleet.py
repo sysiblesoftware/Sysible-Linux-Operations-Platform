@@ -334,7 +334,14 @@ class TestWhatTheLocalAgentGetsPinnedTo:
         """The failure mode the old code would have produced on the controller's
         own agent, the first time anyone migrated."""
         reissue()
-        leaf_as_anchor = tls_manager.CERT_FILE.read_bytes()
+        # THE LEAF ALONE, cut out of the served file rather than taken as the
+        # whole of it. CERT_FILE is now leaf+CA ("fullchain"), so uvicorn hands
+        # connecting clients a path they can build -- reading the file whole
+        # would hand this test the CA as well and prove the opposite of what it
+        # says. The claim is unchanged: a CA-issued LEAF cannot anchor itself.
+        _blocks = tls_manager.CERT_FILE.read_bytes().split(b"-----END CERTIFICATE-----")
+        leaf_as_anchor = _blocks[0] + b"-----END CERTIFICATE-----\n"
+        assert leaf_as_anchor.count(b"BEGIN CERTIFICATE") == 1, leaf_as_anchor[:80]
         with serving(tls_manager.CERT_FILE, tls_manager.KEY_FILE) as port:
             ok, why = agent_can_verify(leaf_as_anchor, port)
         assert not ok, ("pinning the leaf appeared to work, so this test proves "

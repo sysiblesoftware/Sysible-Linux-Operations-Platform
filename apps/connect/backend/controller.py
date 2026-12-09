@@ -35,6 +35,8 @@ from . import secret
 
 _CFG = DATA_DIR / "controller.json"
 _CA = DATA_DIR / "controller_ca.pem"
+# The Controller publishes the anchor clients should pin (trust.crt).
+_TRUST_BUNDLE_PATH = "/controller-config/tls/trust-bundle"
 
 # ---------------------------------------------------- SLOP SSO auto-attach
 # In the SLOP stack every app runs behind the gateway on one host, and the gateway
@@ -552,7 +554,85 @@ def _name_mismatch(exc):
     return None
 
 
-def _with_tofu(base_url: str, attempt):
+def _signed_by(bundle_pem: bytes, leaf_pem: str):
+    """The certificate in `bundle_pem` that actually SIGNED the leaf, or None.
+
+    The signature, not the issuer name. The name only says who CLAIMS to have
+    signed it, and this bundle arrives over a connection nothing has verified
+    yet -- so a name check would pin whatever a man in the middle sent along
+    with the certificate it sent."""
+    from cryptography import x509
+    from cryptography.hazmat.primitives.asymmetric import padding
+    try:
+        leaf = x509.load_pem_x509_certificate(leaf_pem.encode())
+    except Exception:  # noqa: BLE001
+        return None
+    try:
+        bundle = x509.load_pem_x509_certificates(bundle_pem)
+    except Exception:  # noqa: BLE001 -- not PEM, truncated, or not certificates
+        return None
+    for cand in bundle:
+        if cand.subject != leaf.issuer:
+            continue
+        try:
+            cand.public_key().verify(leaf.signature, leaf.tbs_certificate_bytes,
+                                     padding.PKCS1v15(), leaf.signature_hash_algorithm)
+            return cand
+        except Exception:  # noqa: BLE001 -- wrong key, bad signature, odd algorithm
+            continue
+    return None
+
+
+def _trust_anchor(base_url: str, leaf_pem: str, auth_headers=None) -> str:
+    """What to PIN for this Controller: the CA that issued the served leaf, or
+    the leaf itself when it is self-signed.
+
+    PINNING THE LEAF IS NOT PINNING AN ANCHOR. Trust-on-first-use stored the
+    certificate it was served and handed it to requests as the CA bundle. That
+    is only a trust anchor when the certificate signed itself. Once the
+    Controller began issuing leaves from a local CA, the stored pin could never
+    verify anything -- the operator saw
+
+        certificate verify failed: unable to get local issuer certificate
+
+    and re-pinning produced the identical failure, because what it re-pinned was
+    the same unverifiable leaf.
+
+    Pinning the CA is also the point of the CA: a reissued leaf no longer
+    strands anyone, which pinning a leaf would undo at every rotation.
+
+    The bundle is fetched over a connection NOTHING has verified -- the same
+    trust-on-first-use assumption as fetching the leaf -- so it is only accepted
+    when it contains a certificate that actually signed the leaf we were just
+    served. Failing that, the leaf is returned unchanged and the caller's own
+    error reporting says what went wrong, rather than this pinning something it
+    could not check."""
+    # NOTHING TO LOOK UP. A certificate that is its own issuer already IS the
+    # anchor, and one that will not parse can never be matched against a bundle
+    # -- in both cases the fetch below could only cost a round trip and tell us
+    # nothing, so it is not made.
+    try:
+        from cryptography import x509
+        leaf = x509.load_pem_x509_certificate(leaf_pem.encode())
+    except Exception:  # noqa: BLE001
+        return leaf_pem
+    if leaf.subject == leaf.issuer:
+        return leaf_pem
+    try:
+        resp = _do_request("GET", base_url.rstrip("/") + _TRUST_BUNDLE_PATH,
+                           headers=auth_headers or None, verify=False, timeout=15)
+    except Exception:  # noqa: BLE001 -- older Controller, or no route to it
+        return leaf_pem
+    if resp.status_code != 200 or not resp.content:
+        return leaf_pem
+    ca = _signed_by(resp.content, leaf_pem)
+    if ca is None:
+        return leaf_pem
+    from cryptography.hazmat.primitives import serialization
+    return ca.public_bytes(serialization.Encoding.PEM).decode()
+
+
+def _with_tofu(base_url: str, attempt, auth_headers=None):
     """Run `attempt(verify)`, handling a TLS failure the ONE way.
 
     Returns (result, pem) where pem is the certificate newly pinned, or "" if
@@ -585,7 +665,7 @@ def _with_tofu(base_url: str, attempt):
             ) from first
         # Otherwise the pin no longer matches what is served -- a reissued
         # certificate, or a first contact. Fetch it, pin it, try once.
-        pem = _fetch_server_cert(base_url)
+        pem = _trust_anchor(base_url, _fetch_server_cert(base_url), auth_headers)
         try:
             return attempt(_ca_path(pem)), pem
         except requests.exceptions.SSLError as second:
@@ -643,7 +723,10 @@ def _request(cfg: dict, method: str, path: str, *, json_body=None, timeout=20, i
                            verify=(pinned if verify is None else verify),
                            timeout=timeout)
 
-    result, pem = _with_tofu(cfg["base_url"], _attempt)
+    # The trust-bundle route needs a key, and this is the call site that has
+    # one. The first-connect path (username/password, no key yet) does not,
+    # so it still pins the leaf -- see _trust_anchor.
+    result, pem = _with_tofu(cfg["base_url"], _attempt, headers)
     if pem:
         cfg["tls_cert"] = pem
     return result
