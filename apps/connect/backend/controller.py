@@ -583,6 +583,41 @@ def _signed_by(bundle_pem: bytes, leaf_pem: str):
     return None
 
 
+def _fingerprint(pem: str) -> str:
+    """SHA-256 of a certificate, grouped, for an operator to compare by eye."""
+    try:
+        from cryptography import x509
+        from cryptography.hazmat.primitives import hashes
+        d = x509.load_pem_x509_certificate(pem.encode()).fingerprint(hashes.SHA256()).hex()
+        return ":".join(d[i:i + 2] for i in range(0, len(d), 2)).upper()
+    except Exception:  # noqa: BLE001
+        return "unreadable"
+
+
+def _same_pki(pinned_pem: str, served_pem: str, anchor_pem: str) -> bool:
+    """Is what is being served the SAME Controller we already trust?
+
+    Only three things make that true, and each is a signature, not a name:
+
+      * the anchor IS what we pinned -- nothing changed;
+      * the anchor SIGNED what we pinned -- we had the leaf, this is its CA, so
+        the trust we already hold is being replaced by the thing that issued it.
+        That is the upgrade the local CA exists to make possible;
+      * what we pinned SIGNED the served leaf -- we already hold the CA and it
+        reissued a leaf, which is exactly what pinning a CA is for.
+
+    Anything else is a different identity. It may be a legitimate change, but it
+    is not one this code can tell from an interception, so it is the operator's
+    to make."""
+    if pinned_pem.strip() and pinned_pem.strip() == anchor_pem.strip():
+        return True
+    if _signed_by(anchor_pem.encode(), pinned_pem) is not None:
+        return True
+    if _signed_by(pinned_pem.encode(), served_pem) is not None:
+        return True
+    return False
+
+
 def _trust_anchor(base_url: str, leaf_pem: str) -> str:
     """What to PIN for this Controller: the CA that issued the served leaf, or
     the leaf itself when it is self-signed.
@@ -636,7 +671,7 @@ def _trust_anchor(base_url: str, leaf_pem: str) -> str:
     return ca.public_bytes(serialization.Encoding.PEM).decode()
 
 
-def _with_tofu(base_url: str, attempt):
+def _with_tofu(base_url: str, attempt, pinned_pem: str = ""):
     """Run `attempt(verify)`, handling a TLS failure the ONE way.
 
     Returns (result, pem) where pem is the certificate newly pinned, or "" if
@@ -667,9 +702,32 @@ def _with_tofu(base_url: str, attempt):
                 f"cannot fix a name: the certificate has to be reissued to cover "
                 f"it. Run `sysiblectl certs --fix` on the Controller host."
             ) from first
-        # Otherwise the pin no longer matches what is served -- a reissued
-        # certificate, or a first contact. Fetch it, pin it, try once.
-        pem = _trust_anchor(base_url, _fetch_server_cert(base_url))
+        # Otherwise the pin no longer matches what is served. Whether that is
+        # allowed to re-pin depends entirely on whether we had a pin at all.
+        served = _fetch_server_cert(base_url)
+        pem = _trust_anchor(base_url, served)
+        # A PIN, ONCE ESTABLISHED, IS ENFORCED.
+        #
+        # This used to re-pin on ANY verification failure, which is not
+        # trust-on-first-use -- it is trust-on-every-failure. Presenting a
+        # certificate Connect cannot verify is something an interceptor does by
+        # existing, and the answer was to fetch that certificate and trust it.
+        # The pin protected nothing it was there to protect.
+        #
+        # So: no pin yet means the operator is establishing trust right now
+        # (connecting, or reconnecting, both of which start from an empty pin),
+        # and that is the one moment trust-on-first-use is for. With a pin in
+        # hand, only a provable continuation of the same PKI is accepted --
+        # see _same_pki. Everything else stops here and says so.
+        if pinned_pem and not _same_pki(pinned_pem, served, pem):
+            raise ControllerError(
+                "The Controller at %s is presenting a different identity than the "
+                "one this connection trusts, and nothing links the two. That is "
+                "what an interception looks like; it is also what a Controller "
+                "rebuilt from scratch looks like. Connect will not decide which. "
+                "If you changed it, reconnect to this Controller to trust the new "
+                "one deliberately -- its certificate is %s."
+                % (urlparse(base_url).hostname, _fingerprint(pem))) from first
         try:
             return attempt(_ca_path(pem)), pem
         except requests.exceptions.SSLError as second:
@@ -727,7 +785,7 @@ def _request(cfg: dict, method: str, path: str, *, json_body=None, timeout=20, i
                            verify=(pinned if verify is None else verify),
                            timeout=timeout)
 
-    result, pem = _with_tofu(cfg["base_url"], _attempt)
+    result, pem = _with_tofu(cfg["base_url"], _attempt, cfg.get("tls_cert", ""))
     if pem:
         cfg["tls_cert"] = pem
     return result
