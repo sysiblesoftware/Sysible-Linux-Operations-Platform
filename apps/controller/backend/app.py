@@ -3568,12 +3568,40 @@ def controller_update_log_route(lines: int = 400):
     return {"log": _read_update_log(lines)}
 
 
-@app.get("/controller-config/tls/trust-bundle", dependencies=[Depends(require_api_key)])
+@app.get("/controller-config/tls/trust-bundle")
 def download_trust_bundle_route():
     """Current trust.crt content - what an admin hands to GUI
     machines/agents that were enrolled before this cert was installed,
     so they can refresh their pinned copy by hand (new agent bundles
-    pick this up automatically already - see backend/agent_bundle.py)."""
+    pick this up automatically already - see backend/agent_bundle.py).
+
+    DELIBERATELY UNAUTHENTICATED, with the owner's sign-off. A trust anchor is
+    public material: it is the certificate this Controller asks everyone to
+    pin, it ships in every agent bundle, and the console offers it as a
+    download. It carries a public key, a name and a validity window, and no
+    secret whatsoever.
+
+    It reveals strictly LESS than the TLS handshake on this same port already
+    gives any caller unasked -- the server certificate, with every hostname and
+    IP in its SAN.
+
+    It has to be reachable without a key because the first thing a client needs
+    it for is establishing trust, which is the very thing it would need in
+    order to send a key safely. While this required one, Sysible Connect could
+    not bootstrap at all: it pinned the leaf it was served, which stopped being
+    verifiable the moment this Controller began issuing leaves from a local CA,
+    and reported
+
+        certificate verify failed: unable to get local issuer certificate
+
+    Requiring the key was also actively worse than not: the only way a client
+    could fetch this is over a connection it cannot yet verify, so the rule put
+    a credential on exactly the hop where a man in the middle could take it.
+
+    What a client pins is still its own decision. It should accept this only
+    after checking the anchor actually signed the certificate it was served --
+    which is what Connect's _trust_anchor() does.
+    """
 
     try:
         data = tls_manager.trust_bundle_bytes()

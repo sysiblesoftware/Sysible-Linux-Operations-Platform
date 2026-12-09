@@ -143,10 +143,108 @@ def test_rubbish_in_the_bundle_is_not_pinned(pki, monkeypatch):
 
 def test_it_asks_the_controller_for_its_trust_bundle(pki, monkeypatch):
     calls = _serving(monkeypatch, _pem(pki["ca"]).encode())
-    c._trust_anchor("https://controller:9000", _pem(pki["leaf"]),
-                    {"X-API-Key": "k"})
+    c._trust_anchor("https://controller:9000", _pem(pki["leaf"]))
     assert calls[0]["url"] == "https://controller:9000" + c._TRUST_BUNDLE_PATH
-    assert calls[0]["headers"] == {"X-API-Key": "k"}, calls[0]
+
+
+def test_no_credential_is_sent_on_the_bootstrap_hop(pki, monkeypatch):
+    """The fetch cannot be verified -- establishing trust is what it is FOR --
+    so anything sent with it goes to whoever is actually answering.
+
+    An earlier version of this passed Connect's API key, because the route then
+    required one. That put a credential on exactly the hop a man in the middle
+    owns. The route is public now, so none is needed and none is sent."""
+    calls = _serving(monkeypatch, _pem(pki["ca"]).encode())
+    c._trust_anchor("https://controller:9000", _pem(pki["leaf"]))
+    assert calls[0]["headers"] in (None, {}), calls[0]
+
+
+def test_the_first_connect_path_pins_the_ca_too(pki, monkeypatch):
+    """THE PATH THAT HAD NO KEY. Adding a Controller with username and password
+    happens before any API key exists, so this is the one that could not work
+    while the anchor sat behind authentication -- and it is onboarding, the
+    worst place to leave broken."""
+    import requests
+    url = "https://controller:9000"
+
+    def fake(method, u, *, headers=None, json_body=None, verify=None, timeout=20):
+        if u.endswith(c._TRUST_BUNDLE_PATH):
+            return _Resp(200, _pem(pki["ca"]).encode())
+        if verify is None:                      # the first, unpinned attempt
+            raise requests.exceptions.SSLError("certificate verify failed")
+        return _Resp(200, b"{}")
+
+    monkeypatch.setattr(c, "_do_request", fake)
+    monkeypatch.setattr(c, "_fetch_server_cert", lambda u: _pem(pki["leaf"]))
+    monkeypatch.setattr(c, "_ca_path", lambda pem: "/tmp/pinned.pem")
+
+    result, pem = c._with_tofu(
+        url, lambda verify: fake("POST", url + "/auth/api-key", verify=verify))
+    assert result.status_code == 200
+    assert pem.strip() == _pem(pki["ca"]).strip(), pem[:80]
+
+
+# ---------------------------------------------- when it cannot be had
+
+@pytest.mark.parametrize("kw", [{"status": 404}, {"status": 401}, {"boom": True}])
+def test_an_unreachable_bundle_falls_back_to_the_leaf(pki, monkeypatch, kw):
+    """An older Controller, or no key for the route. Pinning the leaf is no
+    worse than before and the caller's own error reporting says what failed --
+    better than pinning something that was never checked."""
+    _serving(monkeypatch, b"", **kw)
+    got = c._trust_anchor("https://controller:9000", _pem(pki["leaf"]))
+    assert got == _pem(pki["leaf"])
+
+
+def test_rubbish_in_the_bundle_is_not_pinned(pki, monkeypatch):
+    _serving(monkeypatch, b"-----BEGIN CERTIFICATE-----\nnope\n-----END CERTIFICATE-----\n")
+    got = c._trust_anchor("https://controller:9000", _pem(pki["leaf"]))
+    assert got == _pem(pki["leaf"])
+
+
+# --------------------------------------------------------- the wiring
+
+def test_it_asks_the_controller_for_its_trust_bundle(pki, monkeypatch):
+    calls = _serving(monkeypatch, _pem(pki["ca"]).encode())
+    c._trust_anchor("https://controller:9000", _pem(pki["leaf"]))
+    assert calls[0]["url"] == "https://controller:9000" + c._TRUST_BUNDLE_PATH
+
+
+def test_no_credential_is_sent_on_the_bootstrap_hop(pki, monkeypatch):
+    """The fetch cannot be verified -- establishing trust is what it is FOR --
+    so anything sent with it goes to whoever is actually answering.
+
+    An earlier version of this passed Connect's API key, because the route then
+    required one. That put a credential on exactly the hop a man in the middle
+    owns. The route is public now, so none is needed and none is sent."""
+    calls = _serving(monkeypatch, _pem(pki["ca"]).encode())
+    c._trust_anchor("https://controller:9000", _pem(pki["leaf"]))
+    assert calls[0]["headers"] in (None, {}), calls[0]
+
+
+def test_the_first_connect_path_pins_the_ca_too(pki, monkeypatch):
+    """THE PATH THAT HAD NO KEY. Adding a Controller with username and password
+    happens before any API key exists, so this is the one that could not have
+    worked while the anchor was behind authentication -- and it is onboarding,
+    the worst place to leave broken."""
+    served = {"n": 0}
+
+    def fake(method, url, *, headers=None, json_body=None, verify=None, timeout=20):
+        if url.endswith(c._TRUST_BUNDLE_PATH):
+            return _Resp(200, _pem(pki["ca"]).encode())
+        served["n"] += 1
+        served["verify"] = verify
+        return _Resp(200, b"{}")
+    monkeypatch.setattr(c, "_do_request", fake)
+    monkeypatch.setattr(c, "_fetch_server_cert", lambda u: _pem(pki["leaf"]))
+    pinned = {}
+    monkeypatch.setattr(c, "_ca_path", lambda pem: pinned.setdefault("pem", pem) and "/tmp/ca")
+
+    _, pem = c._with_tofu("https://controller:9000",
+                          lambda verify: (_ for _ in ()).throw(
+                              __import__("requests").exceptions.SSLError("untrusted"))
+                          if verify is None else fake("POST", "https://controller:9000/auth/api-key"))
+    assert pem.strip() == _pem(pki["ca"]).strip(), pem[:80]
 
 
 def test_the_bundle_fetch_is_not_itself_verified(pki, monkeypatch):

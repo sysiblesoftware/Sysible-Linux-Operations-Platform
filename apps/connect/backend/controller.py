@@ -583,7 +583,7 @@ def _signed_by(bundle_pem: bytes, leaf_pem: str):
     return None
 
 
-def _trust_anchor(base_url: str, leaf_pem: str, auth_headers=None) -> str:
+def _trust_anchor(base_url: str, leaf_pem: str) -> str:
     """What to PIN for this Controller: the CA that issued the served leaf, or
     the leaf itself when it is self-signed.
 
@@ -619,8 +619,12 @@ def _trust_anchor(base_url: str, leaf_pem: str, auth_headers=None) -> str:
     if leaf.subject == leaf.issuer:
         return leaf_pem
     try:
+        # NO CREDENTIAL ON THIS HOP. The fetch cannot be verified -- trust is
+        # what it is for -- so anything sent with it is sent to whoever is
+        # actually there. The route is public precisely so none is needed, and
+        # the signature check below is what makes the answer safe to use.
         resp = _do_request("GET", base_url.rstrip("/") + _TRUST_BUNDLE_PATH,
-                           headers=auth_headers or None, verify=False, timeout=15)
+                           verify=False, timeout=15)
     except Exception:  # noqa: BLE001 -- older Controller, or no route to it
         return leaf_pem
     if resp.status_code != 200 or not resp.content:
@@ -632,7 +636,7 @@ def _trust_anchor(base_url: str, leaf_pem: str, auth_headers=None) -> str:
     return ca.public_bytes(serialization.Encoding.PEM).decode()
 
 
-def _with_tofu(base_url: str, attempt, auth_headers=None):
+def _with_tofu(base_url: str, attempt):
     """Run `attempt(verify)`, handling a TLS failure the ONE way.
 
     Returns (result, pem) where pem is the certificate newly pinned, or "" if
@@ -665,7 +669,7 @@ def _with_tofu(base_url: str, attempt, auth_headers=None):
             ) from first
         # Otherwise the pin no longer matches what is served -- a reissued
         # certificate, or a first contact. Fetch it, pin it, try once.
-        pem = _trust_anchor(base_url, _fetch_server_cert(base_url), auth_headers)
+        pem = _trust_anchor(base_url, _fetch_server_cert(base_url))
         try:
             return attempt(_ca_path(pem)), pem
         except requests.exceptions.SSLError as second:
@@ -723,10 +727,7 @@ def _request(cfg: dict, method: str, path: str, *, json_body=None, timeout=20, i
                            verify=(pinned if verify is None else verify),
                            timeout=timeout)
 
-    # The trust-bundle route needs a key, and this is the call site that has
-    # one. The first-connect path (username/password, no key yet) does not,
-    # so it still pins the leaf -- see _trust_anchor.
-    result, pem = _with_tofu(cfg["base_url"], _attempt, headers)
+    result, pem = _with_tofu(cfg["base_url"], _attempt)
     if pem:
         cfg["tls_cert"] = pem
     return result
