@@ -8,22 +8,64 @@
 #   sudo ./install.sh --integrated
 #
 # docker-compose.yml holds the three app SERVICES, behind the `integrated`
-# profile. This file holds the one thing that has to change OUTSIDE those
-# services when they are running: where the gateway looks for them.
+# profile. This file holds what has to change OUTSIDE those services when they
+# are running: where everything that dials them looks for them.
 #
 # They are separate files on purpose. The upstreams below are the half of the
-# switch that is easy to forget, and forgetting it does not fail -- the gateway
+# switch that is easy to forget, and forgetting it does not fail -- the dialler
 # goes on dialling host.docker.internal:8800, finds nothing listening now that
-# the app is a service on this network, and every app reports down on a platform
+# the app is a service on this network, and the app reports down on a platform
 # that is running perfectly well. Keeping the profile and the upstreams apart
 # would make that the DEFAULT outcome of a half-remembered command. Here, the
-# -f that brings in the services is the -f that moves the gateway.
+# -f that brings in the services is the -f that moves every dialler.
+#
+# EVERY DIALLER. This file moved the gateway and nothing else for as long as it
+# existed, and the gateway is not the only service that dials an app:
+#
+#   flashback   reads the Controller's enrolled-host list, so the console can
+#               show hosts that have not captured YET -- and asks it to park a
+#               "back up now" / "capture a restore point" request for an agent
+#   baseline    reads the same list to know the fleet it can declare state for,
+#               and posts applies and results back through it
+#   visualizer  reads the activity + audit feed of the Controller, SLEP and
+#               Connect (three of its five sources)
+#
+# All of them defaulted to host.docker.internal, which is the HOST, and in
+# integrated mode the apps are services that publish no console port there --
+# controller publishes 9000 and the portal, NOT 8800; slep and connect are
+# expose-only. So Flashback and Baseline reported "could not reach the
+# Controller (ConnectError) -- no host can back anything up", and the Visualizer
+# showed three sources down, on a healthy platform: precisely the failure this
+# file was written to prevent, for every dialler except the one it covered.
+# tests/test_the_integrated_stack_moves_every_dialer.py derives the list from
+# the compose files, so a service added later is covered without editing it.
 services:
   gateway:
     environment:
       # By service name on this project's network. The Caddyfile already dials
       # these over https with tls_insecure_skip_verify, which is what the apps'
       # self-signed certs need; nothing about the TLS hop changes.
+      SLOP_CONTROLLER_UPSTREAM: "controller:8800"
+      SLOP_SLEP_UPSTREAM: "slep:8810"
+      SLOP_CONNECT_UPSTREAM: "connect:8700"
+
+  # Flashback and Baseline dial the Controller's console API for the host list
+  # and for the agent work they park there. Both already use verify=False on
+  # that hop (the Controller serves its own certificate, the same reason the
+  # gateway skips verification there), so only the ADDRESS changes.
+  flashback:
+    environment:
+      SLOP_CONTROLLER_UPSTREAM: "controller:8800"
+
+  baseline:
+    environment:
+      SLOP_CONTROLLER_UPSTREAM: "controller:8800"
+
+  # The Visualizer reads each app's own feed. Its Flashback and Baseline
+  # upstreams are service names in the base file already -- those two are always
+  # services here -- so it is the three PROFILED apps that have to move.
+  visualizer:
+    environment:
       SLOP_CONTROLLER_UPSTREAM: "controller:8800"
       SLOP_SLEP_UPSTREAM: "slep:8810"
       SLOP_CONNECT_UPSTREAM: "connect:8700"
