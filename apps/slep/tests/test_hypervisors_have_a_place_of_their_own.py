@@ -472,12 +472,18 @@ def test_a_successful_prepare_reads_back_what_it_created(view):
 # assuming nothing but tests lives between two tests.
 
 def _provision_sh():
-    import re as _re
-    src = open("backend/hypervisor.py", encoding="utf-8").read()
-    m = _re.search(r"PROVISION_SH = r'''(.*?)'''", src, _re.S)
-    assert m, "PROVISION_SH is not where this test expects it"
-    return m.group(1)
+    """The script as it is actually SENT, not a slice of the source file.
 
+    This used to pull it out of hypervisor.py with a non-greedy regex, which
+    silently stopped working the moment PROVISION_SH was composed from parts:
+    it captured only the first fragment, so every assertion below examined a
+    script that stops before the packages are installed. The module already
+    builds DIAGNOSE_SH and REPAIR_SH by concatenation, so the regex was living
+    on borrowed time. Import the value; that is what runs on the host.
+    """
+    import backend.hypervisor as _h
+    assert "apt-get install" in _h.PROVISION_SH, "this is not the prepare script"
+    return _h.PROVISION_SH
 
 def test_every_privileged_call_carries_the_password():
     """Reported from a real prepare, and its own step list said it:

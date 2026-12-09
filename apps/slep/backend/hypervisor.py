@@ -41,6 +41,29 @@ STEP_LABELS = {
 
 # Families we know how to install on. The KEY is what the script resolves an
 # ID/ID_LIKE chain down to; every derivative rides in on its parent's name.
+# THE ONE FAMILY MAPPING. Shared by the prepare script and the readiness check
+# so the two can never disagree about which distributions SLEP supports -- the
+# check used to print the raw os-release ID and never resolve it, so a host SLEP
+# cannot prepare passed "Test this host" green and then met "Unrecognised
+# distribution" the moment Prepare ran. family_for() below is the Python mirror,
+# and a test holds all three together.
+#
+# Expects ID and ID_LIKE to be set; leaves `fam` set to a FAMILIES entry or ''.
+_FAMILY_SH = r'''
+fam=''
+for t in ${ID:-} ${ID_LIKE:-}; do
+  case "$t" in
+    debian|ubuntu)                        fam=debian ;;
+    rhel|centos|fedora|rocky|almalinux|ol) fam=rhel ;;
+    opensuse*|suse|sles|sled)             fam=suse ;;
+    arch|archarm|manjaro)                 fam=arch ;;
+    alpine)                               fam=alpine ;;
+  esac
+  [ -n "$fam" ] && break
+done
+'''.lstrip("\n")   # composed inline, so it must not add a blank line
+
+
 FAMILIES = ("debian", "rhel", "suse", "arch", "alpine")
 
 
@@ -150,18 +173,7 @@ fi
 # ------------------------------------------------------------ which distro is it
 ID=''; ID_LIKE=''; PRETTY_NAME=''
 if [ -r /etc/os-release ]; then . /etc/os-release 2>/dev/null || true; fi
-fam=''
-for t in ${ID:-} ${ID_LIKE:-}; do
-  case "$t" in
-    debian|ubuntu)                        fam=debian ;;
-    rhel|centos|fedora|rocky|almalinux|ol) fam=rhel ;;
-    opensuse*|suse|sles|sled)             fam=suse ;;
-    arch|archarm|manjaro)                 fam=arch ;;
-    alpine)                               fam=alpine ;;
-  esac
-  [ -n "$fam" ] && break
-done
-if [ -z "$fam" ]; then
+''' + _FAMILY_SH + r'''if [ -z "$fam" ]; then
   S os failed "Unrecognised distribution (ID=${ID:-?} ID_LIKE=${ID_LIKE:-none}). Install qemu-kvm, libvirt and virtinst on it by hand, then connect to it as an existing hypervisor."
   exit 11
 fi
@@ -454,10 +466,27 @@ if [ -r /etc/os-release ]; then
   OSID="$(sed -n 's/^ID=//p' /etc/os-release | tr -d '"' | head -1)"
   OSLIKE="$(sed -n 's/^ID_LIKE=//p' /etc/os-release | tr -d '"' | head -1)"
 fi
-if [ -n "$OSID" ]; then
-  if [ -n "$OSLIKE" ]; then S os ok "$OSID (like $OSLIKE)"; else S os ok "$OSID"; fi
-else
+if [ -z "$OSID" ]; then
   S os failed 'no /etc/os-release -- cannot tell which package family this host uses'
+else
+# _FAMILY_SH reads ID/ID_LIKE. This script reads os-release with sed rather than
+# sourcing it -- a read-only check does not execute a file it is inspecting --
+# so hand it the names it expects.
+ID="$OSID"; ID_LIKE="$OSLIKE"
+''' + _FAMILY_SH + r'''  if [ -n "$fam" ]; then
+    S os ok "$OSID${OSLIKE:+ (like $OSLIKE)} -> $fam"
+  elif command -v virsh >/dev/null 2>&1; then
+    # ALREADY A HYPERVISOR. SLEP could not INSTALL libvirt on a distro it has no
+    # package list for, but it does not need to: this host already has one, and
+    # the checks below are what decide whether it is usable. Failing here would
+    # turn a working hand-built hypervisor red for a step it does not need.
+    S os ok "$OSID${OSLIKE:+ (like $OSLIKE)} -- not a family SLEP can install packages for, but libvirt is already here"
+  else
+    # The check exists so the operator learns this BEFORE clicking Prepare.
+    # Reporting the raw ID and calling it ok was a green light for a step that
+    # refuses with exactly this message.
+    S os failed "Unrecognised distribution (ID=$OSID ID_LIKE=${OSLIKE:-none}) and libvirt is not installed. SLEP cannot prepare this host: install qemu-kvm, libvirt and virtinst on it by hand, then connect to it as an existing hypervisor."
+  fi
 fi
 
 # Both halves, because they fail for different reasons and have different fixes:
