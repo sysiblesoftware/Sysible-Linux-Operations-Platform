@@ -1334,14 +1334,21 @@ colsInit();
 # portal/marks/flashback.svg — but the portal is not in this image's Docker build
 # context (the Dockerfile copies only backend/), so it is embedded here rather
 # than shared by file. If the mark changes there, re-copy it here; the family
-# rules live in portal/marks/README.md.
+# rules live in portal/marks/README.md, and
+# tests/test_the_marks_are_one_family_and_seven_products.py fails the moment
+# these two drift.
 FAVICON_SVG = """\
 <?xml version="1.0" encoding="UTF-8"?>
 <!--
   Sysible Flashback — canonical mark. Family tile (dark rounded square + thin
-  brand-green ring, see controller.svg); the glyph says what Flashback IS: a
-  time machine for config. A brand-green clock face whose hand points BACK,
-  wrapped by a blue counter-clockwise arrow — rewind, not just history.
+  brand-green ring, see controller.svg); the glyph says what Flashback IS: every
+  version of a machine kept, newest in front. Three cards receding up and to the
+  left — the two behind in blue and fading back, the one in front in brand green
+  and filled, so the group reads as depth rather than as a grid.
+
+  It replaces a clock wrapped in a rewind arc, which carried five things inside
+  one tile — ring, arc, arrowhead, two hands and a hub — where its six siblings
+  carry two or three. At the 40px the portal renders these at, that was mush.
 -->
 <svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" role="img" aria-label="Sysible Flashback">
   <defs>
@@ -1351,18 +1358,16 @@ FAVICON_SVG = """\
   </defs>
   <rect x="2" y="2" width="124" height="124" rx="28" ry="28" fill="url(#fb-tile)"/>
   <rect x="3.5" y="3.5" width="121" height="121" rx="26.5" ry="26.5" fill="none" stroke="#6ddb73" stroke-width="2"/>
-  <!-- Counter-clockwise rewind arc (blue), open at the top-left. -->
-  <path d="M40 47 A 30 30 0 1 1 34 64" fill="none" stroke="#7aa2ff" stroke-width="6.5"
-        stroke-linecap="round"/>
-  <path d="M24 50 L34 64 L48 55" fill="none" stroke="#7aa2ff" stroke-width="6.5"
-        stroke-linecap="round" stroke-linejoin="round"/>
-  <!-- Clock hands (green): pointing back. -->
-  <g stroke="#6ddb73" stroke-width="6" stroke-linecap="round">
-    <line x1="64" y1="64" x2="64" y2="48"/>
-    <line x1="64" y1="64" x2="79" y2="70"/>
-  </g>
-  <circle cx="64" cy="64" r="4.5" fill="#6ddb73"/>
-</svg>"""
+  <!-- Oldest at the back, equal 10px offsets so the depth is even. The GROUP is
+       centred on the tile (its ink spans 23.5–105 across and 20.5–108 down,
+       strokes included) rather than the front card being centred and the stack
+       therefore sitting low and right, which is how it first came out. -->
+  <rect x="26" y="23" width="56" height="62" rx="8" fill="none" stroke="#7aa2ff" stroke-width="5" opacity="0.55"/>
+  <rect x="36" y="33" width="56" height="62" rx="8" fill="none" stroke="#7aa2ff" stroke-width="5" opacity="0.8"/>
+  <!-- Filled with the tile's own dark, so the cards behind do not show through. -->
+  <rect x="46" y="43" width="56" height="62" rx="8" fill="#0a0d14" stroke="#6ddb73" stroke-width="6"/>
+</svg>
+"""
 
 
 
