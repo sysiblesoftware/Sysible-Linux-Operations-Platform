@@ -573,7 +573,8 @@ def agent_rp_manifest(request: Request, body: dict = Body(...)) -> dict:
     _require_agent(request)
     try:
         return store.add_restore_point_entries(int((body or {}).get("point_id") or 0),
-                                               (body or {}).get("entries") or [])
+                                               (body or {}).get("entries") or [],
+                                               (body or {}).get("drop") or [])
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
@@ -599,6 +600,23 @@ def agent_rp_blobs(request: Request, body: dict = Body(...)) -> dict:
             raise HTTPException(status_code=400, detail=str(e))
         stored += 1
     return {"stored": stored}
+
+
+@app.post("/api/agent/restore-point/fail")
+def agent_rp_fail(request: Request, body: dict = Body(...)) -> dict:
+    """The agent gave up on this capture, and says why.
+
+    Without this a capture that died left its point OPEN and the console said
+    "capturing…" over it forever. The agent knew -- every failure path in
+    _rp_capture returns a sentence -- and the sentence went to a log file on
+    the host nobody was reading.
+    """
+    _require_agent(request)
+    try:
+        return store.fail_restore_point(int((body or {}).get("point_id") or 0),
+                                        str((body or {}).get("reason") or ""))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
 
 
 @app.post("/api/agent/restore-point/seal")

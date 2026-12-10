@@ -739,19 +739,24 @@ function rpJobBanner(job){
 
 function rpRow(p){
   const b=el('button','rp');
-  const open = p.state!=='sealed';
-  if(open) b.classList.add('open');
+  const failed = p.state==='failed';
+  const open = p.state!=='sealed' && !failed;
+  if(open||failed) b.classList.add('open');
   if(state.point===p.id) b.classList.add('sel');
   const lbl=el('div','lbl');
   lbl.appendChild(document.createTextNode(p.label||('Restore point '+p.id)));
-  if(open){
-    const st=el('span','rpstate open','capturing…');
+  // "capturing…" ONLY while something is actually capturing. A failed point used
+  // to be indistinguishable from one in flight, and said "capturing…" for ever.
+  if(open||failed){
+    const st=el('span','rpstate open', failed?'capture failed':'capturing…');
     lbl.appendChild(st);
   }
   b.appendChild(lbl);
   b.appendChild(el('div','meta',
     fmtTs(p.created_at)+' · '+(p.files||0)+' files · '+fmtSize(p.bytes||0)));
-  b.title = open
+  b.title = failed
+    ? ('This capture stopped before it finished: '+(p.error||'reason not recorded'))
+    : open
     ? 'This capture has not finished, so there is nothing to go back to yet'
     : 'See what this restore point holds, and put this machine back to it';
   b.onclick=function(){
@@ -793,7 +798,8 @@ async function showPoint(id){
   wrap.appendChild(el('h2',null, p.label||('Restore point '+p.id)));
   wrap.appendChild(el('div','when',
     'Captured '+fmtTs(p.created_at)+' from '+(p.host_id||'')
-    + (p.state==='sealed' ? '' : ' — still capturing')));
+    + (p.state==='sealed' ? ''
+       : p.state==='failed' ? ' — capture failed' : ' — still capturing')));
 
   const stats=el('div','rpstats');
   function stat(n,k){ const s=el('div','rpstat'); s.appendChild(el('div','n',n));
@@ -804,7 +810,12 @@ async function showPoint(id){
   wrap.appendChild(stats);
   if(p.note) wrap.appendChild(el('div','rpwhy', p.note));
 
-  if(p.state!=='sealed'){
+  if(p.state==='failed'){
+    wrap.appendChild(el('div','note','This capture stopped before it finished — '
+      +(p.error||'the reason was not recorded')+'. What it had collected is kept, '
+      +'but a half-captured machine is not a state you can return to. '
+      +'Capture a new restore point.'));
+  }else if(p.state!=='sealed'){
     wrap.appendChild(el('div','note','This capture has not finished. A half-captured '
       +'machine is not a state you can return to, so it cannot be restored yet.'));
   }else if(CAN_WRITE){

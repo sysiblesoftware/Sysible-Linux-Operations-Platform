@@ -118,6 +118,11 @@ def init_db() -> None:
                 roots      TEXT NOT NULL DEFAULT '',
                 note       TEXT NOT NULL DEFAULT '',
                 state      TEXT NOT NULL DEFAULT 'open',
+                -- Why a capture stopped. A point could only ever be 'open' or
+                -- 'sealed', so a capture that DIED looked exactly like one in
+                -- flight -- forever, with the console saying "capturing…" over
+                -- a machine the agent gave up on an hour ago.
+                error      TEXT NOT NULL DEFAULT '',
                 created_at INTEGER NOT NULL,
                 sealed_at  INTEGER
             );
@@ -190,7 +195,8 @@ def _ensure_columns(c: sqlite3.Connection) -> None:
     PRAGMA table_info is the check, so a second run does nothing. ALTER TABLE
     ADD COLUMN with a DEFAULT is O(1) in SQLite and never rewrites rows.
     """
-    want = {"versions": (("mode", "INTEGER NOT NULL DEFAULT 0"),)}
+    want = {"versions": (("mode", "INTEGER NOT NULL DEFAULT 0"),),
+            "restore_points": (("error", "TEXT NOT NULL DEFAULT ''"),)}
     for table, cols in want.items():
         have = {r["name"] for r in c.execute("PRAGMA table_info(%s)" % table)}
         if not have:
@@ -601,7 +607,7 @@ def open_restore_point(host_id: str, label: str, roots: str = "",
         return int(cur.lastrowid)
 
 
-def add_restore_point_entries(point_id: int, entries: list) -> dict:
+def add_restore_point_entries(point_id: int, entries: list, drop: list = None) -> dict:
     """Record part of a manifest. Returns {"missing": [sha256, …]}.
 
     THE MANIFEST COMES FIRST, CONTENT SECOND. The agent describes what it has —
@@ -614,6 +620,15 @@ def add_restore_point_entries(point_id: int, entries: list) -> dict:
 
     Called repeatedly for one point: a real manifest is far too large for one
     request, so it arrives in chunks and this is additive.
+
+    `drop` removes paths. A manifest is written from a walk of a LIVE machine
+    and the content is read afterwards, so by then a file may have changed (its
+    recorded digest is now of bytes that no longer exist anywhere) or gone. The
+    entry has to be corrected or removed, because seal refuses while any file
+    it names is missing its content -- so without this one ordinary edit during
+    a capture left the point unsealable, and therefore "capturing…", forever.
+    (INSERT OR REPLACE on (point_id, path) does the correcting; this does the
+    removing.)
     """
     rows, want = [], []
     for e in entries or []:
@@ -639,8 +654,13 @@ def add_restore_point_entries(point_id: int, entries: list) -> dict:
             "INSERT OR REPLACE INTO restore_point_entries"
             "(point_id,path,kind,mode,uid,gid,size,sha256,target) "
             "VALUES(?,?,?,?,?,?,?,?,?)", rows)
+        gone = [str(d) for d in (drop or []) if str(d or "").strip()]
+        if gone:
+            c.executemany("DELETE FROM restore_point_entries "
+                          "WHERE point_id=? AND path=?",
+                          [(int(point_id), g) for g in gone])
         missing = _missing(c, want)
-    return {"added": len(rows), "missing": missing}
+    return {"added": len(rows), "dropped": len(gone), "missing": missing}
 
 
 def _missing(c: sqlite3.Connection, shas) -> list:
@@ -720,6 +740,32 @@ def seal_restore_point(point_id: int) -> dict:
         c.execute("UPDATE restore_points SET state='sealed', sealed_at=? WHERE id=?",
                   (int(time.time()), int(point_id)))
     return {"id": int(point_id), "files": int(n), "bytes": int(size)}
+
+
+def fail_restore_point(point_id: int, reason: str) -> dict:
+    """Record that a capture stopped, and why.
+
+    The counterpart to seal_restore_point, and the half that was missing. Every
+    way _rp_capture can give up returned a string to the agent's own log and
+    left the point OPEN, so the console went on showing "capturing…" for a
+    capture nothing was working on any more -- indefinitely, and
+    indistinguishably from one still running.
+
+    A sealed point is never reopened: it is already a machine someone can go
+    back to, and a late failure report about a finished capture would take that
+    away. Failing an already-failed point just updates the reason.
+    """
+    reason = (reason or "stopped for an unrecorded reason").strip()[:500]
+    with _LOCK, _db() as c:
+        row = c.execute("SELECT state FROM restore_points WHERE id=?",
+                        (int(point_id),)).fetchone()
+        if not row:
+            raise ValueError("no such restore point")
+        if row["state"] == "sealed":
+            raise ValueError("this restore point is already sealed")
+        c.execute("UPDATE restore_points SET state='failed', error=? WHERE id=?",
+                  (reason, int(point_id)))
+    return {"id": int(point_id), "state": "failed", "error": reason}
 
 
 def _rp_row(r) -> dict:
