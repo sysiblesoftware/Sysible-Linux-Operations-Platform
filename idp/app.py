@@ -106,7 +106,7 @@ ROLE_LABELS = {"superuser": "Admin", "operator": "Operator", "auditor": "Auditor
 # Accepted username shape at CREATION time (existing/bootstrap accounts are never
 # re-validated). Keep it to a portable identifier set so the same name is valid as
 # a primary key here and in every downstream app's user vocabulary.
-_USERNAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+_USERNAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}\Z")
 
 # scrypt work factors (OWASP-ish interactive defaults). Stored alongside each hash
 # so a later bump doesn't lock out existing users. scrypt's buffer is ~128*r*N
@@ -239,7 +239,14 @@ def effective_role(username: str, app: str, org_id: int | None = None) -> str | 
     directly or through a group they belong to. A grant for app '*' counts for
     every app; a grant with org_id NULL counts in every organization. Asking about
     a specific organization also matches the org-wide grants, because "operator
-    everywhere" must not be narrower than "operator here"."""
+    everywhere" must not be narrower than "operator here".
+
+    NOTHING PASSES org_id TODAY. /auth/verify, the only caller that decides
+    access, asks (username, app) because the gateway has no organization to pass
+    and no app has one to scope to -- so an organization-scoped grant matches
+    nothing here and resolves to None. set_grant refuses to create one for that
+    reason. The argument and the filter are kept because they are correct and
+    are what an app that CAN scope will use."""
     if app != ANY_APP and app not in APPS:
         return None
     with _db() as c:
@@ -1783,6 +1790,23 @@ def _login_form(next_url: str, msg: str = "", csrf: str = "") -> str:
     return _page("Sign in · SLOP", body)
 
 
+def scoped_grants(username: str) -> list:
+    """Grants this user holds that name an organization, directly or through a
+    group. These resolve to nothing today -- effective_role is asked without an
+    organization, because nothing upstream has one -- so they are exactly the
+    grants an administrator can make and then not see the effect of."""
+    with _db() as c:
+        return list(c.execute(
+            """SELECT g.* FROM grants g
+                WHERE g.org_id IS NOT NULL
+                  AND ( (g.subject_kind='user'  AND g.subject = ?)
+                     OR (g.subject_kind='group' AND g.subject IN (
+                            SELECT ug.name FROM user_groups ug
+                              JOIN group_members gm ON gm.group_id = ug.id
+                             WHERE gm.username = ?)) )""",
+            (username, username)))
+
+
 def _no_access_page(user: sqlite3.Row, want: str, tok: str) -> Response:
     """"You are signed in, and you may not open this." Said plainly, with what the
     account CAN open, because the alternative an operator actually meets is a
@@ -1795,6 +1819,17 @@ def _no_access_page(user: sqlite3.Row, want: str, tok: str) -> Response:
                 + ", ".join("<b>%s</b> (%s)" % (escape(_APP_ADMIN.get(a, (a.title(),))[0]),
                                                 escape(ROLE_LABELS.get(r, r)))
                             for a, r in mine) + ".</p>")
+    elif scoped_grants(user["username"]):
+        # NOT "no role in any app". The account holds grants -- they are all
+        # scoped to an organization, and no app can say which organization a
+        # request is about, so effective_role is asked without one and matches
+        # only the org-wide rows. Telling an administrator there are no grants
+        # while the table is full of them sends them to grant a role the account
+        # already has, which is the one answer that cannot help.
+        have = ("<p class=sub>This account's roles are all granted <b>within one "
+                "organization</b>. No app can limit access to a single organization "
+                "yet, so a grant scoped to one does not open any app &mdash; it has "
+                "to be granted across every organization to take effect.</p>")
     else:
         have = ("<p class=sub>This account holds no role in any app yet. That is what a "
                 "new account looks like until an administrator grants it one.</p>")
@@ -2680,7 +2715,11 @@ def _access_page(sess: sqlite3.Row, msg: str = "", kind: str = "ok", csrf: str =
     # ---- grants ----------------------------------------------------------
     grows = ""
     for g in grants:
-        where = escape(g["org_name"]) if g["org_name"] else "<i>every organization</i>"
+        # A grant made before organization scoping was refused still sits in the
+        # table resolving to nothing. Say so where it is, rather than leaving an
+        # administrator to deduce it from someone being unable to sign in.
+        where = ((escape(g["org_name"]) + " <span class=pill>not enforced</span>")
+                 if g["org_name"] else "<i>every organization</i>")
         what = "<i>every app</i>" if g["app"] == ANY_APP else escape(_app_label(g["app"]))
         grows += ("<tr><td>%s <span class=pill>%s</span></td><td>%s</td><td>%s</td>"
                   "<td>%s</td><td><form method=post action='/admin/access/grants/%d/revoke'>"
@@ -2705,6 +2744,10 @@ def _access_page(sess: sqlite3.Row, msg: str = "", kind: str = "ok", csrf: str =
         f"<label>Who<select name=subject required>{subj_opts}</select></label>"
         f"<label>App<select name=app>{app_opts}</select></label>"
         f"<label>Organization<select name=org_id>{org_opts}</select></label>"
+        f"<p class=sub style='grid-column:1/-1;margin:.2rem 0 0'>No app can limit "
+        f"access to a single organization yet, so a grant scoped to one is recorded "
+        f"but opens nothing. Use &ldquo;every organization&rdquo; to give access "
+        f"today.</p>"
         f"<label>Role<select name=role>{opts(list(ROLES), labels=ROLE_LABELS)}</select></label>"
         "<button type=submit>Grant</button></form>")
 
