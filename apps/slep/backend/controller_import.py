@@ -366,7 +366,7 @@ def _guard_url(url: str) -> None:
 # The group after the scheme must not be another slash, so a correct
 # "https://host" matches and is rewritten to itself, while "httpsfoo.example"
 # does not match at all and stays the hostname it is.
-_MISTYPED_SCHEME = re.compile(r"^(https?)(?::/{0,2}|/{2})(?!/)(.*)$", re.I)
+_MISTYPED_SCHEME = re.compile(r"^(https?)(?::/{0,2}|/{2})(?!/)(.*)\Z", re.I)
 
 
 def _normalize_base(url: str) -> str:

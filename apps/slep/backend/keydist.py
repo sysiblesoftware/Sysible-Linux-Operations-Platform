@@ -392,7 +392,7 @@ _FALLBACK_DEFAULT = ["python3.14", "python3.13", "python3.12", "python3.11",
 _SAFE_CAND = re.compile(r"[A-Za-z0-9_./-]+")
 
 
-_PY_IN_PATH = re.compile(r"python(\d+)(?:\.(\d+))?$")
+_PY_IN_PATH = re.compile(r"python(\d+)(?:\.(\d+))?\Z")
 
 
 def interpreter_floor() -> tuple:

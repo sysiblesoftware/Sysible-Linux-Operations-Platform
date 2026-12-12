@@ -93,7 +93,7 @@ def _prune(data: dict) -> dict:
 
 # secrets.NAME / vault.NAME -- SLEP's spelling for 'look this up in the store'.
 # Matched here so Connect refuses it rather than typing it at a sudo prompt.
-_SECRET_REF = re.compile(r'^(secrets|vault)\.[A-Za-z0-9_.-]+$', re.I)
+_SECRET_REF = re.compile(r'^(secrets|vault)\.[A-Za-z0-9_.-]+\Z', re.I)
 
 
 def set_password(user: str, password: str) -> dict:

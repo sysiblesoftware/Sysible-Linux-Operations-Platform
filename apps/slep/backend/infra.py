@@ -1705,6 +1705,11 @@ TF_GENERATOR_CHANGES = {
         "Ubuntu are unaffected, which is why only some VMs fail."),
 }
 
+# `$`, not `\Z`, and deliberately: re.M makes this a LINE scanner over a
+# whole Terraform file, so the anchor has to be end-of-LINE. (A blanket
+# sweep of `$` -> `\Z` across the platform's input validators caught this
+# one by mistake and the suite said so immediately: with `\Z` the stamp is
+# only ever found when it is the last thing in the file, which it never is.)
 _TF_STAMP_RE = re.compile(r"^#\s*sysible:tf-generator=(\d+)\s*$", re.M)
 
 

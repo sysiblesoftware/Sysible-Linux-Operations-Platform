@@ -1815,12 +1815,12 @@ def inventories(request: Request, project_id: int | None = None, user: str = Dep
 # reaches an ssh argument, an ssh ProxyCommand string (which ssh re-tokenises through
 # /bin/sh) or an INI inventory line can never inject an
 # option or a command. Validation happens at the INPUT boundary; renderers re-check.
-_RE_HOST = re.compile(r"^(?:\[[0-9A-Fa-f:]+\]|[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)$")
-_RE_USER = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]*$")
+_RE_HOST = re.compile(r"^(?:\[[0-9A-Fa-f:]+\]|[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)\Z")
+_RE_USER = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]*\Z")
 # Bare IPv6, unbracketed: at least one ':' and nothing but hex and colons. Used to
 # tell "that is an IPv6 address written without brackets" from "that is nonsense",
 # which are different messages and, for the SSH path, different outcomes.
-_RE_IPV6_BARE = re.compile(r"^[0-9A-Fa-f:]*:[0-9A-Fa-f:]*$")
+_RE_IPV6_BARE = re.compile(r"^[0-9A-Fa-f:]*:[0-9A-Fa-f:]*\Z")
 
 
 def _host_problem(s: str, allow_bare_ipv6: bool = False) -> str:

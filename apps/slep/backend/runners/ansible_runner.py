@@ -517,9 +517,9 @@ def _ansible_group(name: str) -> str:
 
 
 # Render-time injection guards (defence-in-depth; the API validates on input too).
-_RE_HOST = re.compile(r"^(?:\[[0-9A-Fa-f:]+\]|[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)$")
-_RE_USER = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]*$")
-_RE_VAL = re.compile(r"^[A-Za-z0-9_.:/@=+-]+$")   # safe as a bare INI host-var token
+_RE_HOST = re.compile(r"^(?:\[[0-9A-Fa-f:]+\]|[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)\Z")
+_RE_USER = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]*\Z")
+_RE_VAL = re.compile(r"^[A-Za-z0-9_.:/@=+-]+\Z")   # safe as a bare INI host-var token
 
 
 def _ini_safe_host(s) -> bool:

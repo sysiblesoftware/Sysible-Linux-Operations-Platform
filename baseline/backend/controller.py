@@ -49,7 +49,7 @@ _INSTALL_TIMEOUT = float(os.getenv("SYSIBLE_BASELINE_INSTALL_TIMEOUT_S", "900"))
 
 # What the Controller accepts as a host id, plus our env: form. Anything else is
 # refused HERE rather than interpolated into a URL.
-_TARGET_RE = re.compile(r"^(env:)?[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_TARGET_RE = re.compile(r"^(env:)?[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 
 
 def configured() -> bool:
