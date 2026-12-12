@@ -574,7 +574,8 @@ def agent_rp_manifest(request: Request, body: dict = Body(...)) -> dict:
     try:
         return store.add_restore_point_entries(int((body or {}).get("point_id") or 0),
                                                (body or {}).get("entries") or [],
-                                               (body or {}).get("drop") or [])
+                                               (body or {}).get("drop") or [],
+                                               host_id=str((body or {}).get("host_id") or ""))
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
@@ -583,6 +584,16 @@ def agent_rp_manifest(request: Request, body: dict = Body(...)) -> dict:
 def agent_rp_blobs(request: Request, body: dict = Body(...)) -> dict:
     """Content for the hashes the manifest step asked for, and only those."""
     _require_agent(request)
+    # THE POINT MUST BE THE CALLER'S, like every other write step. Without it
+    # this accepted content for any point from any host -- harmless on its own
+    # (a blob is only reachable through a manifest entry naming its hash, and
+    # those are bound now) but it is also an unbounded write into a store every
+    # host shares.
+    try:
+        store.assert_point_owner(int((body or {}).get("point_id") or 0),
+                                 str((body or {}).get("host_id") or ""))
+    except ValueError as e:
+        raise HTTPException(status_code=403, detail=str(e))
     stored = 0
     for b in (body or {}).get("blobs") or []:
         sha = str(b.get("sha256") or "")
@@ -614,7 +625,8 @@ def agent_rp_fail(request: Request, body: dict = Body(...)) -> dict:
     _require_agent(request)
     try:
         return store.fail_restore_point(int((body or {}).get("point_id") or 0),
-                                        str((body or {}).get("reason") or ""))
+                                        str((body or {}).get("reason") or ""),
+                                        host_id=str((body or {}).get("host_id") or ""))
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
@@ -623,7 +635,8 @@ def agent_rp_fail(request: Request, body: dict = Body(...)) -> dict:
 def agent_rp_seal(request: Request, body: dict = Body(...)) -> dict:
     _require_agent(request)
     try:
-        return store.seal_restore_point(int((body or {}).get("point_id") or 0))
+        return store.seal_restore_point(int((body or {}).get("point_id") or 0),
+                                        host_id=str((body or {}).get("host_id") or ""))
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 

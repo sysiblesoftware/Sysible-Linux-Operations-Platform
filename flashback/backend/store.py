@@ -607,7 +607,59 @@ def open_restore_point(host_id: str, label: str, roots: str = "",
         return int(cur.lastrowid)
 
 
-def add_restore_point_entries(point_id: int, entries: list, drop: list = None) -> dict:
+def restore_point_owner(point_id: int) -> str | None:
+    """Which host a point belongs to, or None if there is no such point."""
+    with _LOCK, _db() as c:
+        row = c.execute("SELECT host_id FROM restore_points WHERE id=?",
+                        (int(point_id),)).fetchone()
+    return row["host_id"] if row else None
+
+
+def assert_point_owner(point_id: int, host_id: str) -> None:
+    """_require_owner for a caller that is not already inside a transaction."""
+    with _LOCK, _db() as c:
+        _require_owner(c, point_id, host_id)
+
+
+def _require_owner(c, point_id: int, host_id: str) -> None:
+    """A HOST MAY ONLY WRITE TO ITS OWN RESTORE POINT.
+
+    Every write step of a capture -- manifest, seal, fail -- used to take the
+    point id from the agent's request body and act on it, while the Controller
+    authenticated only WHICH HOST was speaking. point_id is a small
+    autoincrement integer, so root on any one enrolled host could write entries
+    into another host's open point (with content of its choosing: put_blob
+    verifies digests, and the attacker computes the digest of its own bytes),
+    drop files from it, seal it half-finished, or fail any capture anywhere.
+    The planted entry is written as root on the victim the next time an operator
+    restores it -- cross-host compromise from a single foothold.
+
+    The READ side of this same protocol was already defended, and says why: see
+    the Controller's agent_rp_fetch_manifest ("THE POINT MUST BE THIS HOST'S")
+    and agent_rp_blob ("an agent that could ask for any hash at any time could
+    read any file the fleet has ever captured"). This is the same rule for the
+    write side.
+
+    host_id is REQUIRED and empty is refused rather than skipped. An optional
+    check is one forgotten argument away from not being a check at all, which is
+    how the hole got here.
+    """
+    host_id = (host_id or "").strip()
+    if not host_id:
+        raise ValueError(
+            "the host this capture belongs to was not supplied, so the restore "
+            "point cannot be verified as its own -- refused")
+    row = c.execute("SELECT host_id FROM restore_points WHERE id=?",
+                    (int(point_id),)).fetchone()
+    if not row:
+        raise ValueError("no such restore point")
+    if row["host_id"] != host_id:
+        raise ValueError(
+            f"restore point {int(point_id)} belongs to another host -- refused")
+
+
+def add_restore_point_entries(point_id: int, entries: list, drop: list = None,
+                              host_id: str = "") -> dict:
     """Record part of a manifest. Returns {"missing": [sha256, …]}.
 
     THE MANIFEST COMES FIRST, CONTENT SECOND. The agent describes what it has —
@@ -647,6 +699,7 @@ def add_restore_point_entries(point_id: int, entries: list, drop: list = None) -
                      int(e.get("size") or 0), sha if kind == "f" else "",
                      str(e.get("target") or "") if kind == "l" else ""))
     with _LOCK, _db() as c:
+        _require_owner(c, point_id, host_id)
         if not c.execute("SELECT 1 FROM restore_points WHERE id=? AND state='open'",
                          (int(point_id),)).fetchone():
             raise ValueError("that restore point is not open for writing")
@@ -710,7 +763,7 @@ def blob_count() -> int:
         return int(c.execute("SELECT COUNT(*) n FROM blobs").fetchone()["n"])
 
 
-def seal_restore_point(point_id: int) -> dict:
+def seal_restore_point(point_id: int, host_id: str = "") -> dict:
     """Declare the set complete. REFUSES while any blob it names is absent.
 
     This is the promise the whole feature rests on. A point that can be
@@ -719,6 +772,7 @@ def seal_restore_point(point_id: int) -> dict:
     host, booted deliberately, with the operator believing they rolled back.
     """
     with _LOCK, _db() as c:
+        _require_owner(c, point_id, host_id)
         row = c.execute("SELECT * FROM restore_points WHERE id=?",
                         (int(point_id),)).fetchone()
         if not row:
@@ -742,7 +796,7 @@ def seal_restore_point(point_id: int) -> dict:
     return {"id": int(point_id), "files": int(n), "bytes": int(size)}
 
 
-def fail_restore_point(point_id: int, reason: str) -> dict:
+def fail_restore_point(point_id: int, reason: str, host_id: str = "") -> dict:
     """Record that a capture stopped, and why.
 
     The counterpart to seal_restore_point, and the half that was missing. Every
@@ -757,6 +811,7 @@ def fail_restore_point(point_id: int, reason: str) -> dict:
     """
     reason = (reason or "stopped for an unrecorded reason").strip()[:500]
     with _LOCK, _db() as c:
+        _require_owner(c, point_id, host_id)
         row = c.execute("SELECT state FROM restore_points WHERE id=?",
                         (int(point_id),)).fetchone()
         if not row:

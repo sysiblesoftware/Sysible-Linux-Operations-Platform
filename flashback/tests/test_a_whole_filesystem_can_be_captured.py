@@ -84,7 +84,7 @@ def _capture(cl, host, label, n=250, body_for=None, chunk=64):
     missing = []
     for i in range(0, len(entries), chunk):
         r = cl.post("/api/agent/restore-point/manifest",
-                    json={"point_id": pid, "entries": entries[i:i + chunk]},
+                    json={"point_id": pid, "host_id": host, "entries": entries[i:i + chunk]},
                     headers=AGENT)
         assert r.status_code == 200, r.text
         missing += r.json()["missing"]
@@ -95,10 +95,11 @@ def _capture(cl, host, label, n=250, body_for=None, chunk=64):
         batch = [{"sha256": s, "content_b64": base64.b64encode(by_sha[s]).decode()}
                  for s in missing[i:i + 32]]
         r = cl.post("/api/agent/restore-point/blobs",
-                    json={"point_id": pid, "blobs": batch}, headers=AGENT)
+                    json={"point_id": pid, "host_id": host, "blobs": batch}, headers=AGENT)
         assert r.status_code == 200, r.text
         uploaded += r.json()["stored"]
-    r = cl.post("/api/agent/restore-point/seal", json={"point_id": pid}, headers=AGENT)
+    r = cl.post("/api/agent/restore-point/seal",
+                json={"point_id": pid, "host_id": host}, headers=AGENT)
     assert r.status_code == 200, r.text
     return pid, uploaded
 
@@ -159,10 +160,12 @@ def test_a_point_cannot_be_sealed_with_content_outstanding(cl):
                   json={"host_id": "web-01", "label": "half", "roots": "/"},
                   headers=AGENT).json()["point_id"]
     body = b"never uploaded\n"
-    cl.post("/api/agent/restore-point/manifest", json={"point_id": pid, "entries": [
-        {"path": "/etc/hosts", "kind": "f", "mode": 0o644, "size": len(body),
-         "sha256": hashlib.sha256(body).hexdigest()}]}, headers=AGENT)
-    r = cl.post("/api/agent/restore-point/seal", json={"point_id": pid}, headers=AGENT)
+    cl.post("/api/agent/restore-point/manifest",
+            json={"point_id": pid, "host_id": "web-01", "entries": [
+                {"path": "/etc/hosts", "kind": "f", "mode": 0o644, "size": len(body),
+                 "sha256": hashlib.sha256(body).hexdigest()}]}, headers=AGENT)
+    r = cl.post("/api/agent/restore-point/seal",
+                json={"point_id": pid, "host_id": "web-01"}, headers=AGENT)
     assert r.status_code == 400, r.text
     assert "missing" in r.text.lower()
     assert cl.get(f"/api/restore-points/{pid}", headers=OP).json()["state"] == "open"
@@ -182,10 +185,11 @@ def test_a_blob_that_does_not_match_its_digest_is_refused(cl):
     pid = cl.post("/api/agent/restore-point/open",
                   json={"host_id": "web-01", "label": "liar", "roots": "/"},
                   headers=AGENT).json()["point_id"]
-    r = cl.post("/api/agent/restore-point/blobs", json={"point_id": pid, "blobs": [
-        {"sha256": hashlib.sha256(b"one thing").hexdigest(),
-         "content_b64": base64.b64encode(b"quite another").decode()}]},
-        headers=AGENT)
+    r = cl.post("/api/agent/restore-point/blobs",
+                json={"point_id": pid, "host_id": "web-01", "blobs": [
+                    {"sha256": hashlib.sha256(b"one thing").hexdigest(),
+                     "content_b64": base64.b64encode(b"quite another").decode()}]},
+                headers=AGENT)
     assert r.status_code == 400, r.text
     assert "digest" in r.text.lower()
 

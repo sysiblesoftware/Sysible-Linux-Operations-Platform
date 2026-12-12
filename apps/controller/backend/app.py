@@ -2285,8 +2285,11 @@ def agent_rp_manifest(host_id: str, body: dict = Body(...),
             status_code=413,
             detail=f"{len(drop)} paths to drop in one chunk; the limit is "
                    f"{flashback.MAX_MANIFEST_ENTRIES}.")
+    # host_id comes from the PATH, which verify_agent just authenticated --
+    # never from the body, which is the agent's to write.
     return _flashback_or_503(flashback.rp_manifest,
-                             int((body or {}).get("point_id") or 0), entries, drop)
+                             int((body or {}).get("point_id") or 0), entries, drop,
+                             host_id=host_id)
 
 
 @app.post("/agents/{host_id}/restore-point/blobs")
@@ -2305,7 +2308,8 @@ def agent_rp_blobs(host_id: str, body: dict = Body(...),
             detail=f"blob batch too large ({total} bytes); the limit is "
                    f"{flashback.MAX_BLOB_BATCH_BYTES}. Upload in smaller batches.")
     return _flashback_or_503(flashback.rp_blobs,
-                             int((body or {}).get("point_id") or 0), blobs)
+                             int((body or {}).get("point_id") or 0), blobs,
+                             host_id=host_id)
 
 
 @app.post("/agents/{host_id}/restore-point/seal")
@@ -2314,7 +2318,8 @@ def agent_rp_seal(host_id: str, body: dict = Body(...),
     from backend import flashback
     verify_agent(host_id, x_agent_secret or (body or {}).get("agent_secret") or "")
     return _flashback_or_503(flashback.rp_seal,
-                             int((body or {}).get("point_id") or 0))
+                             int((body or {}).get("point_id") or 0),
+                             host_id=host_id)
 
 
 @app.post("/agents/{host_id}/restore-point/fail")
@@ -2326,7 +2331,8 @@ def agent_rp_fail(host_id: str, body: dict = Body(...),
     verify_agent(host_id, x_agent_secret or (body or {}).get("agent_secret") or "")
     return _flashback_or_503(flashback.rp_fail,
                              int((body or {}).get("point_id") or 0),
-                             str((body or {}).get("reason") or ""))
+                             str((body or {}).get("reason") or ""),
+                             host_id=host_id)
 
 
 @app.get("/agents/{host_id}/restore-point/pending")

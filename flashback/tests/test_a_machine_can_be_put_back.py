@@ -98,17 +98,19 @@ def _capture(cl, host, label, root):
     vals = list(entries.values())
     for i in range(0, len(vals), 50):
         missing += cl.post("/api/agent/restore-point/manifest",
-                           json={"point_id": pid, "entries": vals[i:i + 50]},
+                           json={"point_id": pid, "host_id": host, "entries": vals[i:i + 50]},
                            headers=AGENT).json()["missing"]
     by_sha = {}
     for path, e in entries.items():
         if e["kind"] == "f":
             by_sha[e["sha256"]] = open(os.path.join(root, path.lstrip("/")), "rb").read()
     if missing:
-        cl.post("/api/agent/restore-point/blobs", json={"point_id": pid, "blobs": [
-            {"sha256": s, "content_b64": base64.b64encode(by_sha[s]).decode()}
-            for s in missing]}, headers=AGENT)
-    r = cl.post("/api/agent/restore-point/seal", json={"point_id": pid}, headers=AGENT)
+        cl.post("/api/agent/restore-point/blobs",
+                json={"point_id": pid, "host_id": host, "blobs": [
+                    {"sha256": s, "content_b64": base64.b64encode(by_sha[s]).decode()}
+                    for s in missing]}, headers=AGENT)
+    r = cl.post("/api/agent/restore-point/seal",
+                json={"point_id": pid, "host_id": host}, headers=AGENT)
     assert r.status_code == 200, r.text
     return pid
 

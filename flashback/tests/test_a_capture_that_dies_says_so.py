@@ -65,8 +65,8 @@ def _entry(path, content=b"", kind="f", mode=0o644):
 
 def test_a_dead_capture_stops_claiming_to_be_running(store):
     pid = store.open_restore_point("web-01", "nightly", roots="/etc")
-    store.add_restore_point_entries(pid, [_entry("/etc/hosts", b"127.0.0.1 x")])
-    store.fail_restore_point(pid, "content refused (HTTP 400)")
+    store.add_restore_point_entries(pid, [_entry("/etc/hosts", b"127.0.0.1 x")], host_id=store.restore_point_owner(pid))
+    store.fail_restore_point(pid, "content refused (HTTP 400)", host_id=store.restore_point_owner(pid))
     p = store.restore_point(pid)
     assert p["state"] == "failed", p["state"]
     assert p["error"] == "content refused (HTTP 400)", p["error"]
@@ -74,21 +74,21 @@ def test_a_dead_capture_stops_claiming_to_be_running(store):
 
 def test_the_reason_is_kept_so_the_console_can_show_it(store):
     pid = store.open_restore_point("web-01", "nightly", roots="/etc")
-    store.fail_restore_point(pid, "could not seal: 3 file(s) are missing their content")
+    store.fail_restore_point(pid, "could not seal: 3 file(s) are missing their content", host_id=store.restore_point_owner(pid))
     assert "missing their content" in store.list_restore_points("web-01")[0]["error"]
 
 
 def test_a_capture_that_said_nothing_still_gets_a_reason(store):
     pid = store.open_restore_point("web-01", "nightly", roots="/etc")
-    store.fail_restore_point(pid, "")
+    store.fail_restore_point(pid, "", host_id=store.restore_point_owner(pid))
     assert store.restore_point(pid)["error"], "a failure with no words is still a failure"
 
 
 def test_a_failed_point_is_never_offered_for_restore(store):
     pid = store.open_restore_point("web-01", "nightly", roots="/etc")
-    store.add_restore_point_entries(pid, [_entry("/etc/hosts", b"x")])
+    store.add_restore_point_entries(pid, [_entry("/etc/hosts", b"x")], host_id=store.restore_point_owner(pid))
     store.put_blob(hashlib.sha256(b"x").hexdigest(), b"x")
-    store.fail_restore_point(pid, "stopped")
+    store.fail_restore_point(pid, "stopped", host_id=store.restore_point_owner(pid))
     assert [p["id"] for p in store.list_restore_points("web-01", sealed_only=True)] == []
 
 
@@ -96,17 +96,20 @@ def test_a_sealed_point_cannot_be_taken_away_by_a_late_failure(store):
     """A capture that finished is a machine someone can go back to. A stray
     report afterwards must not remove that."""
     pid = store.open_restore_point("web-01", "nightly", roots="/etc")
-    store.add_restore_point_entries(pid, [_entry("/etc/hosts", b"x")])
+    store.add_restore_point_entries(pid, [_entry("/etc/hosts", b"x")], host_id=store.restore_point_owner(pid))
     store.put_blob(hashlib.sha256(b"x").hexdigest(), b"x")
-    store.seal_restore_point(pid)
+    store.seal_restore_point(pid, host_id=store.restore_point_owner(pid))
     with pytest.raises(ValueError):
-        store.fail_restore_point(pid, "too late")
+        store.fail_restore_point(pid, "too late", host_id=store.restore_point_owner(pid))
     assert store.restore_point(pid)["state"] == "sealed"
 
 
 def test_failing_an_unknown_point_is_refused(store):
-    with pytest.raises(ValueError):
-        store.fail_restore_point(999999, "nope")
+    """With a host supplied, so this still tests the UNKNOWN point rather than
+    passing on the missing-owner refusal that now comes first."""
+    with pytest.raises(ValueError) as e:
+        store.fail_restore_point(999999, "nope", host_id="web-01")
+    assert "no such restore point" in str(e.value)
 
 
 # ------------------------------------------- a machine that moved while captured
@@ -115,11 +118,11 @@ def test_a_file_that_changed_mid_capture_does_not_cost_the_capture(store):
     """The walk recorded OLD; by upload time the file is NEW. Its entry is
     corrected to the real digest and the point seals."""
     pid = store.open_restore_point("web-01", "nightly", roots="/etc")
-    store.add_restore_point_entries(pid, [_entry("/etc/hosts", b"OLD")])
+    store.add_restore_point_entries(pid, [_entry("/etc/hosts", b"OLD")], host_id=store.restore_point_owner(pid))
     new_sha = hashlib.sha256(b"NEW").hexdigest()
     store.put_blob(new_sha, b"NEW")
-    store.add_restore_point_entries(pid, [_entry("/etc/hosts", b"NEW")])
-    out = store.seal_restore_point(pid)
+    store.add_restore_point_entries(pid, [_entry("/etc/hosts", b"NEW")], host_id=store.restore_point_owner(pid))
+    out = store.seal_restore_point(pid, host_id=store.restore_point_owner(pid))
     assert out["files"] == 1
     assert store.restore_point(pid)["state"] == "sealed"
     held = {e["path"]: e["sha256"] for e in store.restore_point_entries(pid)}
@@ -129,30 +132,30 @@ def test_a_file_that_changed_mid_capture_does_not_cost_the_capture(store):
 def test_a_file_that_vanished_mid_capture_does_not_cost_the_capture(store):
     pid = store.open_restore_point("web-01", "nightly", roots="/etc")
     store.add_restore_point_entries(pid, [_entry("/etc/hosts", b"x"),
-                                          _entry("/etc/gone.tmp", b"bye")])
+                                          _entry("/etc/gone.tmp", b"bye")], host_id=store.restore_point_owner(pid))
     store.put_blob(hashlib.sha256(b"x").hexdigest(), b"x")
     with pytest.raises(ValueError):
-        store.seal_restore_point(pid)          # the old dead end
-    r = store.add_restore_point_entries(pid, [], drop=["/etc/gone.tmp"])
+        store.seal_restore_point(pid, host_id=store.restore_point_owner(pid))          # the old dead end
+    r = store.add_restore_point_entries(pid, [], drop=["/etc/gone.tmp"], host_id=store.restore_point_owner(pid))
     assert r["dropped"] == 1
-    store.seal_restore_point(pid)
+    store.seal_restore_point(pid, host_id=store.restore_point_owner(pid))
     assert [e["path"] for e in store.restore_point_entries(pid)] == ["/etc/hosts"]
 
 
 def test_dropping_touches_only_the_paths_named(store):
     pid = store.open_restore_point("web-01", "nightly", roots="/etc")
     store.add_restore_point_entries(pid, [_entry("/etc/a", b"a"), _entry("/etc/b", b"b"),
-                                          _entry("/etc/ab", b"c")])
-    store.add_restore_point_entries(pid, [], drop=["/etc/a"])
+                                          _entry("/etc/ab", b"c")], host_id=store.restore_point_owner(pid))
+    store.add_restore_point_entries(pid, [], drop=["/etc/a"], host_id=store.restore_point_owner(pid))
     assert sorted(e["path"] for e in store.restore_point_entries(pid)) == \
         ["/etc/ab", "/etc/b"]
 
 
 def test_dropping_nothing_drops_nothing(store):
     pid = store.open_restore_point("web-01", "nightly", roots="/etc")
-    store.add_restore_point_entries(pid, [_entry("/etc/a", b"a")])
+    store.add_restore_point_entries(pid, [_entry("/etc/a", b"a")], host_id=store.restore_point_owner(pid))
     for empty in (None, [], [""], ["  "]):
-        store.add_restore_point_entries(pid, [], drop=empty)
+        store.add_restore_point_entries(pid, [], drop=empty, host_id=store.restore_point_owner(pid))
     assert [e["path"] for e in store.restore_point_entries(pid)] == ["/etc/a"]
 
 
@@ -182,5 +185,5 @@ def test_a_store_made_before_this_gains_the_column(tmp_path, monkeypatch):
                                c.execute("PRAGMA table_info(restore_points)")}
     st.init_db()                                   # the migration
     pid = st.open_restore_point("web-01", "nightly", roots="/etc")
-    st.fail_restore_point(pid, "content refused (HTTP 400)")
+    st.fail_restore_point(pid, "content refused (HTTP 400)", host_id=st.restore_point_owner(pid))
     assert st.restore_point(pid)["error"] == "content refused (HTTP 400)"

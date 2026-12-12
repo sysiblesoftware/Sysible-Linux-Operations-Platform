@@ -64,11 +64,11 @@ def _seal(store, host, label, entries=None, roots="/etc:/srv", seal=True):
         {"path": "/etc/localtime", "kind": "l", "target": "/usr/share/zoneinfo/UTC"},
     ]
     pid = store.open_restore_point(host, label, roots=roots)
-    r = store.add_restore_point_entries(pid, ents)
+    r = store.add_restore_point_entries(pid, ents, host_id=store.restore_point_owner(pid))
     for sha in r["missing"]:
         store.put_blob(sha, BODY)
     if seal:
-        store.seal_restore_point(pid)
+        store.seal_restore_point(pid, host_id=store.restore_point_owner(pid))
     return pid
 
 

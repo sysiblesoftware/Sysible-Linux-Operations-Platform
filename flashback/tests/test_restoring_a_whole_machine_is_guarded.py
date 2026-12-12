@@ -55,10 +55,10 @@ def _sealed(store, host, label="good"):
     pid = store.open_restore_point(host, label, roots="/")
     r = store.add_restore_point_entries(pid, [
         {"path": "/etc/hostname", "kind": "f", "mode": 0o644, "size": len(body),
-         "sha256": hashlib.sha256(body).hexdigest()}])
+         "sha256": hashlib.sha256(body).hexdigest()}], host_id=store.restore_point_owner(pid))
     for sha in r["missing"]:
         store.put_blob(sha, body)
-    store.seal_restore_point(pid)
+    store.seal_restore_point(pid, host_id=store.restore_point_owner(pid))
     return pid
 
 
@@ -93,7 +93,7 @@ def test_an_unsealed_point_cannot_be_restored(store):
     pid = store.open_restore_point("web-01", "half", roots="/")
     store.add_restore_point_entries(pid, [
         {"path": "/etc/hosts", "kind": "f", "size": len(body),
-         "sha256": hashlib.sha256(body).hexdigest()}])
+         "sha256": hashlib.sha256(body).hexdigest()}], host_id=store.restore_point_owner(pid))
     with pytest.raises(ValueError) as e:
         store.queue_point_restore("web-01", pid, "alice")
     assert "sealed" in str(e.value).lower() or "complete" in str(e.value).lower()

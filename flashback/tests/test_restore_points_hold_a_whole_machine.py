@@ -67,16 +67,16 @@ def _entry(path, content=b"", kind="f", mode=0o644, uid=0, gid=0, target=""):
 # ---------------------------------------------------------------------------
 def test_a_point_with_missing_content_cannot_be_sealed(store):
     pid = store.open_restore_point("web-01", "before upgrade", roots="/")
-    store.add_restore_point_entries(pid, [_entry("/etc/hosts", b"127.0.0.1 x")])
+    store.add_restore_point_entries(pid, [_entry("/etc/hosts", b"127.0.0.1 x")], host_id=store.restore_point_owner(pid))
     with pytest.raises(ValueError) as e:
-        store.seal_restore_point(pid)
+        store.seal_restore_point(pid, host_id=store.restore_point_owner(pid))
     assert "missing" in str(e.value).lower(), str(e.value)
     assert store.restore_point(pid)["state"] != "sealed"
 
 
 def test_an_unsealed_point_is_not_offered_for_restore(store):
     pid = store.open_restore_point("web-01", "half done", roots="/")
-    store.add_restore_point_entries(pid, [_entry("/etc/hosts", b"x")])
+    store.add_restore_point_entries(pid, [_entry("/etc/hosts", b"x")], host_id=store.restore_point_owner(pid))
     usable = [p["id"] for p in store.list_restore_points("web-01", sealed_only=True)]
     assert pid not in usable, "a half-uploaded machine image is offered as restorable"
 
@@ -84,11 +84,11 @@ def test_an_unsealed_point_is_not_offered_for_restore(store):
 def test_a_point_seals_once_its_content_is_uploaded(store):
     body = b"127.0.0.1 localhost\n"
     pid = store.open_restore_point("web-01", "good", roots="/")
-    r = store.add_restore_point_entries(pid, [_entry("/etc/hosts", body)])
+    r = store.add_restore_point_entries(pid, [_entry("/etc/hosts", body)], host_id=store.restore_point_owner(pid))
     assert r["missing"], "the store claims to already have content it has never seen"
     for sha in r["missing"]:
         store.put_blob(sha, body)
-    out = store.seal_restore_point(pid)
+    out = store.seal_restore_point(pid, host_id=store.restore_point_owner(pid))
     assert out["files"] == 1
     assert store.restore_point(pid)["state"] == "sealed"
     assert pid in [p["id"] for p in store.list_restore_points("web-01", sealed_only=True)]
@@ -104,10 +104,10 @@ def test_pruning_config_history_does_not_gut_a_restore_point(store):
     body = b"shared between a version and a point\n"
     store.ingest_snapshot("web-01", "web-01", [{"path": "/etc/motd", "content": body}])
     pid = store.open_restore_point("web-01", "keeps it", roots="/")
-    r = store.add_restore_point_entries(pid, [_entry("/etc/motd", body)])
+    r = store.add_restore_point_entries(pid, [_entry("/etc/motd", body)], host_id=store.restore_point_owner(pid))
     for sha in r["missing"]:
         store.put_blob(sha, body)
-    store.seal_restore_point(pid)
+    store.seal_restore_point(pid, host_id=store.restore_point_owner(pid))
 
     # Roll that file's history well past the retention limit.
     for i in range(store.MAX_VERSIONS_PER_FILE + 5):
@@ -126,10 +126,10 @@ def test_deleting_a_point_keeps_content_another_point_needs(store):
     ids = []
     for label in ("monday", "tuesday"):
         pid = store.open_restore_point("web-01", label, roots="/")
-        r = store.add_restore_point_entries(pid, [_entry("/etc/hosts", body)])
+        r = store.add_restore_point_entries(pid, [_entry("/etc/hosts", body)], host_id=store.restore_point_owner(pid))
         for sha in r["missing"]:
             store.put_blob(sha, body)
-        store.seal_restore_point(pid)
+        store.seal_restore_point(pid, host_id=store.restore_point_owner(pid))
         ids.append(pid)
     store.delete_restore_point(ids[0])
     kept = store.restore_point_entries(ids[1])
@@ -141,10 +141,10 @@ def test_deleting_a_point_keeps_content_the_config_history_needs(store):
     body = b"also a tracked config file\n"
     store.ingest_snapshot("web-01", "web-01", [{"path": "/etc/motd", "content": body}])
     pid = store.open_restore_point("web-01", "doomed", roots="/")
-    r = store.add_restore_point_entries(pid, [_entry("/etc/motd", body)])
+    r = store.add_restore_point_entries(pid, [_entry("/etc/motd", body)], host_id=store.restore_point_owner(pid))
     for sha in r["missing"]:
         store.put_blob(sha, body)
-    store.seal_restore_point(pid)
+    store.seal_restore_point(pid, host_id=store.restore_point_owner(pid))
     store.delete_restore_point(pid)
     vers = store.list_versions("web-01", "/etc/motd")
     assert vers, "the config history lost its version"
@@ -157,10 +157,10 @@ def test_deleting_a_point_does_collect_content_nothing_else_wants(store):
     fills up, and disk space is the thing being optimised for."""
     body = b"only ever in this one point\n"
     pid = store.open_restore_point("web-01", "throwaway", roots="/")
-    r = store.add_restore_point_entries(pid, [_entry("/opt/thing", body)])
+    r = store.add_restore_point_entries(pid, [_entry("/opt/thing", body)], host_id=store.restore_point_owner(pid))
     sha = r["missing"][0]
     store.put_blob(sha, body)
-    store.seal_restore_point(pid)
+    store.seal_restore_point(pid, host_id=store.restore_point_owner(pid))
     store.delete_restore_point(pid)
     assert store.get_blob(sha) is None, "nothing references it and it is still on disk"
 
@@ -175,11 +175,11 @@ def test_identical_content_across_hosts_is_stored_once(store):
     shas = set()
     for n in range(10):
         pid = store.open_restore_point(f"web-{n:02d}", "first", roots="/")
-        r = store.add_restore_point_entries(pid, [_entry("/usr/bin/thing", body)])
+        r = store.add_restore_point_entries(pid, [_entry("/usr/bin/thing", body)], host_id=store.restore_point_owner(pid))
         for sha in r["missing"]:
             store.put_blob(sha, body)
             shas.add(sha)
-        store.seal_restore_point(pid)
+        store.seal_restore_point(pid, host_id=store.restore_point_owner(pid))
     assert store.blob_count() == 1, \
         f"{store.blob_count()} copies of one file across ten hosts"
     assert len(shas) == 1
@@ -190,16 +190,16 @@ def test_a_second_point_on_an_unchanged_host_uploads_nothing(store):
     manifest and no content at all."""
     files = [(_entry(f"/etc/f{i}", b"body %d" % i), b"body %d" % i) for i in range(20)]
     first = store.open_restore_point("web-01", "day one", roots="/")
-    r = store.add_restore_point_entries(first, [e for e, _b in files])
+    r = store.add_restore_point_entries(first, [e for e, _b in files], host_id=store.restore_point_owner(first))
     for e, body in files:
         if e["sha256"] in r["missing"]:
             store.put_blob(e["sha256"], body)
-    store.seal_restore_point(first)
+    store.seal_restore_point(first, host_id=store.restore_point_owner(first))
 
     second = store.open_restore_point("web-01", "day two", roots="/")
-    r2 = store.add_restore_point_entries(second, [e for e, _b in files])
+    r2 = store.add_restore_point_entries(second, [e for e, _b in files], host_id=store.restore_point_owner(second))
     assert r2["missing"] == [], f"it asked for content it already has: {r2['missing']}"
-    store.seal_restore_point(second)
+    store.seal_restore_point(second, host_id=store.restore_point_owner(second))
     assert store.blob_count() == 20
 
 
@@ -218,10 +218,10 @@ def test_modes_owners_symlinks_and_directories_survive(store):
         _entry("/etc/resolv.conf", kind="l", target="../run/systemd/resolve/stub-resolv.conf"),
     ]
     pid = store.open_restore_point("web-01", "modes", roots="/")
-    r = store.add_restore_point_entries(pid, entries)
+    r = store.add_restore_point_entries(pid, entries, host_id=store.restore_point_owner(pid))
     for sha in r["missing"]:
         store.put_blob(sha, body if sha == entries[0]["sha256"] else b"ELF")
-    store.seal_restore_point(pid)
+    store.seal_restore_point(pid, host_id=store.restore_point_owner(pid))
 
     got = {e["path"]: e for e in store.restore_point_entries(pid)}
     assert got["/etc/shadow"]["mode"] == 0o640
@@ -237,9 +237,9 @@ def test_a_symlink_needs_no_blob(store):
     point unsealable on any real machine."""
     pid = store.open_restore_point("web-01", "links", roots="/")
     r = store.add_restore_point_entries(
-        pid, [_entry("/etc/resolv.conf", kind="l", target="/run/x")])
+        pid, [_entry("/etc/resolv.conf", kind="l", target="/run/x")], host_id=store.restore_point_owner(pid))
     assert r["missing"] == [], r["missing"]
-    assert store.seal_restore_point(pid)["files"] == 1
+    assert store.seal_restore_point(pid, host_id=store.restore_point_owner(pid))["files"] == 1
 
 
 # ---------------------------------------------------------------------------
@@ -287,10 +287,10 @@ def test_a_symlink_carrying_a_hash_still_needs_no_content(store):
     r = store.add_restore_point_entries(pid, [{
         "path": "/etc/resolv.conf", "kind": "l", "mode": 0o777, "uid": 0, "gid": 0,
         "size": 39, "sha256": stray,
-        "target": "/run/systemd/resolve/stub-resolv.conf"}])
+        "target": "/run/systemd/resolve/stub-resolv.conf"}], host_id=store.restore_point_owner(pid))
     assert r["missing"] == [], (
         f"a symlink is being asked to supply file content: {r['missing']}")
-    assert store.seal_restore_point(pid)["files"] == 1
+    assert store.seal_restore_point(pid, host_id=store.restore_point_owner(pid))["files"] == 1
     got = store.restore_point_entries(pid)[0]
     assert got["kind"] == "l"
     assert got["target"] == "/run/systemd/resolve/stub-resolv.conf"
@@ -302,6 +302,6 @@ def test_a_directory_carrying_a_hash_still_needs_no_content(store):
     pid = store.open_restore_point("web-01", "dirs", roots="/")
     r = store.add_restore_point_entries(pid, [{
         "path": "/etc/alternatives", "kind": "d", "mode": 0o755,
-        "sha256": hashlib.sha256(b"junk").hexdigest()}])
+        "sha256": hashlib.sha256(b"junk").hexdigest()}], host_id=store.restore_point_owner(pid))
     assert r["missing"] == [], r["missing"]
-    assert store.seal_restore_point(pid)["files"] == 1
+    assert store.seal_restore_point(pid, host_id=store.restore_point_owner(pid))["files"] == 1
