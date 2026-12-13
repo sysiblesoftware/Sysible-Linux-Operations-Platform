@@ -160,8 +160,32 @@ def test_the_most_privileged_grant_wins(idp):
 # --------------------------------------------------- and the page says so
 
 def test_the_admin_page_says_what_a_scoped_grant_will_do(idp):
+    """This asserted the opposite until SLEP started honouring the scope.
+
+    It read: a scoped grant is "recorded" but "opens nothing", and every scoped
+    row in the list is labelled "not enforced". Both were true when no app was
+    told which organization a request was about. SLEP is told now, so the old
+    copy would tell an administrator that a grant which works is inert -- and
+    the fix is not to delete the warning, because it is still exactly right for
+    every other app. It has to be said per app.
+    """
     src = open(os.path.join(HERE, "app.py"), encoding="utf-8").read()
-    assert "recorded" in src and "opens nothing" in src, \
-        "the grant form must say a scoped grant is stored but has no effect yet"
+    assert "_ORG_AWARE_APPS" in src, \
+        "nothing records which apps can honour an org-scoped grant"
+    assert "slep" in src.split("_ORG_AWARE_APPS")[1][:120], \
+        "SLEP reads the organization assertion and must be in that set"
     assert "not enforced" in src, \
-        "a grant scoped to an organization must be labelled in the list"
+        "the warning must survive for the apps it is still true of"
+    # And it must be reachable only from the branch that checked the app.
+    row = src.split("# What the scope actually DOES, per row.")[1][:900]
+    assert "_ORG_AWARE_APPS" in row and "not enforced" in row, \
+        "the label is applied without asking which app the grant is for"
+
+
+def test_an_org_aware_app_is_not_told_its_grant_is_inert(idp):
+    """The row for a SLEP grant scoped to an organization carries no warning."""
+    src = open(os.path.join(HERE, "app.py"), encoding="utf-8").read()
+    row = src.split("# What the scope actually DOES, per row.")[1][:900]
+    aware = row.split('elif g["app"] in _ORG_AWARE_APPS:')[1][:160]
+    assert "not enforced" not in aware and "only" not in aware, \
+        "a grant in an app that honours the scope is still labelled as not working"

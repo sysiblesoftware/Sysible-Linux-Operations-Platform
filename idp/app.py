@@ -1424,27 +1424,56 @@ line-height:1.5;white-space:pre-wrap;word-break:break-word}
    every page and union them.
 
    One strip, generated once, with the current section marked. */
-.anav{display:flex;gap:4px;flex-wrap:wrap;align-items:center;margin:2px 0 14px;
+/* ONE SIZE FOR EVERY TAB. Sized to its own label, "Apps" was a third the width
+   of "Software &amp; services" and the strip read as a ragged sentence rather
+   than a row of tabs -- worse once it wrapped, because the second row started
+   wherever the first happened to run out. A grid of equal columns instead: they
+   wrap as before, every cell is the same width, and the widest label sets the
+   floor so none of them breaks mid-label. */
+/* The three forms on Access (grant, add organization, add group). `.gf` is on
+   all three and was NEVER DEFINED -- the note inside the first one carries an
+   inline `grid-column:1/-1`, which means nothing outside a grid, so the rule
+   was lost rather than never written. Unstyled, each <select> flowed inline
+   AFTER its own label text at its natural width. At the narrow width this page
+   used to render at there was no room beside the text, so it wrapped onto the
+   next line and looked deliberate; at the administration width it fits, and the
+   label reads as sitting on top of its own field. */
+.gf{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));
+gap:0 1rem;align-items:start;margin:.4rem 0 0}
+.gf label{display:block;margin:.9em 0 0}
+.gf select,.gf input:not([type]),.gf input[type=text]{display:block;width:100%;
+margin-top:.3rem}
+.gf>p{grid-column:1/-1}
+.gf button{grid-column:1/-1;justify-self:start;width:auto;padding:10px 22px;
+margin-top:1.1em}
+.anav{display:grid;grid-template-columns:repeat(auto-fit,minmax(158px,1fr));
+gap:4px;align-items:stretch;margin:2px 0 14px;
 padding-bottom:0;border-bottom:1px solid var(--line)}
-.anav a{display:inline-flex;align-items:center;gap:7px;padding:8px 13px;font-size:13.5px;
-color:var(--muted);border:1px solid transparent;border-bottom:0;
+.anav a{display:inline-flex;align-items:center;justify-content:center;gap:7px;
+padding:8px 13px;font-size:13.5px;text-align:center;
+color:var(--muted);border:1px solid transparent;
 border-radius:9px 9px 0 0;position:relative;top:1px}
 .anav a:hover{color:var(--text);background:var(--panel2)}
 /* The current section, and the only one that is not a link. */
+/* Colour only. This used to add a bottom border the other tabs did not have,
+   making the current tab 1px taller -- and with the tabs in a grid, that px went
+   to every tab sharing its row. Every tab now carries all four borders and the
+   current one just colours them. */
 .anav a[aria-current=page]{color:var(--text);font-weight:600;background:var(--panel2);
-border-color:var(--line);border-bottom:1px solid var(--panel2)}
+border-color:var(--line);border-bottom-color:var(--panel2)}
 /* The count of products behind, ON the tab it leads to — it used to float in
    the link run as a separate pill pointing at the same place. */
 .anav .n{background:#e0a83a;color:#0d1117;border-radius:9px;padding:0 6px;
 font-size:11px;font-weight:700;line-height:17px}
 .anav .n[hidden]{display:none}
-/* Links that LEAVE Administration, kept out of the section tabs so the strip
-   is four places you can be rather than six things that are blue. */
-.anav .away{margin-left:auto;display:flex;gap:2px}
-.anav .away a{font-size:12.5px;color:var(--faint)}
-@media(max-width:560px){
-  .anav .away{margin-left:0;width:100%;border-top:1px solid var(--line);margin-top:2px}
-}
+/* Links that LEAVE Administration. They are still not sections you can BE on,
+   and that is carried by colour -- but they are the same box as everything else
+   in the strip, because a row of tabs with one odd-sized item in it looks like a
+   mistake. display:contents puts the link itself in the grid, so it takes a
+   column like the rest instead of being pushed to the end at its own width. */
+.anav .away{display:contents}
+.anav .away a{color:var(--faint)}
+.anav .away a:hover{color:var(--accent2)}
 /* Configuration is eight tables and about three thousand pixels tall. There
    was no way to reach any one of them except scrolling past the others, and no
    way to see from the top what the page even contained. */
@@ -1527,6 +1556,14 @@ window.pushToast=function(msg,opts){
   if(opts.ttl!==0)setTimeout(function(){el.remove();},opts.ttl||9000);
 };
 """
+
+
+# Apps that are TOLD which organization a request is about, and so can honour a
+# grant scoped to one. The gateway stamps membership (X-Sysible-Orgs) for every
+# app; this is the set that reads it. Anywhere else an org-scoped grant still
+# resolves to nothing, which is why the grants list says so per row rather than
+# labelling every scoped grant "not enforced" as it did when none of them were.
+_ORG_AWARE_APPS = {"slep"}
 
 
 # Administration's four sections, in one place. Each page used to name the
@@ -1906,9 +1943,10 @@ def _no_access_page(user: sqlite3.Row, want: str, tok: str) -> Response:
         # while the table is full of them sends them to grant a role the account
         # already has, which is the one answer that cannot help.
         have = ("<p class=sub>This account's roles are all granted <b>within one "
-                "organization</b>. No app can limit access to a single organization "
-                "yet, so a grant scoped to one does not open any app &mdash; it has "
-                "to be granted across every organization to take effect.</p>")
+                "organization</b>, and this app does not take an organization into "
+                "account &mdash; so it asks for a role across every organization and "
+                "finds none. Grant one that is not scoped to an organization, or "
+                "reach an app that honours the scope, such as SLEP.</p>")
     else:
         have = ("<p class=sub>This account holds no role in any app yet. That is what a "
                 "new account looks like until an administrator grants it one.</p>")
@@ -2794,11 +2832,20 @@ def _access_page(sess: sqlite3.Row, msg: str = "", kind: str = "ok", csrf: str =
     # ---- grants ----------------------------------------------------------
     grows = ""
     for g in grants:
-        # A grant made before organization scoping was refused still sits in the
-        # table resolving to nothing. Say so where it is, rather than leaving an
-        # administrator to deduce it from someone being unable to sign in.
-        where = ((escape(g["org_name"]) + " <span class=pill>not enforced</span>")
-                 if g["org_name"] else "<i>every organization</i>")
+        # What the scope actually DOES, per row. A blanket "not enforced" was
+        # right when no app read the organization dimension; SLEP does now, so
+        # the same label on a SLEP grant would be telling an administrator their
+        # working grant is inert. The app is on the row, so say which case it is.
+        if not g["org_name"]:
+            where = "<i>every organization</i>"
+        elif g["app"] in _ORG_AWARE_APPS:
+            where = escape(g["org_name"])
+        elif g["app"] == ANY_APP:
+            where = (escape(g["org_name"])
+                     + " <span class=pill>in %s only</span>"
+                     % escape(", ".join(sorted(_app_label(a) for a in _ORG_AWARE_APPS))))
+        else:
+            where = escape(g["org_name"]) + " <span class=pill>not enforced</span>"
         what = "<i>every app</i>" if g["app"] == ANY_APP else escape(_app_label(g["app"]))
         grows += ("<tr><td>%s <span class=pill>%s</span></td><td>%s</td><td>%s</td>"
                   "<td>%s</td><td><form method=post action='/admin/access/grants/%d/revoke'>"
@@ -2823,10 +2870,11 @@ def _access_page(sess: sqlite3.Row, msg: str = "", kind: str = "ok", csrf: str =
         f"<label>Who<select name=subject required>{subj_opts}</select></label>"
         f"<label>App<select name=app>{app_opts}</select></label>"
         f"<label>Organization<select name=org_id>{org_opts}</select></label>"
-        f"<p class=sub style='grid-column:1/-1;margin:.2rem 0 0'>No app can limit "
-        f"access to a single organization yet, so a grant scoped to one is recorded "
-        f"but opens nothing. Use &ldquo;every organization&rdquo; to give access "
-        f"today.</p>"
+        f"<p class=sub style='grid-column:1/-1;margin:.2rem 0 0'>A grant scoped to "
+        f"one organization takes effect in apps that are told which organization a "
+        f"request is about &mdash; SLEP is. Apps that are not still read the "
+        f"account&rsquo;s org-wide grants only, so scoping a grant there narrows it "
+        f"to nothing. Use &ldquo;every organization&rdquo; if you are unsure.</p>"
         f"<label>Role<select name=role>{opts(list(ROLES), labels=ROLE_LABELS)}</select></label>"
         "<button type=submit>Grant</button></form>")
 
@@ -2862,6 +2910,11 @@ def _access_page(sess: sqlite3.Row, msg: str = "", kind: str = "ok", csrf: str =
         rrows = "<tr><td colspan=3 class=sub>No groups yet.</td></tr>"
 
     banner = f"<p class='msg {escape(kind)}'>{escape(msg)}</p>" if msg else ""
+    # xl, like every other /admin tab. Access had neither wide nor xl and TLS had
+    # wide, so the strip -- ONE control -- was three different widths depending on
+    # which tab you were on, and the same control appeared to move and resize as
+    # you crossed the row. _page's own docstring already says every /admin tab
+    # uses xl; these two were added later and did not.
     return _page("Administration · Access",
         "<div class=top><h1>Administration &middot; Access</h1>"
         f"<span class=pill>{escape(sess['username'])} &middot; platform admin</span></div>"
@@ -2889,7 +2942,7 @@ def _access_page(sess: sqlite3.Row, msg: str = "", kind: str = "ok", csrf: str =
           "<label>Name<input name=name required maxlength=64></label>"
           "<button type=submit>Add group</button></form>"
         + "<table class=rep><tr><th>Group</th><th>Members</th><th></th></tr>"
-        + rrows + "</table></section>")
+        + rrows + "</table></section>", xl=True)
 
 
 def _access_guard(request: Request, csrf: str):
@@ -4738,7 +4791,7 @@ def _tls_page(sess, msg: str = "", kind: str = "err", csrf: str = "") -> str:
         "<button type=submit>Install and restart the gateway</button></form></fieldset>"
         + remove
     )
-    return _page("TLS · SLOP", body, wide=True)
+    return _page("TLS · SLOP", body, xl=True)   # see the note on Access: one width
 
 
 def _tls_restart(sess) -> str:
