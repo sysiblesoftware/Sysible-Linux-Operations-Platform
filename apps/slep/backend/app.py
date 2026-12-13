@@ -356,7 +356,8 @@ def _ensure_sso_account(user: str, role: str) -> None:
     """Give a gateway-asserted identity a local row and a home org, once.
 
     SLOP owns identity, but SLEP's tenancy is keyed on a username that exists
-    HERE: _visible_org_ids calls db.orgs_for_user, the org-member route refuses a
+    HERE: the local fallback in _org_roles_for_caller reads db.orgs_for_user,
+    the org-member route refuses a
     username with no `admins` row ("No such user."), and the console's member
     picker is filled from GET /users. With nothing provisioned, an SSO operator
     or auditor signed in successfully and found every list empty, with no way for
@@ -460,27 +461,55 @@ def _is_system_admin(role: str) -> bool:
     return role == "superuser"
 
 
+def _org_roles_for_caller(request: Request):
+    """{org id: role} for the caller -- every org at 'admin' for a system admin.
+
+    THE ONE PLACE any route may learn this. The console's org list and the
+    guard that admits a request must come from the same answer, or the console
+    offers an organization that every route inside it then refuses: /me and
+    /organizations once read the local tables directly while the guards read
+    the assertion, and a user asserted out of an org still saw it listed, with
+    a role, from a team row nothing honoured any more.
+    """
+    s = _session_or_401(request)
+    if _is_system_admin(s["role"]):
+        return {o["id"]: "admin" for o in db.list_orgs()}
+    asserted = _asserted_org_roles(request)
+    if asserted is not None:
+        return dict(asserted)
+    local = {}
+    for oid in db.orgs_for_user(s["user"]):
+        role = db.effective_org_role(s["user"], oid)
+        if role:
+            local[oid] = role
+    return local
+
+
 def _visible_org_ids(request: Request):
-    """Org ids the caller may see, or None for a system admin (meaning all)."""
+    """Org ids the caller may see, or None for a system admin (meaning all).
+
+    None is 'unscoped', which is not the same as the empty list: see list_runs.
+    """
     s = _session_or_401(request)
     if _is_system_admin(s["role"]):
         return None
-    asserted = _asserted_org_roles(request)
-    if asserted is not None:
-        return sorted(asserted)
-    return db.orgs_for_user(s["user"])
+    return sorted(_org_roles_for_caller(request))
 
 
 def _effective_org_role(request: Request, org_id: int):
-    """The caller's effective role in an org: 'admin' for a system admin,
-    otherwise their combined membership/team role, or None if no access."""
-    s = _session_or_401(request)
-    if _is_system_admin(s["role"]):
-        return "admin"
-    asserted = _asserted_org_roles(request)
-    if asserted is not None:
-        return asserted.get(org_id)
-    return db.effective_org_role(s["user"], org_id)
+    """The caller's effective role in an org, or None if they have no access."""
+    return _org_roles_for_caller(request).get(org_id)
+
+
+def _tenancy_source(request: Request) -> str:
+    """'slop' when the gateway asserted this caller's organizations, 'local'
+    when SLEP fell back to its own org members and teams.
+
+    The console has to say which, because under 'slop' the members and teams
+    tables are not consulted: an administrator who adds someone to a team and
+    is told nothing would watch the grant do nothing at all.
+    """
+    return "local" if _asserted_org_roles(request) is None else "slop"
 
 
 def _require_org(request: Request, org_id, min_role: str = "operator") -> str:
@@ -821,16 +850,14 @@ def logout(request: Request):
 def me(request: Request):
     s = _session_or_401(request)
     sysadmin = _is_system_admin(s["role"])
-    if sysadmin:
-        orgs = [{**o, "role": "admin"} for o in db.list_orgs()]
-    else:
-        orgs = []
-        for oid in db.orgs_for_user(s["user"]):
-            o = db.get_org(oid)
-            if o:
-                orgs.append({**o, "role": db.effective_org_role(s["user"], oid)})
+    mine = _org_roles_for_caller(request)
+    orgs = []
+    for o in db.list_orgs():
+        if o["id"] in mine:
+            orgs.append({**o, "role": mine[o["id"]]})
     return {"username": s["user"], "role": s.get("role", "operator"),
-            "system_admin": sysadmin, "organizations": orgs}
+            "system_admin": sysadmin, "organizations": orgs,
+            "tenancy": _tenancy_source(request)}
 
 
 # ---------------------------------------------------------------- Organizations
@@ -843,16 +870,12 @@ def _valid_org_role(r: str) -> str:
 @app.get("/organizations")
 def organizations(request: Request):
     """Orgs the caller can see (all for a system admin), each with their role."""
-    s = _session_or_401(request)
-    sysadmin = _is_system_admin(s["role"])
+    mine = _org_roles_for_caller(request)
     out = []
     for o in db.list_orgs():
-        if sysadmin:
-            role = "admin"
-        else:
-            role = db.effective_org_role(s["user"], o["id"])
-            if not role:
-                continue
+        role = mine.get(o["id"])
+        if not role:
+            continue
         out.append({**o, "role": role,
                     "members": len(db.list_org_members(o["id"])),
                     "teams": len(db.list_teams(o["id"]))})
