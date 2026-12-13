@@ -69,6 +69,7 @@
 			# 1) A client must never be able to assert its own identity.
 			request_header -X-Sysible-User
 			request_header -X-Sysible-Role
+			request_header -X-Sysible-Orgs
 			request_header -X-Sysible-Auth
 			# A client must not be able to claim which app it is asking about: the
 			# IdP decides the role per app, so asserting "I am asking about
@@ -82,7 +83,7 @@
 			#    copy the asserted identity onto the upstream request.
 			forward_auth {$SLOP_IDP_UPSTREAM:idp:8080} {
 				uri /auth/verify
-				copy_headers X-Sysible-User X-Sysible-Role
+				copy_headers X-Sysible-User X-Sysible-Role X-Sysible-Orgs
 				# WHICH APP is being asked about. A role is granted per app, so the
 				# IdP cannot answer "may this person in?" without it. {args[0]} is the
 				# mount prefix ("/controller") and the IdP strips the leading slash.
@@ -179,6 +180,7 @@
 		route {
 			request_header -X-Sysible-User
 			request_header -X-Sysible-Role
+			request_header -X-Sysible-Orgs
 			request_header -X-Sysible-Auth
 			# A client must not be able to claim which app it is asking about: the
 			# IdP decides the role per app, so asserting "I am asking about
@@ -186,7 +188,7 @@
 			request_header -X-Sysible-App
 			forward_auth {$SLOP_IDP_UPSTREAM:idp:8080} {
 				uri /auth/verify
-				copy_headers X-Sysible-User X-Sysible-Role
+				copy_headers X-Sysible-User X-Sysible-Role X-Sysible-Orgs
 				# WHICH APP is being asked about. A role is granted per app, so the
 				# IdP cannot answer "may this person in?" without it. {args[0]} is the
 				# mount prefix ("/controller") and the IdP strips the leading slash.
@@ -464,6 +466,7 @@ sysible.slop {
 		route {
 			request_header -X-Sysible-User
 			request_header -X-Sysible-Role
+			request_header -X-Sysible-Orgs
 			request_header -X-Sysible-Auth
 			# A client must not be able to claim which app it is asking about: the
 			# IdP decides the role per app, so asserting "I am asking about

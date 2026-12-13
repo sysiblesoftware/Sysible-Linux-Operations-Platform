@@ -17,6 +17,7 @@ import hashlib
 import json
 import os
 import re
+from urllib.parse import unquote
 import secrets
 import subprocess
 import sys
@@ -266,7 +267,84 @@ def _gateway_identity(request: Request) -> dict | None:
     if not user:
         return None
     role = _GATEWAY_ROLE_MAP.get((request.headers.get("x-sysible-role") or "").strip().lower(), "viewer")
-    return {"user": user, "role": role}
+    return {"user": user, "role": role,
+            "orgs": _decode_org_roles(request.headers.get("x-sysible-orgs"))}
+
+
+# SLOP IS THE AUTHORITY ON WHO IS IN WHICH ORGANIZATION.
+#
+# SLEP grew its own organizations, teams and team_members, and SLOP's IdP grew
+# organizations, groups and org-scoped grants, and the two never met: SLEP asked
+# its own tables, and the IdP's org dimension was computed nowhere and carried
+# nowhere (a grant scoped to an organization resolved to no access at all). Two
+# models of the same thing, one of them inert.
+#
+# /auth/verify now answers "which organizations, at what role" for this app, and
+# the gateway stamps it beside the identity -- same assertion, same shared
+# secret, no second round trip and no second trust boundary. SLEP matches those
+# names to its OWN organizations and keeps its own ids, so no project, run,
+# inventory, credential, template or schedule row is renumbered.
+#
+# THREE STATES, and conflating any two of them breaks something:
+#
+#   header absent   nothing asserted -- a standalone SLEP, or a gateway not yet
+#                   carrying it. Fall back to teams, or a partial upgrade locks
+#                   every tenant out of their own projects.
+#   header "-"      asserted, and the answer is none. Honour it: this user holds
+#                   no org-bearing grant and must not inherit one from a stale
+#                   local team row.
+#   header pairs    asserted membership. Authoritative.
+_ORGS_NONE = "-"
+
+
+def _decode_org_roles(raw):
+    """{org name: SLOP role} from the stamped header, or None when none was sent.
+
+    None is "nothing asserted"; {} is "asserted, and the answer is none". A
+    malformed pair is dropped rather than failing the request -- the identity
+    itself is already proven, and refusing a whole session over one unparsable
+    name would turn a cosmetic fault into an outage."""
+    if raw is None:
+        return None
+    raw = raw.strip()
+    if not raw:
+        return None
+    if raw == _ORGS_NONE:
+        return {}
+    out = {}
+    for pair in raw.split(","):
+        name, sep, role = pair.partition("=")
+        if not sep:
+            continue
+        try:
+            name, role = unquote(name.strip()), unquote(role.strip()).lower()
+        except Exception:  # noqa: BLE001
+            continue
+        if name and role in _SLOP_ORG_ROLE:
+            out[name] = role
+    return out
+
+
+# A SLOP role, as the IdP spells it, to the org role SLEP enforces. The chain
+# already existed in two halves (_GATEWAY_ROLE_MAP then _SSO_ORG_ROLE); this is
+# the two composed, written down once so they cannot drift.
+_SLOP_ORG_ROLE = {"superuser": "admin", "operator": "operator", "auditor": "viewer"}
+
+
+def _asserted_org_roles(request: Request):
+    """{SLEP org id: org role} from the gateway's assertion, or None when it
+    asserted nothing. Names the gateway sends that this SLEP does not have are
+    ignored -- a tenant that exists in SLOP and not here grants nothing here."""
+    ident = _gateway_identity(request)
+    if not ident or ident.get("orgs") is None:
+        return None
+    by_name = {str(o["name"]): o["id"] for o in db.list_orgs()}
+    out = {}
+    for name, slop_role in (ident["orgs"] or {}).items():
+        oid = by_name.get(name)
+        if oid is not None:
+            out[oid] = _SLOP_ORG_ROLE[slop_role]
+    return out
 
 
 # SLEP's own tiers → the org role a provisioned SSO user gets in the Default org.
@@ -387,6 +465,9 @@ def _visible_org_ids(request: Request):
     s = _session_or_401(request)
     if _is_system_admin(s["role"]):
         return None
+    asserted = _asserted_org_roles(request)
+    if asserted is not None:
+        return sorted(asserted)
     return db.orgs_for_user(s["user"])
 
 
@@ -396,6 +477,9 @@ def _effective_org_role(request: Request, org_id: int):
     s = _session_or_401(request)
     if _is_system_admin(s["role"]):
         return "admin"
+    asserted = _asserted_org_roles(request)
+    if asserted is not None:
+        return asserted.get(org_id)
     return db.effective_org_role(s["user"], org_id)
 
 

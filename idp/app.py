@@ -40,7 +40,7 @@ import secrets
 import sqlite3
 import time
 from html import escape
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import quote, urlencode, urlsplit
 
 from fastapi import FastAPI, Form, Request, Response
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
@@ -265,6 +265,77 @@ def effective_role(username: str, app: str, org_id: int | None = None) -> str | 
     if not ranked:
         return None
     return max(ranked, key=lambda r: _ROLE_RANK[r])
+
+
+def org_roles(username: str, app: str) -> dict:
+    """{organization name: role} for `username` in `app` — the thing an app needs
+    to scope a request to a tenant, which until now nothing could ask for.
+
+    The grant model has always had an org dimension and nothing consumed it:
+    /auth/verify asked effective_role(username, app) with no organization, so a
+    grant scoped to one resolved to nothing and the administrator who made it had
+    silently removed access instead of narrowing it. This is the other half.
+
+    Two kinds of grant, and the difference is the whole point:
+
+      * org_id NULL -- "this role in EVERY organization". It appears here against
+        every org that exists, because that is what it means; an app must not
+        read "operator everywhere" as narrower than "operator in one place".
+      * org_id N    -- that role in that organization alone.
+
+    Most privileged wins per organization, and a grant reaches a user directly or
+    through a group, exactly as effective_role resolves it. Names, not ids: the
+    app matches them to its own organizations, and an id would make two databases
+    agree on numbering, which they never will.
+    """
+    if app != ANY_APP and app not in APPS:
+        return {}
+    with _db() as c:
+        rows = c.execute(
+            """SELECT g.role AS role, g.org_id AS org_id, o.name AS org_name
+                 FROM grants g LEFT JOIN organizations o ON o.id = g.org_id
+                WHERE g.app IN (?, ?)
+                  AND ( (g.subject_kind='user'  AND g.subject = ?)
+                     OR (g.subject_kind='group' AND g.subject IN (
+                            SELECT ug.name FROM user_groups ug
+                              JOIN group_members gm ON gm.group_id = ug.id
+                             WHERE gm.username = ?)) )""",
+            (app, ANY_APP, username, username)).fetchall()
+        every = [r["name"] for r in c.execute("SELECT name FROM organizations")]
+    out: dict[str, str] = {}
+
+    def _offer(name, role):
+        if role not in ROLES or not name:
+            return
+        if name not in out or _ROLE_RANK[role] > _ROLE_RANK[out[name]]:
+            out[name] = role
+
+    for r in rows:
+        if r["org_id"] is None:
+            for name in every:
+                _offer(name, r["role"])
+        else:
+            _offer(r["org_name"], r["role"])
+    return out
+
+
+# The header the gateway stamps so an app can scope a request to a tenant.
+# `name=role` pairs, comma separated, each NAME percent-encoded -- an
+# organization is named by a human and may hold a comma, an equals sign or a
+# character outside ASCII, none of which a header value may carry raw.
+# "asserted, and the answer is none" must not look like "nothing asserted at
+# all": the first means the user holds no org-bearing grant, the second means an
+# older gateway that cannot answer, and an app has to fall back on one and not
+# the other. An empty header value is exactly what a proxy is entitled to drop,
+# so none is spelled with a sentinel that survives the trip.
+NO_ORGS = "-"
+
+
+def encode_org_roles(mapping: dict) -> str:
+    if not mapping:
+        return NO_ORGS
+    return ",".join(f"{quote(str(k), safe='')}={quote(str(v), safe='')}"
+                    for k, v in sorted(mapping.items()))
 
 
 def migrate_rbac() -> None:
@@ -1724,11 +1795,19 @@ def auth_verify(request: Request) -> Response:
             # renders the no-access page rather than bouncing straight back here,
             # or the browser would loop between the two forever.
             return Response(status_code=403, headers={"Cache-Control": "no-store"})
+    # WHICH TENANTS, as well as which role. An app that scopes a request to an
+    # organization had no way to ask: the grant model's org dimension was
+    # computed nowhere and carried nowhere. Stamped as a header beside the
+    # identity, so an app reads it from the same assertion, proven by the same
+    # shared secret, with no second round trip and no second trust boundary.
+    # Empty when the user holds no org-bearing grant, and absent apps get {}.
+    orgs = encode_org_roles(org_roles(user["username"], app)) if app else ""
     return Response(
         status_code=204,
         headers={
             "X-Sysible-User": user["username"],
             "X-Sysible-Role": role,
+            "X-Sysible-Orgs": orgs,
             "Cache-Control": "no-store",
         },
     )
