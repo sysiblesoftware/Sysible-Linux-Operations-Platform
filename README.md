@@ -4,6 +4,8 @@
 **Controller** (fleet management), the **Engineering Platform / SLEP** (infra
 automation), and **Connect** (browser terminals) — behind a single origin, a
 single TLS story, and a branded portal, without changing the apps themselves.
+
+> **Something not working?** [Troubleshooting](docs/TROUBLESHOOTING.md) — keyed on the message you actually saw, per product.
 Everything is addressed by **path** (`/controller` `/slep` `/connect`), so SLOP
 is reachable by the server's **raw IP** — no subdomains, no DNS, no `/etc/hosts`.
 
