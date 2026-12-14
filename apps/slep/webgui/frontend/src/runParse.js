@@ -159,5 +159,9 @@ export function parseRun(engine, text) {
   // The pipeline's auto-inventory pseudo-step has no host/task model — its viz
   // reads the summary straight from the log, so hand back the raw text.
   if (engine === 'inventory') return { raw: text || '' }
+  // Same for 'decom': it removes Controller records, so there is no host/task
+  // model to build. Without this it fell through to parseAnsible and the run
+  // was drawn as an Ansible play with no tasks in it.
+  if (engine === 'decom') return { raw: text || '' }
   return parseAnsible(text)
 }

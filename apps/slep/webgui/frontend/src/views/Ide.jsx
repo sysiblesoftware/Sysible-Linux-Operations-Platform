@@ -1412,7 +1412,7 @@ export function PipelineModal({ project, currentFile, initialSteps, initialName,
     kind: st.kind, target: st.target,
     inventory_id: (st.kind === 'terraform' || isPseudo(st.kind)) ? null : (st.inventory_id ? Number(st.inventory_id) : null),
     credential_id: isPseudo(st.kind) ? null : (st.credential_id ? Number(st.credential_id) : null),
-    controller_id: st.kind === 'enroll' ? (st.controller_id ? Number(st.controller_id) : null) : null,
+    controller_id: (st.kind === 'enroll' || st.kind === 'decom') ? (st.controller_id ? Number(st.controller_id) : null) : null,
     environment: st.kind === 'enroll' ? (st.environment || '') : '',
     tool: st.kind === 'terraform' ? st.tool : '',
     extra_vars: stepVars(st),
@@ -1445,7 +1445,7 @@ export function PipelineModal({ project, currentFile, initialSteps, initialName,
   // enroll step to the only/first Controller so a single-Controller setup needs no pick.
   useEffect(() => { api('controllers').then((d) => {
     const cs = d.controllers || []; setControllers(cs)
-    if (cs[0]) setSteps((s) => s.map((st) => st.kind === 'enroll'
+    if (cs[0]) setSteps((s) => s.map((st) => (st.kind === 'enroll' || st.kind === 'decom')
       ? { ...st, controller_id: st.controller_id || String(cs[0].id) } : st))
     // Prefetch environments for any enroll step's controller so its picker is ready.
     for (const st of steps) if (st.kind === 'enroll') loadEnvs(st.controller_id || (cs[0] && String(cs[0].id)))
@@ -1505,7 +1505,7 @@ export function PipelineModal({ project, currentFile, initialSteps, initialName,
   const invFromStep = (i) => steps.slice(0, i).some((st) => st.kind === 'inventory')
   const del = (i) => setSteps((s) => (s.length > 1 ? s.filter((_, j) => j !== i) : s))
   const move = (i, d) => setSteps((s) => { const a = [...s]; const j = i + d; if (j < 0 || j >= a.length) return a;[a[i], a[j]] = [a[j], a[i]]; return a })
-  const defTarget = (k) => (k === 'terraform' ? 'apply' : k === 'inventory' ? 'from VMs' : k === 'enroll' ? '→ Controller' : 'site.yml')
+  const defTarget = (k) => (k === 'terraform' ? 'apply' : k === 'inventory' ? 'from VMs' : k === 'enroll' ? '→ Controller' : k === 'decom' ? '← Controller' : 'site.yml')
 
   return (
     <Modal title="Run pipeline" onClose={onClose} wide>
@@ -1542,6 +1542,7 @@ export function PipelineModal({ project, currentFile, initialSteps, initialName,
             <option value="terraform">Terraform</option>
             <option value="inventory">Inventory (from VMs)</option>
             <option value="enroll">Enroll → Controller</option>
+            <option value="decom">Decom ← Controller</option>
           </select>
           {st.kind === 'inventory'
             ? <span className="muted" style={{ flex: 1, fontSize: 12.5 }}>Reads the applied VMs into this project’s inventory, then points the Ansible steps below at it.</span>
@@ -1563,6 +1564,21 @@ export function PipelineModal({ project, currentFile, initialSteps, initialName,
                 </select>
                 <span className="muted" style={{ width: 130, fontSize: 11 }}>
                   Self-enrolls each VM into this Controller environment. Place after Apply.
+                </span>
+              </>)
+            : st.kind === 'decom'
+            ? (<>
+                <select value={st.controller_id || ''}
+                        onChange={(e) => upd(i, { controller_id: e.target.value })}
+                        title="Controller to remove this project's machines from"
+                        style={{ flex: '1 1 auto', minWidth: 0 }}>
+                  {controllers.length === 0 && <option value="">(no connected Controller — connect one first)</option>}
+                  {controllers.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
+                </select>
+                <span className="muted" style={{ width: 280, fontSize: 11 }}>
+                  Removes this project’s machines from the Controller. Place it
+                  <b> before</b> Destroy — after one the inventory is already empty, and
+                  the destroy has disenrolled what it removed.
                 </span>
               </>)
             : (<>

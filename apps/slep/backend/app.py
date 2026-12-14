@@ -2881,9 +2881,9 @@ def _dispatch_run(project, kind, target, inventory_id, credential_id, extra_vars
 # runner of its own — the worker reads the just-applied VMs into the project's
 # inventory and points the following Ansible steps at it.
 # The pseudo-steps have no engine runner: "inventory" reads applied VMs into the
-# project inventory; "enroll" registers them into the project's Controller. Neither
-# needs a target.
-_PSEUDO_STEPS = ("inventory", "enroll")
+# project inventory; "enroll" registers them into the project's Controller;
+# "decom" takes them back out of it. None of them needs a target.
+_PSEUDO_STEPS = ("inventory", "enroll", "decom")
 
 
 def _step_targets(step, kind) -> list:
@@ -3179,7 +3179,8 @@ def _dispatch_pipeline(project, steps, actor, stop_on_failure=True):
         for one in _step_targets(s, kind):
             _assert_runnable_playbook(project, kind, one)
             target = one or (
-                "from VMs" if kind == "inventory" else "→ Controller" if kind == "enroll" else "")
+                "from VMs" if kind == "inventory" else "→ Controller" if kind == "enroll"
+                else "← Controller" if kind == "decom" else "")
             plan.append(({**s, "target": one}, kind, target))
 
     # ...and only now the rows, every one of which will be executed.
@@ -3202,7 +3203,9 @@ def _dispatch_pipeline(project, steps, actor, stop_on_failure=True):
         if kind == "terraform" and s.get("tool"):
             terraform_runner.stash_tool(rid, str(s["tool"]))
         # Carry the enroll step's chosen Controller + environment (if any) to the worker.
-        _cid = s.get("controller_id") if kind == "enroll" else None
+        # decom picks a Controller the same way enroll does; it has no
+        # environment, because it is removing a record rather than placing one.
+        _cid = s.get("controller_id") if kind in ("enroll", "decom") else None
         _env = s.get("environment") if kind == "enroll" else None
         prepared.append((rid, kind, _cid, _env))
 
@@ -3245,6 +3248,8 @@ def _dispatch_pipeline(project, steps, actor, stop_on_failure=True):
                             db.set_run_inventory(rid2, iid)
             elif kind == "enroll":
                 _run_enroll_step(rid, project, actor, controller_id=cid, environment=env)
+            elif kind == "decom":
+                _run_decom_step(rid, project, actor, controller_id=cid)
             else:
                 _runner_for(kind)(rid)    # blocking — runs to completion
             r = db.get_run(rid)
@@ -3343,6 +3348,81 @@ def _run_enroll_step(run_id: int, project, actor: str, controller_id=None, envir
         db.set_run_status(run_id, "success" if ok else "failed",
                           exit_code=0 if ok else 1, finished=int(time.time()))
         return ok
+
+
+def _run_decom_step(run_id: int, project, actor: str, controller_id=None) -> bool:
+    """The 'decom' pseudo-step: take this project's machines OUT of a Controller.
+
+    The counterpart to 'enroll', and asked for because the automatic half cannot
+    reach every case. A destroy already disenrols what it destroyed, read out of
+    terraform state -- this is for the rest:
+
+      * machines destroyed OUTSIDE SLEP (virsh, a terraform run from somebody's
+        own shell), which nothing in a SLEP run ever sees;
+      * decommissioning without tearing anything down -- handing the machines
+        to another team, or retiring the Controller rather than the hosts;
+      * doing it deliberately and IN ORDER, as a step you can see in the
+        pipeline, rather than as a side effect of a destroy succeeding.
+
+    ORDER MATTERS, and the log says so rather than leaving it to be deduced: put
+    this BEFORE the destroy. A decom after a successful destroy finds nothing,
+    because the destroy empties the project's inventory -- and it has already
+    disenrolled what it removed, so there is nothing left for this to do either.
+
+    Removes only machines THIS project recorded, by name, exactly as the
+    automatic path does -- deleting a Controller record is destructive and
+    outward-facing, so the rule stays "a name this project built, or nothing".
+
+    A step that removes nothing because there was nothing to remove is a
+    SUCCESS: a pipeline that ends in decom must not go red for being run twice,
+    or for being run on a project whose machines were already gone.
+    """
+    log_path = db.run_log_path(run_id)
+    db.set_run_status(run_id, "running", started=int(time.time()))
+    with log_path.open("w", buffering=1) as log:
+        def emit(m):
+            log.write(m if m.endswith("\n") else m + "\n")
+
+        emit(f"== SLEP run #{run_id} · project '{project['name']}' · "
+             f"decommission: remove this project's machines from the Controller ==")
+        try:
+            hosts = _infra_inventory_hosts(project["id"])
+        except Exception as e:  # noqa: BLE001
+            emit(f"!! Could not read this project's inventory: {e}")
+            db.set_run_status(run_id, "failed", exit_code=2, finished=int(time.time()))
+            return False
+        names = [h.get("name") for h in hosts if h.get("name")]
+        if not names:
+            emit("Nothing recorded for this project — no machines to decommission.")
+            emit("   If a destroy ran earlier in this sequence it has already emptied the "
+                 "inventory AND disenrolled what it destroyed, so there is nothing left "
+                 "here to do. To decommission deliberately, put this step BEFORE the "
+                 "destroy.")
+            emit("\n== finished: exit code 0 ==")
+            db.set_run_status(run_id, "success", exit_code=0, finished=int(time.time()))
+            return True
+
+        emit(f"{len(names)} machine(s) recorded by this project:")
+        for n in names:
+            emit(f"  · {n}")
+        try:
+            gone = _disenroll_infra_hosts(project["id"], names, emit=emit,
+                                          controller_id=controller_id)
+        except Exception as e:  # noqa: BLE001 -- never raise out of a pipeline step
+            emit(f"!! {e}")
+            db.set_run_status(run_id, "failed", exit_code=2, finished=int(time.time()))
+            return False
+
+        emit(f"\nRemoved {gone} of {len(names)} from the Controller.")
+        if gone < len(names):
+            emit("   The rest were not enrolled there, or are not agent-managed hosts. "
+                 "An SSH-managed host is not SLEP's to delete, and is left alone.")
+        db.log_audit("infra_decommissioned", actor,
+                     f"{gone}/{len(names)} removed from the Controller "
+                     f"on {project['name']} (pipeline)")
+        emit("\n== finished: exit code 0 ==")
+        db.set_run_status(run_id, "success", exit_code=0, finished=int(time.time()))
+        return True
 
 
 @app.post("/pipelines/run")
@@ -7170,7 +7250,7 @@ def _fetch_agent_bundle_tofu(ctrl: dict, environment: str = "") -> bytes:
         ctrl["base_url"], ctrl["api_key"], environment=environment, cert_pem=c))
 
 
-def _disenroll_infra_hosts(project_id: int, names, emit=None) -> int:
+def _disenroll_infra_hosts(project_id: int, names, emit=None, controller_id=None) -> int:
     """Remove this project's destroyed VMs from the Controller. Returns the count.
 
     WHY THIS EXISTS. A destroyed VM cannot disenroll itself: disenroll_agent.sh
@@ -7195,7 +7275,7 @@ def _disenroll_infra_hosts(project_id: int, names, emit=None) -> int:
     if not want:
         return 0
     try:
-        meta, ctrl = _resolve_enroll_controller(project_id)
+        meta, ctrl = _resolve_enroll_controller(project_id, controller_id)
     except Exception as e:  # noqa: BLE001 -- no Controller configured is not an error here
         say(f"-- SLEP: not removing the destroyed VM(s) from a Controller — none resolved ({e}).")
         return 0

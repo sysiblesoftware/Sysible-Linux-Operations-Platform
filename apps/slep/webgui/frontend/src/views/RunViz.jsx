@@ -39,6 +39,7 @@ export default function RunViz({ engine, model, seedHosts, status, text }) {
   if (engine === 'terraform') return <TerraformViz model={model} />
   if (engine === 'inventory') return <InventoryViz model={model} />
   if (engine === 'enroll') return <EnrollViz model={model} status={status} text={text} />
+  if (engine === 'decom') return <DecomViz model={model} />
   return <AnsibleViz model={model} seedHosts={seedHosts} status={status} text={text} />
 }
 
@@ -112,6 +113,41 @@ function InventoryViz({ model }) {
           : <div className="muted">Reading the applied VMs into this project’s inventory…</div>}
       <div className="faint" style={{ fontSize: 12, marginTop: 10 }}>
         The Ansible steps that follow in this sequence are pointed at the inventory built here.
+      </div>
+    </div>
+  )
+}
+
+// The pipeline's 'decom' pseudo-step: take this project's machines back OUT of
+// the Controller. Like the inventory step it reaches no hosts and runs no tasks,
+// so it reads its summary out of the log rather than being drawn as an Ansible
+// play with nothing in it.
+function DecomViz({ model }) {
+  const lines = (model.raw || '').split('\n')
+  const named = lines.filter((l) => l.trim().startsWith('·')).map((l) => l.trim().slice(1).trim())
+  const removed = lines.find((l) => l.startsWith('Removed ')) || ''
+  const none = lines.find((l) => l.startsWith('Nothing recorded')) || ''
+  const failed = lines.find((l) => l.trim().startsWith('!!')) || ''
+  const notes = lines.filter((l) => l.trim().startsWith('-- SLEP:')).map((l) => l.trim())
+  return (
+    <div style={{ padding: 10 }}>
+      <div className="pane-title" style={{ marginTop: 0 }}>Decommission — remove from Controller</div>
+      {failed
+        ? <div className="pill failed" style={{ display: 'inline-block' }}>{failed.replace(/^!!\s*/, '')}</div>
+        : none
+          ? <div style={{ fontSize: 13 }}>Nothing recorded for this project — nothing to remove.</div>
+          : removed
+            ? <div style={{ fontSize: 13 }}>✓ {removed.trim()}</div>
+            : <div className="muted">Removing this project’s machines from the Controller…</div>}
+      {named.length > 0 && (
+        <div style={{ marginTop: 8, fontSize: 12.5 }}>
+          {named.map((n) => <div key={n} style={{ fontFamily: 'ui-monospace, monospace' }}>{n}</div>)}
+        </div>
+      )}
+      {notes.map((n, i) => <div key={i} className="faint" style={{ fontSize: 12, marginTop: 6 }}>{n}</div>)}
+      <div className="faint" style={{ fontSize: 12, marginTop: 10 }}>
+        A destroyed machine cannot disenrol itself. Put this before Destroy — after
+        one, the destroy has already removed what it destroyed.
       </div>
     </div>
   )

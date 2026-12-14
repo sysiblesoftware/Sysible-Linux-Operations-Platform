@@ -154,7 +154,25 @@ If dead hosts are still listed:
   itself is not failed by this.
 
 Hosts destroyed outside SLEP — `virsh destroy`, or a Terraform run from your own
-shell — are not seen by any of this, and stay enrolled.
+shell — are not seen by any of this, and stay enrolled. Use a **Decom** step for
+those, or remove them in the Controller.
+
+### Decommissioning deliberately: the Decom step
+
+`Decom ← Controller` is a pipeline step. It removes this project's machines from
+the Controller and does nothing else — it does not tear anything down.
+
+Use it when you want the removal to be explicit rather than a side effect of a
+destroy: machines destroyed outside SLEP, handing hosts to another team, or
+retiring the Controller rather than the hosts.
+
+**Put it before Destroy.** A Decom placed after a successful destroy finds
+nothing, because the destroy empties the project's inventory — and has already
+disenrolled what it removed, so there is nothing left for the step to do. The
+run says so rather than leaving you to work it out.
+
+A Decom that removes nothing is a **success**, not a failure: a pipeline ending
+in one must not go red for being run twice.
 
 ### A new project's pipeline step targeted another project's inventory
 
