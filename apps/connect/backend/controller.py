@@ -809,8 +809,20 @@ def connect(base_url: str, api_key: str) -> dict:
 
 
 # --------------------------------------------------------------- fleet + sync
-def _fleet(cfg: dict) -> tuple[dict, list, list]:
-    """(ssh_hosts, agents, notes). `notes` is why a half-empty fleet is half empty.
+def _fleet(cfg: dict) -> tuple[dict, list, list, bool]:
+    """(ssh_hosts, agents, notes, complete). `notes` is why a half-empty fleet is
+    half empty; `complete` is whether BOTH lists were read in full.
+
+    `complete` exists because of what sync() now does with the answer. It removes
+    hosts the Controller no longer has -- and the failure recorded below is
+    precisely the one that must never trigger that: /agents returning 401, or a
+    body in the wrong shape, yields `agents = []` without raising. Pruning on
+    that reading would delete every agent host from Connect because the
+    Controller briefly refused to list them.
+
+    An absence of evidence is not evidence of absence, so it is reported rather
+    than inferred: a caller that is about to DELETE on the strength of this must
+    check it.
 
     REPORTED as "the hosts were registered and show up in controller but they
     aren't in connect", and then, after a sync, "connect still isn't showing the
@@ -840,17 +852,21 @@ def _fleet(cfg: dict) -> tuple[dict, list, list]:
                  " a current one.")
         raise ControllerError(
             f"Could not list Controller hosts (HTTP {r.status_code}).{extra}")
+    ssh_ok = True
     try:
         ssh_hosts = r.json()
     except ValueError:
-        ssh_hosts = {}
+        ssh_hosts, ssh_ok = {}, False
     if not isinstance(ssh_hosts, dict):
-        ssh_hosts = {}
+        # A 200 carrying something that is not a host map is not an empty fleet.
+        ssh_hosts, ssh_ok = {}, False
     agents = []
+    agents_ok = False
     ra = _request(cfg, "GET", "/agents")
     if ra.status_code == 200:
         try:
             agents = ra.json().get("agents", []) or []
+            agents_ok = True
         except (ValueError, AttributeError):
             # AttributeError too: a bare list where a {"agents": [...]} was
             # expected would otherwise escape as a 500 with no explanation.
@@ -863,7 +879,7 @@ def _fleet(cfg: dict) -> tuple[dict, list, list]:
         notes.append(f"The Controller refused the agent list (HTTP "
                      f"{ra.status_code}), so no enrolled host could be "
                      f"imported.{why}")
-    return ssh_hosts, agents, notes
+    return ssh_hosts, agents, notes, (ssh_ok and agents_ok)
 
 
 def sync() -> dict:
@@ -873,7 +889,7 @@ def sync() -> dict:
     cfg = _load()
     if not cfg.get("base_url"):
         raise ControllerError("No Controller connected.")
-    ssh_hosts, agents, notes = _fleet(cfg)
+    ssh_hosts, agents, notes, complete = _fleet(cfg)
     if not cfg.get("sso"):
         _save(cfg)   # persist a cert refreshed by TOFU during the calls
     # (In SSO auto-attach mode we don't persist — the env stays authoritative for the
@@ -920,6 +936,42 @@ def sync() -> dict:
         _imp(str(a.get("hostname", "")), str(a.get("ip", "")), "root", 22,
              str(a.get("environment", "")), "agent", online=online, last_seen=last_seen)
 
+    # A MIRROR THAT NEVER REMOVES IS NOT A MIRROR. This import was additive, so a
+    # host disenrolled on the Controller -- by a SLEP destroy, by a Decom step, by
+    # someone deleting it there -- stayed in Connect's list for ever, offering a
+    # terminal to a machine that no longer exists.
+    #
+    # Only hosts this sync IMPORTED are eligible: a host somebody added to Connect
+    # by hand is theirs, carries its own credentials, and the Controller has no
+    # opinion about it.
+    #
+    # And only when the fleet was read IN FULL. /agents answering 401 yields an
+    # empty agent list without raising -- see _fleet -- and pruning on that would
+    # empty Connect because the Controller refused one call once.
+    removed = 0
+    if complete:
+        # The same rule the import uses, so the two cannot disagree: a REVOKED
+        # agent is not a usable host and is not imported -- so one revoked after
+        # it was imported must not be kept alive here either, or Connect goes on
+        # offering a terminal it would refuse to create today.
+        live = {str(n).strip() for n in ssh_hosts}
+        live |= {str((a or {}).get("hostname", "")).strip()
+                 for a in agents if not (a or {}).get("revoked")}
+        for h in host_store.list_hosts():
+            if str(h.get("source") or "") != "controller":
+                continue
+            nm = str(h.get("name") or "").strip()
+            if nm and nm not in live and host_store.delete_host(nm):
+                removed += 1
+        if removed:
+            notes.append(f"{removed} host(s) are no longer on the Controller and were "
+                         "removed from Connect — a disenrolled machine cannot be "
+                         "reached, so a terminal to it is an offer that cannot be kept.")
+    elif host_store.list_hosts():
+        notes.append("Connect could not read the Controller's whole fleet, so nothing "
+                     "was removed from this list. A host shown here may already be "
+                     "gone from the Controller.")
+
     if skipped:
         notes.append(f"{skipped} host(s) were skipped because the Controller gave "
                      "a name Connect cannot use.")
@@ -928,7 +980,7 @@ def sync() -> dict:
         # answer, and a different one from "the import failed".
         notes.append("The Controller reported no hosts to import. Enrol a host on "
                      "the Controller first, then sync again.")
-    return {"imported": imported, "skipped": skipped, "notes": notes,
+    return {"imported": imported, "skipped": skipped, "removed": removed, "notes": notes,
             "ssh_hosts": len(ssh_hosts), "agents": len(agents),
             "online": online_n, "offline": offline_n,
             "controller": cfg["base_url"]}

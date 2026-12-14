@@ -1413,6 +1413,7 @@ export function PipelineModal({ project, currentFile, initialSteps, initialName,
     inventory_id: (st.kind === 'terraform' || isPseudo(st.kind)) ? null : (st.inventory_id ? Number(st.inventory_id) : null),
     credential_id: isPseudo(st.kind) ? null : (st.credential_id ? Number(st.credential_id) : null),
     controller_id: (st.kind === 'enroll' || st.kind === 'decom') ? (st.controller_id ? Number(st.controller_id) : null) : null,
+    hosts: st.kind === 'decom' ? (st.hosts || '') : '',
     environment: st.kind === 'enroll' ? (st.environment || '') : '',
     tool: st.kind === 'terraform' ? st.tool : '',
     extra_vars: stepVars(st),
@@ -1575,8 +1576,13 @@ export function PipelineModal({ project, currentFile, initialSteps, initialName,
                   {controllers.length === 0 && <option value="">(no connected Controller — connect one first)</option>}
                   {controllers.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
                 </select>
-                <span className="muted" style={{ width: 280, fontSize: 11 }}>
-                  Removes this project’s machines from the Controller. Place it
+                <input value={st.hosts || ''} onChange={(e) => upd(i, { hosts: e.target.value })}
+                       placeholder="host names (blank = this project's machines)"
+                       title="Machines to remove from the Controller, one per line or comma-separated. Leave blank to use the ones this project built — which is the only option that can reach a machine destroyed outside SLEP."
+                       style={{ flex: '1 1 auto', minWidth: 0 }} />
+                <span className="muted" style={{ width: 240, fontSize: 11 }}>
+                  Removes these from the Controller; Connect drops them when it next
+                  mirrors it, within about a minute. Place it
                   <b> before</b> Destroy — after one the inventory is already empty, and
                   the destroy has disenrolled what it removed.
                 </span>

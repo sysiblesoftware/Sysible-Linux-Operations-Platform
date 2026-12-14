@@ -3202,6 +3202,8 @@ def _dispatch_pipeline(project, steps, actor, stop_on_failure=True):
                 ansible_runner.stash_opts(rid, _step_opts)
         if kind == "terraform" and s.get("tool"):
             terraform_runner.stash_tool(rid, str(s["tool"]))
+        if kind == "decom" and s.get("hosts"):
+            stash_decom_hosts(rid, s["hosts"])
         # Carry the enroll step's chosen Controller + environment (if any) to the worker.
         # decom picks a Controller the same way enroll does; it has no
         # environment, because it is removing a record rather than placing one.
@@ -3350,7 +3352,41 @@ def _run_enroll_step(run_id: int, project, actor: str, controller_id=None, envir
         return ok
 
 
-def _run_decom_step(run_id: int, project, actor: str, controller_id=None) -> bool:
+# The host list a decom step was given, carried from the pipeline launch to the
+# step the way terraform_runner.stash_tool carries a step's chosen binary --
+# rather than widening the `prepared` tuple, which eight call sites unpack.
+_DECOM_HOSTS: dict = {}
+
+
+def stash_decom_hosts(run_id: int, hosts) -> None:
+    names = _decom_names(hosts)
+    if names:
+        _DECOM_HOSTS[run_id] = names
+
+
+def _decom_names(raw) -> list[str]:
+    """The host names a decom step was given.
+
+    Typed by a person into a box, so: one per line, or commas, or spaces, in any
+    mixture, and a list if the API caller sent one. Order is kept and duplicates
+    are dropped, because the list is shown back before anything is deleted and
+    the same name twice reads as two machines.
+    """
+    import re as _re
+    if raw is None:
+        return []
+    items = raw if isinstance(raw, (list, tuple)) else _re.split(r"[\s,]+", str(raw))
+    out, seen = [], set()
+    for it in items:
+        n = str(it or "").strip()
+        if n and n.lower() not in seen:
+            seen.add(n.lower())
+            out.append(n)
+    return out
+
+
+def _run_decom_step(run_id: int, project, actor: str, controller_id=None,
+                    hosts=None) -> bool:
     """The 'decom' pseudo-step: take this project's machines OUT of a Controller.
 
     The counterpart to 'enroll', and asked for because the automatic half cannot
@@ -3385,13 +3421,30 @@ def _run_decom_step(run_id: int, project, actor: str, controller_id=None) -> boo
 
         emit(f"== SLEP run #{run_id} · project '{project['name']}' · "
              f"decommission: remove this project's machines from the Controller ==")
-        try:
-            hosts = _infra_inventory_hosts(project["id"])
-        except Exception as e:  # noqa: BLE001
-            emit(f"!! Could not read this project's inventory: {e}")
-            db.set_run_status(run_id, "failed", exit_code=2, finished=int(time.time()))
-            return False
-        names = [h.get("name") for h in hosts if h.get("name")]
+        # WHAT IT WAS TOLD TO REMOVE, first. An explicit list is the point of
+        # this step: a machine destroyed outside SLEP was never in this
+        # project's inventory, so reading the inventory could not reach it --
+        # which is the gap the step exists to close.
+        # Popped unconditionally, so a step given its list directly does not
+        # leave the stashed one behind for ever.
+        stashed = _DECOM_HOSTS.pop(run_id, [])
+        names = _decom_names(hosts) or stashed
+        if names:
+            emit(f"Named on this step: {len(names)} machine(s).")
+        else:
+            # Nothing named: fall back to what this project built, which is the
+            # common case and needs no typing. Said out loud, because "I removed
+            # eight machines" should never be a surprise.
+            emit("No machines named on this step — falling back to the ones this "
+                 "project recorded.")
+            try:
+                inv = _infra_inventory_hosts(project["id"])
+            except Exception as e:  # noqa: BLE001
+                emit(f"!! Could not read this project's inventory: {e}")
+                db.set_run_status(run_id, "failed", exit_code=2,
+                                  finished=int(time.time()))
+                return False
+            names = [h.get("name") for h in inv if h.get("name")]
         if not names:
             emit("Nothing recorded for this project — no machines to decommission.")
             emit("   If a destroy ran earlier in this sequence it has already emptied the "
@@ -3402,7 +3455,7 @@ def _run_decom_step(run_id: int, project, actor: str, controller_id=None) -> boo
             db.set_run_status(run_id, "success", exit_code=0, finished=int(time.time()))
             return True
 
-        emit(f"{len(names)} machine(s) recorded by this project:")
+        emit(f"{len(names)} machine(s) to remove:")
         for n in names:
             emit(f"  · {n}")
         try:

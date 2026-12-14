@@ -36,6 +36,25 @@ An empty Hosts list offers the Controller sync rather than being a dead end. A
 connected Controller's fleet is mirrored on load however it was attached, so an
 empty list after a successful sync means the Controller returned nothing.
 
+### A machine that is gone is still in the Hosts list
+
+Connect mirrors the Controller's fleet, and the sync now removes hosts the
+Controller no longer has — so a machine disenrolled by a SLEP destroy, by a
+Decom step, or deleted on the Controller by hand, leaves this list too. The
+console syncs on load and about once a minute, so it goes on its own.
+
+A revoked agent is removed as well: Connect will not import one, so it does not
+keep one either.
+
+Hosts **you** added to Connect by hand are never touched. They carry their own
+credentials and the Controller has no opinion about them.
+
+If a dead host persists, read the sync note at the top of the Hosts list. When
+Connect cannot read the Controller's whole fleet — most often the agent list
+being refused — it removes **nothing** and says so, rather than emptying your
+host list because one call failed. Fix the Controller credential (disconnect and
+reconnect the Controller) and the next sync tidies up.
+
 ### "The Controller is presenting a different identity than the one this connection trusts"
 
 Connect pins the Controller's identity on first contact and checks it on every

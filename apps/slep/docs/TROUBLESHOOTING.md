@@ -159,8 +159,22 @@ those, or remove them in the Controller.
 
 ### Decommissioning deliberately: the Decom step
 
-`Decom ← Controller` is a pipeline step. It removes this project's machines from
-the Controller and does nothing else — it does not tear anything down.
+`Decom ← Controller` is a pipeline step. It removes machines from the Controller
+and does nothing else — it does not tear anything down.
+
+Connect's host list follows, because Connect mirrors the Controller: its sync
+drops hosts the Controller no longer has, on load and about once a minute. So a
+decommissioned machine leaves Connect too, a short time later rather than in the
+same instant — if you are watching Connect, wait for the next sync before
+concluding the step did nothing.
+
+**Name the machines on the step.** That is the point of it: a machine destroyed
+outside SLEP was never in this project's inventory, so nothing that reads the
+inventory could ever reach it. One name per line, or commas, or spaces.
+
+Leave the box blank and it falls back to the machines this project built, which
+is the common case and needs no typing. The run log says which of the two it
+used, because "I removed eight machines" should never be a surprise.
 
 Use it when you want the removal to be explicit rather than a side effect of a
 destroy: machines destroyed outside SLEP, handing hosts to another team, or

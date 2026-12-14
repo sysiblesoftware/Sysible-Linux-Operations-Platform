@@ -104,7 +104,7 @@ def test_it_names_them_before_removing_them(step, monkeypatch):
     """A destructive, outward-facing step says what it is about to touch."""
     _, text = _run(step, [{"name": "lab-1"}, {"name": "lab-2"}], monkeypatch)
     assert text.index("lab-1") < text.index("Removed 2 of 2")
-    assert "2 machine(s) recorded by this project" in text
+    assert "2 machine(s) to remove" in text
 
 
 def test_it_passes_the_controller_picked_on_the_step(step, monkeypatch):
@@ -165,6 +165,17 @@ def test_a_partial_removal_says_why_the_rest_stayed(step, monkeypatch):
 
 SRC = __import__("pathlib").Path(__file__).resolve().parents[1] / "webgui" / "frontend" / "src"
 
+# The JSX ROW for a decom step, not merely the first mention of the kind. Two
+# earlier versions of these tests sliced from `ide.index("st.kind === 'decom'")`
+# and caught the `controller_id:` and `hosts:` payload lines instead, which sit
+# above it -- passing or failing for reasons that had nothing to do with the row.
+_ROW_ANCHOR = ": st.kind === 'decom'\n            ? (<>"
+
+
+def _decom_row(ide: str) -> str:
+    assert ide.count(_ROW_ANCHOR) == 1, "the decom row is not where this expects it"
+    return ide[ide.index(_ROW_ANCHOR):][:2200]
+
 
 def test_the_pipeline_dialog_offers_the_step():
     ide = (SRC / "views" / "Ide.jsx").read_text(encoding="utf-8")
@@ -177,7 +188,7 @@ def test_the_console_warns_about_the_order():
     ide = (SRC / "views" / "Ide.jsx").read_text(encoding="utf-8")
     # The JSX ROW, not the first mention -- `controller_id:` names the kind
     # earlier in the file and sliced from there the warning is out of range.
-    row = ide[ide.index(": st.kind === 'decom'"):][:1400]
+    row = _decom_row(ide)
     assert "before" in row.lower() and "destroy" in row.lower(), \
         "nothing tells the operator where to put it"
 
@@ -190,3 +201,72 @@ def test_the_run_graphic_does_not_draw_it_as_an_ansible_play():
     assert "if (engine === 'decom')" in rv
     parse = (SRC / "runParse.js").read_text(encoding="utf-8")
     assert "engine === 'decom'" in parse, "the log is parsed as an Ansible play"
+
+
+# ------------------------------------------- the explicit list
+
+def test_a_named_list_is_what_gets_removed(step, monkeypatch):
+    """The point of the step. A machine destroyed outside SLEP was never in this
+    project's inventory, so reading the inventory could not reach it."""
+    monkeypatch.setattr(app_mod, "_infra_inventory_hosts",
+                        lambda _pid: [{"name": "from-inventory"}])
+    app_mod._run_decom_step(1, {"id": 1, "name": "lab"}, "tester",
+                            hosts="gone-1\ngone-2")
+    assert step.removed == ["gone-1", "gone-2"]
+    assert "from-inventory" not in (step.removed or [])
+
+
+@pytest.mark.parametrize("raw,expect", [
+    ("a\nb\nc", ["a", "b", "c"]),
+    ("a, b,c", ["a", "b", "c"]),
+    ("  a   b  ", ["a", "b"]),
+    ("a\n\n b , b \n a", ["a", "b"]),          # duplicates dropped, order kept
+    (["a", " b ", "", None], ["a", "b"]),
+    ("", []),
+    (None, []),
+])
+def test_the_list_is_read_the_way_a_person_types_it(raw, expect):
+    """One per line, or commas, or spaces, in any mixture. Duplicates go,
+    because the names are shown back before anything is deleted and the same
+    name twice reads as two machines."""
+    assert app_mod._decom_names(raw) == expect
+
+
+def test_a_blank_list_falls_back_to_this_project_and_says_so(step, monkeypatch):
+    """The common case needs no typing -- but "I removed eight machines" must
+    never be a surprise."""
+    _, text = _run(step, [{"name": "lab-1"}], monkeypatch)
+    assert step.removed == ["lab-1"]
+    assert "No machines named on this step" in text
+
+
+def test_a_named_list_does_not_read_the_inventory_at_all(step, monkeypatch):
+    def _boom(_pid):
+        raise AssertionError("the inventory was read despite an explicit list")
+    monkeypatch.setattr(app_mod, "_infra_inventory_hosts", _boom)
+    app_mod._run_decom_step(1, {"id": 1, "name": "lab"}, "tester", hosts="gone-1")
+    assert step.removed == ["gone-1"]
+
+
+def test_the_list_survives_the_trip_from_the_pipeline(step, monkeypatch):
+    """It is stashed at launch and read by the step, the way a terraform step's
+    chosen binary is -- rather than widening a tuple eight call sites unpack."""
+    monkeypatch.setattr(app_mod, "_infra_inventory_hosts", lambda _pid: [])
+    app_mod.stash_decom_hosts(1, "stashed-1, stashed-2")
+    app_mod._run_decom_step(1, {"id": 1, "name": "lab"}, "tester")
+    assert step.removed == ["stashed-1", "stashed-2"]
+
+
+def test_the_stash_does_not_leak_when_the_step_was_given_a_list(step, monkeypatch):
+    monkeypatch.setattr(app_mod, "_infra_inventory_hosts", lambda _pid: [])
+    app_mod.stash_decom_hosts(1, "stashed-1")
+    app_mod._run_decom_step(1, {"id": 1, "name": "lab"}, "tester", hosts="direct-1")
+    assert step.removed == ["direct-1"]
+    assert 1 not in app_mod._DECOM_HOSTS, "the stashed list was left behind"
+
+
+def test_the_console_offers_a_box_to_type_them_in():
+    ide = (SRC / "views" / "Ide.jsx").read_text(encoding="utf-8")
+    row = _decom_row(ide)
+    assert "st.hosts" in row, "no way to name hosts on the step"
+    assert "blank" in row.lower(), "nothing says what leaving it empty does"
