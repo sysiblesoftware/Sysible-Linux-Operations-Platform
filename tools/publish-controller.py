@@ -82,6 +82,27 @@ SKIP_NAMES = {".env", ".DS_Store"}
 OWNED_BY_STANDALONE = {"README.md", "requirements.txt", "CLAUDE.md",
                        "deploy/sysible_ctl"}
 
+# Files the standalone repo legitimately has and SLOP does not. These are its
+# own copies of guards that live at SLOP's ROOT, where they cover every app at
+# once -- and where a published-alone Controller's CI cannot see them. A
+# repo-scoped copy is the only way that repo gets the guard, so it is not drift.
+#
+# Anything NOT on this list that exists only downstream IS drift, and is now
+# reported (see extras() below). That hole is how three console files and a
+# whole component sat only in the published copy for ten days: the alarm asked
+# "is the copy behind?" and never "does the copy have something we do not?".
+STANDALONE_ONLY = {
+    # SLOP's tests/test_a_validator_does_not_end_at_a_newline.py scans
+    # apps/controller/{client,webgui,backend} among nine other areas.
+    "tests/test_a_validator_does_not_end_at_a_newline.py",
+    # SLOP's tests/test_every_button_calls_a_route_that_exists.py censuses
+    # SLEP, Connect and the Controller together.
+    "tests/test_every_button_calls_a_route_that_exists.py",
+    # SLOP's tests/test_every_product_has_a_troubleshooting_guide.py covers all
+    # four products' guides.
+    "tests/test_the_controller_has_a_troubleshooting_guide.py",
+}
+
 
 def _git_ignored(root: Path, rels: list[str]) -> set[str]:
     """Of `rels`, the ones the repository at `root` ignores.
@@ -109,8 +130,14 @@ def _git_ignored(root: Path, rels: list[str]) -> set[str]:
     return {ln.strip() for ln in r.stdout.splitlines() if ln.strip()}
 
 
-def publishable(root: Path):
-    """Every file under root that should be published, as paths relative to it."""
+def publishable(root: Path, exclude=None):
+    """Every file under root that should be published, as paths relative to it.
+
+    `exclude` defaults to the files the standalone repo owns. The reverse scan
+    passes those PLUS the standalone's own guards, since neither is drift.
+    """
+    if exclude is None:
+        exclude = OWNED_BY_STANDALONE
     found = []
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
@@ -119,13 +146,37 @@ def publishable(root: Path):
             rel = p.relative_to(root).as_posix()
             if name in SKIP_NAMES or p.suffix in SKIP_SUFFIX:
                 continue
-            if rel in OWNED_BY_STANDALONE:
+            if rel in exclude:
                 continue
             found.append(rel)
     ignored = _git_ignored(root, found)
     for rel in found:
         if rel not in ignored:
             yield rel
+
+
+def extras(dst: Path):
+    """Files the TARGET has that the source does not -- drift the other way.
+
+    THE DIRECTION THIS TOOL USED TO BE BLIND TO. It only ever asked whether the
+    copy was behind, and `shutil.copy2` never deletes, so anything written
+    straight into the published repo stayed there, invisible, for as long as
+    nobody looked. Measured when it was finally looked at: RowMenu.jsx and the
+    rewritten Enrolled Hosts and User & Group screens existed ONLY in the
+    published copy -- so the console change was in nothing the ISO builds -- and
+    a one-route fix had gone the other way just as quietly.
+
+    Reported, never deleted. A file here is either work that belongs upstream or
+    a file that belongs on STANDALONE_ONLY, and a tool cannot tell which; both
+    answers are a person's to give. Deleting would also make a mistaken entry on
+    that list cost somebody their work.
+    """
+    have = set(publishable(SRC))
+    out = []
+    for rel in publishable(dst, exclude=OWNED_BY_STANDALONE | STANDALONE_ONLY):
+        if rel not in have:
+            out.append(rel)
+    return out
 
 
 def _pins(path: Path):
@@ -168,6 +219,18 @@ def main() -> int:
         for line in sorted(set(sp) ^ set(dp)):
             print("   %s" % line, file=sys.stderr)
         print("   Reconcile by hand — this file is owned by the standalone repo.",
+              file=sys.stderr)
+        rc = 1
+
+    only_there = extras(dst)
+    if only_there:
+        print("ONLY in the published Controller -- SLOP does not have these:",
+              file=sys.stderr)
+        for rel in only_there:
+            print("   extra    %s" % rel, file=sys.stderr)
+        print("   Publishing will NOT remove them. Either bring the work into",
+              file=sys.stderr)
+        print("   apps/controller, or add the path to STANDALONE_ONLY and say why.",
               file=sys.stderr)
         rc = 1
 

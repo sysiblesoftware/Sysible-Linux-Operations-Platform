@@ -222,3 +222,91 @@ def test_only_one_place_in_the_product_decides_a_certificate_san():
     # And the one implementation that remains is the one they all call.
     assert "def bootstrap_first_cert" in (
         root / "backend" / "tls_manager.py").read_text(encoding="utf-8")
+
+
+# ---------------------------------------------------------------------------
+# THE ADDRESS AGENTS ARE TOLD TO DIAL. Carried here from a test that used to
+# live only in the published Sysible-Controller repo and drove the SAN builder
+# out of docker/entrypoint.sh -- which no longer builds one, so the test could
+# not be published back. Its concern is real and was untested on this side:
+#
+#     SYSIBLE_CONTROLLER_HOSTNAMES   names the cert should cover
+#     SYSIBLE_CONTROLLER_ADDR        what agent bundles advertise
+#
+# Both default to empty in docker-compose.yml. Setting ADDR and not HOSTNAMES is
+# the natural thing to do, because ADDR is what the console and the docs talk
+# about -- and an agent then dials an address the certificate may not cover and
+# fails verification for ever. It reads as "the agent will not check in", and it
+# cost a fleet several rounds of re-copying certificates that could never have
+# worked whatever was copied.
+# ---------------------------------------------------------------------------
+def _cert_dir(tmp_path, monkeypatch):
+    d = tmp_path / "certs"
+    d.mkdir()
+    for name, fn in (("CERT_DIR", d), ("CERT_FILE", d / "server.crt"),
+                     ("KEY_FILE", d / "server.key"), ("TRUST_FILE", d / "trust.crt")):
+        monkeypatch.setattr(tls_manager, name, fn, raising=False)
+    return d
+
+
+def _san_of(path):
+    from cryptography import x509
+    leaf = x509.load_pem_x509_certificate(path.read_bytes())
+    san = leaf.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+    return ({n.lower() for n in san.get_values_for_type(x509.DNSName)},
+            {str(i) for i in san.get_values_for_type(x509.IPAddress)})
+
+
+def test_setting_only_the_backend_variable_is_enough(tmp_path, monkeypatch):
+    """ADDR set, HOSTNAMES not. detect_local_ips() returns the advertised
+    address first, and in a container ONLY it -- so bootstrap_first_cert gets it
+    without the entrypoint passing anything. Nothing proved that until now."""
+    d = _cert_dir(tmp_path, monkeypatch)
+    monkeypatch.setenv("SYSIBLE_CONTROLLER_ADDR", "192.168.8.249")
+    monkeypatch.delenv("SYSIBLE_CONTROLLER_HOSTNAMES", raising=False)
+
+    assert tls_manager.bootstrap_first_cert() is True
+    dns, ips = _san_of(d / "server.crt")
+    assert "192.168.8.249" in ips, \
+        f"the first cert omits the address agents are told to dial: {dns} / {ips}"
+
+
+def test_an_address_pasted_as_a_url_is_still_a_usable_san(tmp_path, monkeypatch):
+    """The console shows the address as a URL, so that is what gets pasted in.
+
+    A SAN entry cannot be a URL: `https://10.0.0.5:9000` would be pinned as a
+    DNS NAME and no agent dialling that host could ever match it. The
+    certificate would look right in every listing and fail every verification.
+    """
+    d = _cert_dir(tmp_path, monkeypatch)
+    monkeypatch.setenv("SYSIBLE_CONTROLLER_ADDR", "https://10.0.0.5:9000/")
+    monkeypatch.delenv("SYSIBLE_CONTROLLER_HOSTNAMES", raising=False)
+
+    assert tls_manager.bootstrap_first_cert() is True
+    dns, ips = _san_of(d / "server.crt")
+    assert "10.0.0.5" in ips, f"the pasted URL was not reduced to its host: {dns} / {ips}"
+    assert not [n for n in dns if "://" in n or n.endswith(":9000")], \
+        f"a URL was pinned as a DNS name: {dns}"
+
+
+def test_a_name_with_a_port_keeps_its_name(tmp_path, monkeypatch):
+    d = _cert_dir(tmp_path, monkeypatch)
+    monkeypatch.setenv("SYSIBLE_CONTROLLER_HOSTNAMES", "ctrl.corp.example:9000")
+    monkeypatch.setattr(agent_bundle, "detect_local_ips", lambda: [])
+    assert tls_manager.bootstrap_first_cert(
+        extra_hosts=["ctrl.corp.example:9000"]) is True
+    dns, _ = _san_of(d / "server.crt")
+    assert "ctrl.corp.example" in dns, dns
+
+
+def test_an_ipv6_literal_is_not_mistaken_for_a_host_and_port(tmp_path, monkeypatch):
+    """`fe80::1` is colons all the way down. Stripping a ":port" from it would
+    leave `fe80`, which is not an address at all -- so a port only comes off
+    when there is exactly one colon and digits follow it."""
+    d = _cert_dir(tmp_path, monkeypatch)
+    monkeypatch.setattr(agent_bundle, "detect_local_ips", lambda: [])
+    assert tls_manager.bootstrap_first_cert(
+        extra_hosts=["2001:db8::5", "[2001:db8::6]:9000"]) is True
+    _, ips = _san_of(d / "server.crt")
+    assert "2001:db8::5" in ips, ips
+    assert "2001:db8::6" in ips, f"a bracketed IPv6 address was not unwrapped: {ips}"

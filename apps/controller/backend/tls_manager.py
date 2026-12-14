@@ -304,6 +304,38 @@ def current_is_self_signed() -> bool:
         return False
 
 
+def _normalize_san_value(value: str) -> str:
+    """An address as a person wrote it, reduced to the name or IP a cert can hold.
+
+    SYSIBLE_CONTROLLER_ADDR is "the address agents dial", and the console shows
+    that address as a URL -- so it gets set to one. A SAN entry cannot be a URL:
+    `https://10.0.0.5:9000` would be pinned as a DNS NAME, and no agent dialling
+    that host will ever match it. The certificate then looks correct in every
+    listing and fails every verification, which is the same shape of fault as
+    the compose alias that was missing for days.
+
+    Scheme and path go; a :port goes only when what precedes it is unambiguous.
+    An IPv6 literal is full of colons, so a port is only stripped when there is
+    exactly one and digits follow it, and a bracketed `[::1]:9000` is unwrapped
+    first. Anything else is handed back untouched -- a value this cannot parse
+    is for x509 to reject loudly, not for this to quietly reshape.
+    """
+    v = (value or "").strip()
+    if not v:
+        return ""
+    if "://" in v:
+        v = v.split("://", 1)[1]
+    v = v.split("/", 1)[0]
+    if v.startswith("["):                      # [::1]:9000 or [::1]
+        host, _, rest = v[1:].partition("]")
+        return host.strip()
+    if v.count(":") == 1:
+        host, _, port = v.partition(":")
+        if port.isdigit():
+            return host.strip()
+    return v
+
+
 def _san_entries(hostnames=None, ips=None) -> list:
     """SAN list for a server cert: localhost/127.0.0.1 first, then the configured
     names and addresses. An entry that parses as an IP becomes an IPAddress, so a
@@ -312,7 +344,9 @@ def _san_entries(hostnames=None, ips=None) -> list:
     san, seen = [], set()
 
     def _add(value):
-        value = (value or "").strip()
+        # Normalised HERE, the one funnel every SAN entry passes through --
+        # first boot, a reissue, and the console's Regenerate all arrive by it.
+        value = _normalize_san_value(value)
         if not value or value in seen:
             return
         seen.add(value)

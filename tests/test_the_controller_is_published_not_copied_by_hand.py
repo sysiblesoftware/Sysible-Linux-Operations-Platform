@@ -295,3 +295,58 @@ def test_the_ignore_check_degrades_instead_of_exploding(tmp_path):
     (src / "keep.py").write_text("x = 1\n", encoding="utf-8")
     assert "keep.py" in set(mod.publishable(src))      # not a git repo at all
     assert mod._git_ignored(src, []) == set()          # nothing to ask about
+
+
+# ---------------------------------------------------------------------------
+# THE OTHER DIRECTION. Everything above asks whether the copy is BEHIND. Nothing
+# asked whether the copy has something SLOP does not -- and `shutil.copy2` never
+# deletes, so a file written straight into the published repo stayed there,
+# unreported, for as long as nobody went looking.
+#
+# Measured when somebody finally did: RowMenu.jsx and the rewritten Enrolled
+# Hosts and User & Group screens existed ONLY in the published copy. The console
+# change was therefore in nothing the ISO builds, for ten days, while this
+# suite was green. A one-route fix had gone the other way just as quietly.
+# ---------------------------------------------------------------------------
+def test_a_file_only_in_the_published_copy_is_reported(target):
+    stray = target / "webgui" / "frontend" / "src" / "components" / "OnlyHere.jsx"
+    stray.write_text("export default function OnlyHere() { return null; }\n",
+                     encoding="utf-8")
+    p = _run(target, "--check")
+    assert p.returncode != 0, "a file SLOP does not have was not reported at all"
+    assert "OnlyHere.jsx" in p.stderr, p.stdout + p.stderr
+    assert "ONLY in the published" in p.stderr
+
+
+def test_it_is_reported_without_being_deleted(target):
+    """A tool cannot tell work that belongs upstream from a file that belongs on
+    the owned list, and both answers are a person's to give. Deleting would also
+    make one wrong entry on that list cost somebody their work."""
+    stray = target / "tests" / "test_only_here.py"
+    stray.write_text("def test_nothing():\n    pass\n", encoding="utf-8")
+    p = _run(target)                      # a real publish, not --check
+    assert stray.exists(), "the publish deleted a file it should only have reported"
+    assert "test_only_here.py" in p.stderr
+
+
+def test_the_standalone_guards_are_not_reported_as_drift(target):
+    """The published repo keeps repo-scoped copies of guards that live at SLOP's
+    root, because a Controller published on its own has no other way to run
+    them. Those are not drift, and an alarm that cries wolf is one people stop
+    reading -- which is the failure this whole tool exists to prevent."""
+    import ast
+    tool = ast.parse(TOOL.read_text(encoding="utf-8"))
+    owned = None
+    for node in ast.walk(tool):
+        if isinstance(node, ast.Assign) and any(
+                getattr(t, "id", "") == "STANDALONE_ONLY" for t in node.targets):
+            owned = {ast.literal_eval(e) for e in node.value.elts}
+    assert owned, "STANDALONE_ONLY is gone, so every repo-scoped guard is now drift"
+    for rel in sorted(owned):
+        assert not (SRC / rel).exists(), (
+            f"{rel} is on STANDALONE_ONLY but SLOP has it too -- it should be "
+            f"published like everything else")
+        (target / rel).parent.mkdir(parents=True, exist_ok=True)
+        (target / rel).write_text("def test_scoped_copy():\n    pass\n", encoding="utf-8")
+    p = _run(target, "--check")
+    assert p.returncode == 0, p.stdout + p.stderr
