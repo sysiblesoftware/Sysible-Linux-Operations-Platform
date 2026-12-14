@@ -645,6 +645,62 @@ def _domains_in_state(project_id: int) -> list[str] | None:
             for i in range(r["count"])]
 
 
+def _domain_names_in_state(project_id: int) -> list[str] | None:
+    """The NAME of every libvirt domain in state -- what the machine calls
+    itself, and what the Controller enrolled it as -- or None when there is a
+    state file and it could not be read.
+
+    _domains_in_state answers with resource ADDRESSES, which is what targeting a
+    destroy needs. Disenrolling needs the other thing.
+
+    An instance whose attributes carry no name is skipped rather than guessed
+    at. It is then missing from the before AND the after set, so it never
+    appears in the difference between them, and a clean destroy still catches it
+    through the inventory fallback.
+    """
+    try:
+        state = db.project_dir(project_id) / "terraform.tfstate"
+    except Exception:  # noqa: BLE001 -- a helper here never fails the run
+        return None
+    if not state.exists():
+        return []
+    try:
+        data = json.loads(state.read_text() or "{}")
+    except (OSError, ValueError):
+        return None
+    names = []
+    for r in (data.get("resources") or []):
+        if r.get("mode") == "data" or r.get("type") != "libvirt_domain":
+            continue
+        for inst in (r.get("instances") or []):
+            nm = str(((inst.get("attributes") or {}).get("name")) or "").strip()
+            if nm:
+                names.append(nm)
+    return names
+
+
+def _casualties(before, after, rc: int, inventory) -> list[str]:
+    """The machines a destroy removed, by name.
+
+    `before` and `after` are _domain_names_in_state readings taken around the
+    destroy; either is None when the state could not be read.
+
+    Terraform removes a resource from state as it destroys it, one at a time,
+    whatever happens afterwards -- so when both readings are good, the
+    difference is a FACT about what went, and the exit code is not consulted.
+    That is the point: a destroy that tore down six of eight machines and then
+    failed used to disenrol none of them.
+
+    With no usable state reading there is nothing to diff, and the old rule is
+    the best available: on a clean exit everything this project built is gone,
+    and on a failure we do not know, so we touch nothing. Guessing in the other
+    direction would disenrol a live fleet.
+    """
+    if before is not None and after is not None:
+        return sorted(set(before) - set(after))
+    return [n for n in (inventory or []) if n] if rc == 0 else []
+
+
 def _is_base_volume(res: dict) -> bool:
     """A shared base image: the downloaded qcow2 every VM in a group clones from.
     infra.py names these resources base_<group slug>, one per group."""
@@ -1213,6 +1269,11 @@ def launch(run_id: int) -> None:
         # be checked against the result rather than asserted. See the check below.
         _base_before = (_kept_base_volumes(run["project_id"])
                         if action == "destroy" else set())
+        # AND WHICH MACHINES EXIST, by name, recorded the same way and for the
+        # same reason: so what the destroy removed can be read off the result
+        # instead of assumed from the exit code.
+        _vms_before = (_domain_names_in_state(run["project_id"])
+                       if action == "destroy" else None)
         # Set when the targeted destroy has already been tried and failed, so the
         # retry below builds the plain command instead of the same one again.
         _destroy_untargeted = [False]
@@ -1390,31 +1451,56 @@ def launch(run_id: int) -> None:
                 elif still:
                     emit(f"-- SLEP: {len(still)} base image(s) survived the destroy as "
                          f"intended; the next apply clones them.")
+            # WHATEVER WAS DESTROYED COMES OUT OF THE CONTROLLER -- including
+            # after a destroy that failed part-way.
+            #
+            # A destroyed VM cannot disenroll itself: disenroll_agent.sh runs ON
+            # the host and signs with the agent secret in its state file, and
+            # both went with the disk. So nothing ever told the Controller, and
+            # the next build enrolled the same hostnames on new DHCP leases as
+            # brand-new agents beside the dead ones. Two runs, sixteen records
+            # for eight machines.
+            #
+            # THIS USED TO BE GATED ON rc == 0, and the names came from the whole
+            # project inventory. Both are wrong for the case that actually
+            # happens: a destroy that tears down six machines of eight and then
+            # fails leaves six dead agents enrolled for ever, because the exit
+            # code was not zero and nothing asked what had already gone.
+            #
+            # Terraform records what it destroyed by REMOVING IT FROM STATE, one
+            # resource at a time, whatever happens afterwards. So the names that
+            # were in state before and are not in it now are exactly the
+            # casualties -- a fact about what happened, not an inference from
+            # the exit code. A clean destroy still reaches every machine, since
+            # all of them leave state.
+            _vms_after = _domain_names_in_state(run["project_id"])
+            _inv = []
+            if _vms_before is None or _vms_after is None:
+                # Only needed for the fallback, and it must be read BEFORE the
+                # reconcile below empties it.
+                try:
+                    from .. import app as _app
+                    _inv = [h.get("name") for h in
+                            _app._infra_inventory_hosts(run["project_id"])]
+                except Exception:  # noqa: BLE001
+                    _inv = []
+            _gone = _casualties(_vms_before, _vms_after, rc, _inv)
+            if _gone:
+                try:
+                    from .. import app as _app
+                    _app._disenroll_infra_hosts(run["project_id"], _gone, emit=emit)
+                except Exception:  # noqa: BLE001 — a destroy is not failed by this
+                    pass
             if rc == 0:
                 # THE MACHINES ARE GONE; TAKE THEM OUT OF THE INVENTORY. Without
                 # this they stayed listed for ever, and the next pipeline's
                 # Ansible step tried to reach every one of them -- a run that
                 # built one VM reported 8/9 failed and cancelled its Enroll step,
                 # so the machine that DID build was never registered.
-                # AND OUT OF THE CONTROLLER. A destroyed VM cannot disenroll
-                # itself -- disenroll_agent.sh runs ON the host and signs with
-                # the agent secret in its state file, and both went with the
-                # disk -- so nothing ever told the Controller, and the next
-                # build enrolled the same hostnames on new DHCP leases as
-                # brand-new agents beside the dead ones. Two runs, sixteen
-                # records for eight machines.
                 #
-                # The names come from the project's inventory, read BEFORE the
-                # reconcile below empties it. That ordering is the whole of the
-                # scoping: only machines this project recorded are touched.
-                try:
-                    from .. import app as _app
-                    _gone = [h.get("name") for h in
-                             _app._infra_inventory_hosts(run["project_id"])]
-                    if _gone:
-                        _app._disenroll_infra_hosts(run["project_id"], _gone, emit=emit)
-                except Exception:  # noqa: BLE001 — a destroy is not failed by this
-                    pass
+                # Still gated on success, deliberately, and unlike the disenroll
+                # above: emptying the inventory after a PARTIAL destroy would
+                # drop the machines that survived it, and those are still real.
                 try:
                     from .. import app as _app
                     _app._reconcile_project_inventory(run["project_id"], [], emit=emit)

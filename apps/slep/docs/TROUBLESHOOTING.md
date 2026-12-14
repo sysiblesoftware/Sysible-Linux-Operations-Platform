@@ -134,6 +134,28 @@ cached ticket, which is what broke when a dispatch outlived the ticket.
 
 ## Projects, inventories and pipelines
 
+### Destroyed VMs are still listed in the Controller
+
+A destroyed VM cannot disenroll itself: `disenroll_agent.sh` runs **on** the
+host and signs with the agent secret in its state file, and both went with the
+disk. The destroy has to tell the Controller, and it does.
+
+What it removes is what it actually destroyed, read from Terraform state before
+and after the run — not the project's whole inventory, and not conditional on
+the destroy exiting cleanly. A destroy that tears down six machines of eight and
+then fails disenrolls those six; the two survivors keep their records.
+
+If dead hosts are still listed:
+
+- they were destroyed by a build older than this behaviour — remove them from
+  the Controller by hand, once;
+- or the project has no Controller resolved, or the Controller could not be
+  reached. The run log says which, in a line beginning `-- SLEP:`. The destroy
+  itself is not failed by this.
+
+Hosts destroyed outside SLEP — `virsh destroy`, or a Terraform run from your own
+shell — are not seen by any of this, and stay enrolled.
+
 ### A new project's pipeline step targeted another project's inventory
 
 Fixed. If a run touched hosts from a different project, this is it — check the
