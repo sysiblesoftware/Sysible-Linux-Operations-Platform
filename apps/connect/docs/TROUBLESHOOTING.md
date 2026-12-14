@@ -3,7 +3,7 @@
 Keyed on what you saw.
 
 See also: [SECURITY_REVIEW.md](SECURITY_REVIEW.md) ·
-[platform-wide troubleshooting](../../../docs/TROUBLESHOOTING.md)
+[platform-wide troubleshooting](https://github.com/sysiblesoftware/sysible-linux-operations-platform/blob/main/docs/TROUBLESHOOTING.md)
 
 ---
 
