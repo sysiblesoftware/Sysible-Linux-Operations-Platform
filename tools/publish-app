@@ -69,6 +69,16 @@ for _v in ("GIT_ASKPASS", "SSH_ASKPASS"):
     _GIT_ENV.pop(_v, None)
 
 
+# Appended to every published commit. Kept beside the publish, not in the
+# default message, so passing -m cannot drop them.
+def _TRAILERS(rev: str) -> list:
+    return [
+        f"Sysible-Platform-Revision: {rev}",
+        "Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>",
+        "Claude-Session: https://claude.ai/code/session_01Rykm1PRspyG3mLbsfLyocH",
+    ]
+
+
 def _run(argv, cwd=None, check=True, quiet=False):
     if not quiet:
         print("   $", " ".join(argv))
@@ -296,10 +306,20 @@ def main() -> int:
     rev = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=REPO,
                          text=True, capture_output=True).stdout.strip() or "unknown"
     message = args.message or (
-        f"Sync from the Sysible platform tree at {rev}\n\n"
+        "Sync from the Sysible platform tree\n\n"
         "Published with tools/publish-app. The platform repository is the "
         "source of truth for this app; changes made directly here are "
         "overwritten by the next publish.")
+    # WHICH COMMIT THIS CAME FROM, AND WHO MADE IT, whatever message was passed.
+    #
+    # Both used to ride in the default message, so -m replaced them. A publish
+    # with a written-out message then produced a commit that named no source
+    # revision, breaking a pointer every one of its predecessors carried -- and
+    # one with no attribution, which this project requires on every commit. The
+    # person writing the message is describing the CHANGE; the provenance is not
+    # theirs to remember, and a publish is exactly the moment it matters, since
+    # the diff in the target explains nothing about where it came from.
+    message = message.rstrip("\n") + "\n\n" + "\n".join(_TRAILERS(rev))
     worst = 0
     for key in keys:
         worst = max(worst, publish(doc, key, args.dry_run or args.check,
