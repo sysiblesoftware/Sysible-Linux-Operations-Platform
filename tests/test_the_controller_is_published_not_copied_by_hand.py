@@ -350,3 +350,48 @@ def test_the_standalone_guards_are_not_reported_as_drift(target):
         (target / rel).write_text("def test_scoped_copy():\n    pass\n", encoding="utf-8")
     p = _run(target, "--check")
     assert p.returncode == 0, p.stdout + p.stderr
+
+
+def test_no_published_file_links_outside_apps_controller():
+    """A relative path that escapes apps/controller is true in ONE of the trees.
+
+    apps/controller/docs/TROUBLESHOOTING.md pointed at
+    ../../../docs/TROUBLESHOOTING.md -- SLOP's platform-wide guide, which from
+    there resolves correctly here and lands outside the repository entirely once
+    published. The publish put it in the standalone copy, where that link is
+    broken, and it is read by somebody who is already stuck.
+
+    Said in prose instead, which is true in both. This checks every publishable
+    text file rather than the one that was wrong, because the next one will be a
+    different file.
+    """
+    import importlib.util
+    import re
+    # The tool's filename has a hyphen, so it cannot be imported by name. Load
+    # it rather than re-deriving which files publish: a second copy of that rule
+    # here would be free to drift from the one that does the publishing, which
+    # is the exact failure this whole file exists to catch.
+    spec = importlib.util.spec_from_file_location("publish_controller", TOOL)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    bad = []
+    for rel in mod.publishable(SRC):
+        if Path(rel).suffix.lower() not in (".md", ".html", ".htm", ".txt"):
+            continue
+        f = SRC / rel
+        text = f.read_text(encoding="utf-8", errors="ignore")
+        for m in re.finditer(r"""(?:\]\(|href=["'])([^)"'#]+)""", text):
+            link = m.group(1).strip()
+            if not link or "://" in link or link.startswith(("/", "mailto:", "data:")):
+                continue
+            if ".." not in link:
+                continue
+            resolved = (f.parent / link.split("#")[0]).resolve()
+            try:
+                resolved.relative_to(SRC.resolve())
+            except ValueError:
+                bad.append(f"{rel} -> {link}")
+    assert not bad, (
+        "these links leave apps/controller, so they break when the Controller "
+        f"is published on its own: {bad}")
