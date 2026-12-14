@@ -189,3 +189,28 @@ def test_an_org_aware_app_is_not_told_its_grant_is_inert(idp):
     aware = row.split('elif g["app"] in _ORG_AWARE_APPS:')[1][:160]
     assert "not enforced" not in aware and "only" not in aware, \
         "a grant in an app that honours the scope is still labelled as not working"
+
+
+# ------------------------------- Administration does not point at itself
+
+def test_slep_has_no_organizations_tab_inside_administration(idp):
+    """Reported as "a strange tab... redundant", and it was.
+
+    Administration owns organizations: the IdP holds them, /auth/verify answers
+    which ones a user is in, and the gateway stamps it. SLEP reads that and
+    keeps its own orgs and teams only as a fallback for a standalone install.
+
+    So Apps -> SLEP -> Organizations opened a panel whose own first paragraph
+    says "Who is in which organization is set in Sysible Administration, not
+    here" -- a tab, inside Administration, telling you to go to Administration.
+    """
+    import app as m
+    tabs = [t for t, _label, _desc in m._APP_ADMIN["slep"][2]]
+    assert "organizations" not in tabs, tabs
+    assert tabs, "removing it must not leave SLEP with no embedded admin at all"
+
+
+def test_access_is_still_where_organizations_live(idp):
+    """The other half: it is only redundant because Administration has it."""
+    import app as m
+    assert any(key == "access" for key, _href, _label in m._ADMIN_SECTIONS)

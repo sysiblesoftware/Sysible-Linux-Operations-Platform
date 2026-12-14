@@ -2592,7 +2592,13 @@ _APP_ADMIN = {
         ("audit", "Audit log", "Privileged Controller actions."),
     ]),
     "slep": ("Sysible Linux Engineering Platform", "/slep/?view={tab}", [
-        ("organizations", "Organizations", "Who the work belongs to."),
+        # NO "Organizations" TAB. Administration owns organizations now -- the
+        # IdP holds them, /auth/verify answers which ones a user is in, and the
+        # gateway stamps it; SLEP reads that and keeps its own orgs/teams only
+        # as a fallback for a standalone install. So this tab opened a panel
+        # whose own first paragraph says "Who is in which organization is set in
+        # Sysible Administration, not here" -- a tab, inside Administration,
+        # pointing at Administration. Administration · Access is the one place.
         ("users", "Users", "Membership and roles within this platform."),
         ("credentials", "Credentials", "Stored secrets used by runs."),
         ("jumphosts", "Jump Hosts", "Bastions runs reach hosts through."),
