@@ -33,7 +33,7 @@ from conftest import drain_updates_sweeps
 def quiet(monkeypatch):
     """No real fleet, and a sweep whose duration we control."""
     srv.app.dependency_overrides[srv.require_login] = lambda: "tester"
-    monkeypatch.setattr(srv, "_with_live_reachability", lambda h: h)
+    monkeypatch.setattr(srv, "_with_live_facts", lambda h: h)
     monkeypatch.setattr(srv, "_fleet_ids_or_none", lambda: None)
     srv._UPDATES_CACHE["hosts"] = None
     srv._UPDATES_CACHE["ts"] = 0
