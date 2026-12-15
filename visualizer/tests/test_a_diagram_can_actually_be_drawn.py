@@ -173,7 +173,7 @@ def test_a_shape_can_be_added(page):
     pg, errors, _ = page
     _open_diagrams(pg)
     before = len(_shapes(pg))
-    pg.click("#diag-add-box")
+    pg.click("#diag-add-server")
     assert len(_shapes(pg)) == before + 1, "clicking Box added nothing to the canvas"
     assert not errors, errors
 
@@ -206,7 +206,10 @@ def test_a_shape_can_be_dragged_to_a_new_place(page):
 def test_two_shapes_can_be_connected(page):
     pg, errors, _ = page
     _open_diagrams(pg)
-    pg.click("#diag-add-store")
+    # Through the picker, which is how the fifteen kinds without a shortcut
+    # button are reached.
+    pg.select_option("#diag-kind", "store")
+    pg.click("#diag-add")
     ids = _shapes(pg)
     assert len(ids) >= 2
 
@@ -431,3 +434,143 @@ def test_the_export_uses_the_theme_the_author_drew_in(page, tmp_path):
     got.value.save_as(str(out2))
     assert '#0b1016' in out2.read_text(encoding="utf-8").lower()
     assert not errors, errors
+
+
+# ------------------------------------------- joining things up by dragging
+
+def _port(pg, shape_id, which=1):
+    """One of a shape's four connection dots, in screen pixels. Index order is
+    the markup's: top, right, bottom, left."""
+    return pg.eval_on_selector_all(
+        f'.dshape[data-id="{shape_id}"] .dport',
+        "els => els.map(e => e.getBoundingClientRect().toJSON())")[which]
+
+
+def _edges(pg):
+    return pg.eval_on_selector_all("#diag-svg .dedge", "e => e.map(x => x.dataset.id)")
+
+
+def _drag(pg, frm, to):
+    a = _port(pg, frm)
+    b = _box(pg, to)
+    pg.mouse.move(a["x"] + a["width"] / 2, a["y"] + a["height"] / 2)
+    pg.mouse.down()
+    pg.mouse.move(b["x"] + b["width"] / 2, b["y"] + b["height"] / 2, steps=8)
+    pg.mouse.up()
+
+
+def _shove(pg, shape_id, dx, dy):
+    """Drag a shape by its middle. New shapes are dropped in a cascade 18px
+    apart, so two of them land on top of each other and the lower one's
+    connection points are behind the upper one -- the same as any two
+    overlapping shapes anywhere. Pull them apart first, as a person would."""
+    b = _box(pg, shape_id)
+    pg.mouse.move(b["x"] + b["width"] / 2, b["y"] + b["height"] / 2)
+    pg.mouse.down()
+    pg.mouse.move(b["x"] + b["width"] / 2 + dx, b["y"] + b["height"] / 2 + dy, steps=8)
+    pg.mouse.up()
+
+
+@pytest.fixture(scope="module")
+def two(page):
+    """A diagram of its own with exactly two shapes, so the drag tests do not
+    depend on what the drawing tests left behind."""
+    pg, errors, _ = page
+    _open_diagrams(pg)
+    pg.once("dialog", lambda d: d.accept("Routes"))
+    pg.click("#diag-new")
+    pg.wait_for_function(
+        "() => document.querySelector('#diag-pick').selectedOptions[0].text === 'Routes'")
+    pg.click("#diag-add-server")
+    pg.select_option("#diag-kind", "router")
+    pg.click("#diag-add")
+    ids = _shapes(pg)
+    assert len(ids) == 2, ids
+    _shove(pg, ids[1], 250, 150)
+    assert _box(pg, ids[0])["x"] + _box(pg, ids[0])["width"] < _box(pg, ids[1])["x"], (
+        "the two shapes still overlap, so one's connection points are behind the other")
+    return pg, errors, ids
+
+
+def test_a_shape_offers_connection_points(two):
+    """The discoverability fix. Connect-then-click existed and worked and
+    nobody found it; a dot on the edge of a box is where everyone looks."""
+    pg, errors, ids = two
+    dots = pg.eval_on_selector_all(f'.dshape[data-id="{ids[0]}"] .dport', "e => e.length")
+    assert dots == 4, f"{dots} connection points, expected one per edge"
+    assert not errors, errors
+
+
+def test_dragging_from_one_to_another_draws_a_line(two):
+    pg, errors, ids = two
+    _drag(pg, ids[0], ids[1])
+    assert len(_edges(pg)) == 1, f"the drag drew {len(_edges(pg))} lines"
+    assert not errors, errors
+
+
+def test_dragging_it_back_makes_the_route_two_way(two):
+    """Asked for as "routes from icons to others back and forth". Drawing it
+    back again is the gesture; an arrow at both ends is the result."""
+    pg, errors, ids = two
+    _drag(pg, ids[1], ids[0])
+
+    assert len(_edges(pg)) == 1, (
+        "dragging back added a second line instead of making the first two-way; "
+        "two lines between the same pair sit exactly on top of each other")
+    assert pg.eval_on_selector("#diag-svg .dedge line",
+                               "e => e.getAttribute('marker-start')"), (
+        "the line has no arrowhead at the far end")
+
+
+def test_dragging_it_back_again_takes_the_second_arrow_off(two):
+    """The gesture is its own undo, which is the only way to remove it."""
+    pg, errors, ids = two
+    _drag(pg, ids[1], ids[0])
+    assert not pg.eval_on_selector("#diag-svg .dedge line",
+                                   "e => e.getAttribute('marker-start')")
+    assert len(_edges(pg)) == 1
+
+
+def test_dragging_the_same_way_twice_changes_nothing(two):
+    """There is already a line saying exactly that."""
+    pg, errors, ids = two
+    before = pg.eval_on_selector("#diag-svg .dedge line",
+                                 "e => e.getAttribute('marker-start')")
+    _drag(pg, ids[0], ids[1])
+    assert len(_edges(pg)) == 1
+    assert pg.eval_on_selector("#diag-svg .dedge line",
+                               "e => e.getAttribute('marker-start')") == before
+
+
+# ------------------------------------------------------- more than five kinds
+
+def test_the_picker_offers_every_kind(page):
+    pg, errors, _ = page
+    _open_diagrams(pg)
+    kinds = pg.eval_on_selector_all("#diag-kind option", "e => e.map(o => o.value)")
+    for want in ("server", "hypervisor", "vm", "router", "switch", "firewall",
+                 "balancer", "storage", "container", "user", "cloud", "store",
+                 "zone", "note"):
+        assert want in kinds, f"{want} is not offered: {kinds}"
+
+
+def test_a_kind_with_a_glyph_draws_one(page):
+    pg, errors, _ = page
+    _open_diagrams(pg)
+    pg.select_option("#diag-kind", "router")
+    pg.click("#diag-add")
+    sid = _shapes(pg)[-1]
+    paths = pg.eval_on_selector_all(f'.dshape[data-id="{sid}"] g path', "e => e.length")
+    assert paths >= 1, "a router was drawn with no mark to tell it from a box"
+    assert not errors, errors
+
+
+def test_the_export_leaves_out_the_connection_points(page, tmp_path):
+    """They exist to be dragged from, not to appear in somebody's document."""
+    pg, errors, _ = page
+    _open_diagrams(pg)
+    with pg.expect_download() as got:
+        pg.click("#diag-svg-btn")
+    out = tmp_path / "ports.svg"
+    got.value.save_as(str(out))
+    assert "dport" not in out.read_text(encoding="utf-8")

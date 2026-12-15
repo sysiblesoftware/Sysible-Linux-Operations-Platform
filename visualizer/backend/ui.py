@@ -134,6 +134,10 @@ user-select:none;-webkit-user-select:none;cursor:default;background:var(--bg)}
 .diag-card .dshape{cursor:move}
 .diag-card .dedge{cursor:pointer}
 .diag-card .dhandle{cursor:nwse-resize}
+/* Ports are in the markup on every shape and invisible until the pointer is
+   over it -- a canvas showing four dots on every box at all times is noise. */
+.diag-card .dport{opacity:0;cursor:crosshair;transition:opacity .08s}
+.diag-card .dshape:hover .dport{opacity:1}
 #bar-diag select{min-width:9rem}
 .topo-card svg.grabbing{cursor:grabbing}
 .topo-legend{display:flex;gap:1.1em;flex-wrap:wrap;align-items:center;padding:.55em .9em;
@@ -743,12 +747,57 @@ document.addEventListener('DOMContentLoaded',()=>{
  * with the markup, so what you see is what lands in the file.
  */
 const DIAG = '__diagrams__';   // a view key, like TOPO above
+/* The kinds you can place. Reported as "there are a lot more icons that should
+ * be used, routers, servers, hypervisors, etc" -- five generic boxes do not
+ * draw an estate.
+ *
+ * MOST OF THEM ARE A RECTANGLE WITH A GLYPH, not a bespoke silhouette, and
+ * that is deliberate. A router and a switch drawn as two different outlines are
+ * two shapes to get wrong at every size, and at the zoom a whole-estate diagram
+ * is read at they are indistinguishable anyway. One body with a small mark in
+ * the corner stays legible, resizes without distorting, and makes adding a
+ * sixteenth kind one line rather than a new path. The cloud and the cylinder
+ * keep their own outlines because those two ARE the convention -- a rectangle
+ * labelled "database" reads as a service, not a store.
+ *
+ * `tone` picks the palette entry, so kinds that mean similar things look
+ * related: anything that routes packets is network-coloured, anything that
+ * holds data is store-coloured.
+ */
 const SHAPE_KINDS = {
-  box:   { label: 'Box',      w: 170, h: 74 },
-  zone:  { label: 'Zone',     w: 320, h: 220 },
-  store: { label: 'Store',    w: 150, h: 86 },
-  cloud: { label: 'Cloud',    w: 180, h: 96 },
-  note:  { label: 'Note',     w: 190, h: 80 },
+  server:     { label: 'Server',     w: 170, h: 74, tone: 'box',   icon: 'server' },
+  hypervisor: { label: 'Hypervisor', w: 180, h: 80, tone: 'box',   icon: 'hypervisor' },
+  vm:         { label: 'VM',         w: 160, h: 70, tone: 'box',   icon: 'vm' },
+  container:  { label: 'Container',  w: 160, h: 70, tone: 'box',   icon: 'container' },
+  service:    { label: 'Service',    w: 170, h: 70, tone: 'box',   icon: 'service' },
+  router:     { label: 'Router',     w: 150, h: 70, tone: 'net',   icon: 'router' },
+  switch:     { label: 'Switch',     w: 150, h: 70, tone: 'net',   icon: 'switch' },
+  firewall:   { label: 'Firewall',   w: 160, h: 70, tone: 'alert', icon: 'firewall' },
+  balancer:   { label: 'Load bal.',  w: 160, h: 70, tone: 'net',   icon: 'balancer' },
+  store:      { label: 'Database',   w: 150, h: 86, tone: 'store', icon: '' },
+  storage:    { label: 'Storage',    w: 160, h: 72, tone: 'store', icon: 'storage' },
+  cloud:      { label: 'Cloud',      w: 180, h: 96, tone: 'cloud', icon: '' },
+  user:       { label: 'People',     w: 150, h: 70, tone: 'cloud', icon: 'user' },
+  zone:       { label: 'Zone',       w: 320, h: 220, tone: 'zone', icon: '' },
+  note:       { label: 'Note',       w: 190, h: 80, tone: 'note',  icon: '' },
+  box:        { label: 'Box',        w: 170, h: 74, tone: 'box',   icon: '' },
+};
+
+/* One 16x16 glyph per kind, drawn stroked so it inherits the shape's own ink
+ * and stays visible in both themes without a second palette. Paths only --
+ * an icon font would be a download this console does not make. */
+const SHAPE_ICONS = {
+  server: 'M2 3h12v4H2zM2 9h12v4H2zM4.4 5h.1M4.4 11h.1',
+  hypervisor: 'M1.6 4.2h12.8v7.6H1.6zM4 6.3h3v3.4H4zM9 6.3h3v3.4H9z',
+  vm: 'M2 3h12v8H2zM6 13h4M8 11v2',
+  container: 'M2.4 5.1 8 2.4l5.6 2.7v5.8L8 13.6 2.4 10.9zM8 8l5.6-2.9M8 8v5.6M8 8 2.4 5.1',
+  service: 'M8 2.6a5.4 5.4 0 1 0 .01 0zM2.6 8h10.8M8 2.6c1.8 2 1.8 8.8 0 10.8M8 2.6c-1.8 2-1.8 8.8 0 10.8',
+  router: 'M2 9.5h12v3.5H2zM4.3 11.2h.1M8 7.6V3.2M8 3.2 6.2 5M8 3.2 9.8 5M12 7.6V3.2',
+  switch: 'M2 9.5h12v3.5H2zM4.3 11.2h.1M4.6 7.3V3.4M4.6 3.4 3 5M11.4 3.4v3.9M11.4 7.3 13 5.6',
+  firewall: 'M1.8 3.4h12.4v9.2H1.8zM1.8 6.5h12.4M1.8 9.5h12.4M5.6 3.4v3.1M10.2 3.4v3.1M7.9 6.5v3M4 9.5v3.1M12 9.5v3.1',
+  balancer: 'M8 2.4v4M8 6.4 3.4 9.6M8 6.4l4.6 3.2M2 9.6h2.8M11.2 9.6H14M3.4 12.4h.1M8 12.4h.1M12.6 12.4h.1',
+  storage: 'M2 4.4h12v3H2zM2 8.6h12v3H2zM4.3 5.9h.1M4.3 10.1h.1M11 5.9h1.4M11 10.1h1.4',
+  user: 'M8 3.2a2.3 2.3 0 1 0 .01 0zM3.4 13.2c0-2.6 2-4.2 4.6-4.2s4.6 1.6 4.6 4.2',
 };
 const DW = 2400, DH = 1500;             // the drawing surface, in its own units
 const GRID = 10;
@@ -835,6 +884,8 @@ const DINK_DARK = {
   store: { fill: '#1b2b26', stroke: '#4f9d80', text: '#e4f2ec' },
   cloud: { fill: '#241f33', stroke: '#8a76c9', text: '#ece7f7' },
   note:  { fill: '#2c2718', stroke: '#b99a3f', text: '#f4eeda' },
+  net:   { fill: '#17262b', stroke: '#4f94a6', text: '#dff0f4' },
+  alert: { fill: '#2e1d1d', stroke: '#c06565', text: '#f6e4e4' },
   paper: '#0b1016', line: '#7f93ab', lineOn: '#8ab4f8',
   chip: '#0f151d', chipText: '#c9d6e4',
 };
@@ -844,6 +895,8 @@ const DINK_LIGHT = {
   store: { fill: '#e6f5ee', stroke: '#2f8a68', text: '#16352a' },
   cloud: { fill: '#f0ecfa', stroke: '#6a55b0', text: '#241d3a' },
   note:  { fill: '#fdf5dd', stroke: '#a8801c', text: '#3b3115' },
+  net:   { fill: '#e6f3f7', stroke: '#2b7f96', text: '#122a31' },
+  alert: { fill: '#fdeaea', stroke: '#b44b4b', text: '#3a1717' },
   paper: '#ffffff', line: '#5a6b7d', lineOn: '#1b61c4',
   chip: '#ffffff', chipText: '#36475a',
 };
@@ -855,7 +908,8 @@ function dPal() {
 
 function dShapeSvg(s, selected) {
   const pal = dPal();
-  const ink = pal[s.kind] || pal.box;
+  const spec = SHAPE_KINDS[s.kind] || SHAPE_KINDS.box;
+  const ink = pal[spec.tone] || pal.box;
   const sel = selected ? ' stroke-width="3"' : ' stroke-width="1.6"';
   let body;
   if (s.kind === 'cloud') {
@@ -881,13 +935,29 @@ function dShapeSvg(s, selected) {
       + '" rx="' + (s.kind === 'note' ? 3 : 9) + '" fill="' + ink.fill
       + '" stroke="' + ink.stroke + '"' + sel + dash + '/>';
   }
+  /* The kind's mark, top-left, at a FIXED size rather than scaled with the
+   * shape: a router stretched to 400px wide is still a router, and a glyph
+   * that grew with it would read as a second object. Hidden on a shape too
+   * small to hold both it and a name. */
+  const glyph = SHAPE_ICONS[spec.icon];
+  const roomy = s.w >= 110 && s.h >= 46;
+  const mark = (glyph && roomy)
+    ? '<g transform="translate(' + (s.x + 10) + ',' + (s.y + 9) + ') scale(0.9)"'
+      + ' fill="none" stroke="' + ink.stroke + '" stroke-width="1.35"'
+      + ' stroke-linecap="round" stroke-linejoin="round" opacity="0.95">'
+      + '<path d="' + glyph + '"/></g>'
+    : '';
   /* A zone is a container, so its name sits at the top out of the way of
    * whatever is dropped inside it; everything else is labelled in the middle. */
   const top = s.kind === 'zone';
   const lines = dWrap(s.label, s.w - 18, top ? 1 : 3);
   const size = s.kind === 'zone' ? 13 : 14;
+  /* A glyph in the corner steals the top of the box, so the name sits a little
+   * lower on the kinds that have one -- otherwise a two-line label runs into
+   * it on a default-sized shape. */
+  const drop = mark ? 7 : 0;
   const y0 = top ? s.y + 20
-    : s.y + s.h / 2 - ((lines.length - 1) * (size + 3)) / 2 + 5;
+    : s.y + s.h / 2 - ((lines.length - 1) * (size + 3)) / 2 + 5 + drop;
   const text = lines.map((ln, i) =>
     '<text x="' + (top ? s.x + 12 : s.x + s.w / 2) + '" y="' + (y0 + i * (size + 3))
     + '" fill="' + ink.text + '" font-size="' + size
@@ -901,11 +971,33 @@ function dShapeSvg(s, selected) {
    * click and no dblclick are ever dispatched. Everything selection does is
    * now an attribute edit on nodes that stay put. */
   const shown = selected && dCanWrite;
+  /* FOUR CONNECTION PORTS, one per edge, drawn on every shape and revealed on
+   * hover. Reported as "there is no way to connect the icons": there was one --
+   * select a shape, press Connect, click the target -- and nobody found it,
+   * because a modal two-step hidden behind a toolbar button is not how anyone
+   * expects to draw a line. Dragging from the edge of a box to another box is.
+   * The button stays for anyone who has learnt it.
+   *
+   * Always in the markup and shown by attribute, for the same reason the resize
+   * handle is: adding nodes under the pointer is what stops a click completing.
+   */
+  const ports = ['M', s.x + s.w / 2, s.y, 'E', s.x + s.w, s.y + s.h / 2,
+                 'S', s.x + s.w / 2, s.y + s.h, 'W', s.x, s.y + s.h / 2];
+  let portMarkup = '';
+  if (s.kind !== 'zone' && dCanWrite) {
+    for (let i = 0; i < ports.length; i += 3) {
+      portMarkup += '<circle class="dport" data-port="' + s.id + '" cx="' + ports[i + 1]
+        + '" cy="' + ports[i + 2] + '" r="5.5" fill="' + pal.lineOn
+        + '" stroke="' + pal.paper + '" stroke-width="1.5"/>';
+    }
+  }
+
   const handle = '<rect class="dhandle" data-handle="' + s.id + '" x="' + (s.x + s.w - 7)
     + '" y="' + (s.y + s.h - 7) + '" width="14" height="14" rx="3" fill="#8ab4f8"'
     + ' stroke="#0b1016" stroke-width="1.5" opacity="' + (shown ? 1 : 0) + '"'
     + ' pointer-events="' + (shown ? 'all' : 'none') + '"/>';
-  return '<g class="dshape" data-id="' + s.id + '">' + body + text + handle + '</g>';
+  return '<g class="dshape" data-id="' + s.id + '">' + body + mark + text
+    + handle + portMarkup + '</g>';
 }
 
 function dEdgeSvg(e, selected) {
@@ -918,7 +1010,10 @@ function dEdgeSvg(e, selected) {
   let out = '<g class="dedge" data-id="' + e.id + '">'
     + '<line x1="' + p1.x + '" y1="' + p1.y + '" x2="' + p2.x + '" y2="' + p2.y
     + '" stroke="' + col + '" stroke-width="' + (selected ? 3 : 1.8)
-    + '" marker-end="url(#darrow)"' + dash + '/>'
+    + '" marker-end="url(#darrow)"'
+    /* One marker definition serves both ends: it is declared
+     * orient="auto-start-reverse", which exists for exactly this. */
+    + (e.both ? ' marker-start="url(#darrow)"' : '') + dash + '/>'
     /* A 1.8px line is a 1.8px click target. This invisible one is what the
      * pointer actually hits, so selecting an edge does not need a steady hand. */
     + '<line x1="' + p1.x + '" y1="' + p1.y + '" x2="' + p2.x + '" y2="' + p2.y
@@ -952,6 +1047,7 @@ function dSvgMarkup(forExport) {
    * the resize handles are present-but-hidden on screen, and the fat invisible
    * lines exist only to be clicked. */
   body = body.replace(/<rect class="dhandle"[^>]*\/>/g, '')
+             .replace(/<circle class="dport"[^>]*\/>/g, '')
              .replace(/<line[^>]*stroke="transparent"[^>]*\/>/g, '');
   const box = dBounds(28);
   return '<svg xmlns="http://www.w3.org/2000/svg" width="' + Math.round(box.w)
@@ -988,9 +1084,13 @@ function dHint() {
   const st = $('#diag-hint');
   if (!st) return;
   st.textContent = dConnectFrom
-      ? 'Now click the shape to connect it to. Esc cancels.'
-      : (dSel ? 'Enter renames · Delete removes · drag the corner to resize'
-              : (dDoc.shapes.length ? '' : 'Add a shape to start.'));
+    ? 'Now click the shape to connect it to. Esc cancels.'
+    : (dSel && dSel.kind === 'edge'
+        ? 'Enter labels this route · Delete removes it · drag it the other way for a two-way arrow'
+        : (dSel ? 'Enter renames · Delete removes · drag the corner to resize'
+                : (dDoc.shapes.length
+                    ? 'Drag from the edge of a shape to another to join them.'
+                    : 'Add a shape to start.')));
 }
 
 /* --------------------------------------------------------------- the mouse */
@@ -1071,6 +1171,27 @@ function dOnDown(evt) {
   const shape = evt.target.closest('.dshape');
   const edge = evt.target.closest('.dedge');
 
+  const port = evt.target.closest('[data-port]');
+  if (port && dCanWrite) {
+    /* Start a line. The rubber band is one element appended to the live svg and
+     * moved by attribute, never a re-render: redrawing the canvas mid-drag
+     * would destroy the node the pointer is captured on. */
+    dDrag = { what: 'link', from: port.getAttribute('data-port'),
+              sx: evt.clientX, sy: evt.clientY, moved: false };
+    const band = document.createElementNS('http://www.w3.org/2000/svg', 'line');
+    band.setAttribute('id', 'diag-band');
+    band.setAttribute('stroke', dPal().lineOn);
+    band.setAttribute('stroke-width', '2');
+    band.setAttribute('stroke-dasharray', '5 4');
+    band.setAttribute('pointer-events', 'none');
+    band.setAttribute('x1', port.getAttribute('cx'));
+    band.setAttribute('y1', port.getAttribute('cy'));
+    band.setAttribute('x2', port.getAttribute('cx'));
+    band.setAttribute('y2', port.getAttribute('cy'));
+    svg.appendChild(band);
+    dCapture(evt);
+    return;
+  }
   if (handle && dCanWrite) {
     const s = dShape(handle.getAttribute('data-handle'));
     dDrag = { what: 'resize', id: s.id, ox: at.x - (s.x + s.w), oy: at.y - (s.y + s.h),
@@ -1125,6 +1246,12 @@ function dOnMove(evt) {
         && Math.abs(evt.clientY - dDrag.sy) < DRAG_SLOP) return;
     dDrag.moved = true;
   }
+  if (dDrag.what === 'link') {
+    const band = $('#diag-band');
+    const at = dPoint(evt);
+    if (band) { band.setAttribute('x2', at.x); band.setAttribute('y2', at.y); }
+    return;
+  }
   if (dDrag.what === 'pan') {
     const svg = $('#diag-svg');
     const r = svg.getBoundingClientRect();
@@ -1149,7 +1276,45 @@ function dOnMove(evt) {
   dRender();
 }
 
-function dOnUp() {
+function dOnUp(evt) {
+  if (dDrag && dDrag.what === 'link') {
+    const band = $('#diag-band');
+    if (band) band.remove();
+    /* What is under the pointer at the moment it is released. The pointer is
+     * captured on the canvas, so the event's own target is the canvas and not
+     * the shape -- elementFromPoint is the only thing that answers this. */
+    const over = evt && document.elementFromPoint(evt.clientX, evt.clientY);
+    const target = over && over.closest && over.closest('.dshape');
+    const to = target && target.getAttribute('data-id');
+    if (to && to !== dDrag.from) {
+      /* DRAGGING THE OTHER WAY MAKES IT A TWO-WAY ROUTE, rather than being
+       * refused as a duplicate or stacking a second line exactly on top of the
+       * first where it would be invisible. Asked for as "I should be able to
+       * create routes from icons to others back and forth": the gesture for
+       * "and back again" is to draw it back again, and the result is an arrow
+       * at both ends. Dragging back a third time takes it off, so the gesture
+       * is its own undo.
+       *
+       * A repeat of the SAME direction does nothing: there is already a line
+       * saying exactly that.
+       */
+      const back = dDoc.edges.find((e) => e.from === to && e.to === dDrag.from);
+      const same = dDoc.edges.find((e) => e.from === dDrag.from && e.to === to);
+      if (back) {
+        back.both = !back.both;
+        dMark(true); dRender(); dSelect('edge', back.id);
+      } else if (same) {
+        if (same.both) { same.both = false; dMark(true); dRender(); }
+        dSelect('edge', same.id);
+      } else {
+        const ne = { id: dNewId('e'), from: dDrag.from, to: to, label: '' };
+        dDoc.edges.push(ne);
+        dMark(true); dRender(); dSelect('edge', ne.id);
+      }
+    }
+    dDrag = null;
+    return;
+  }
   if (dDrag && dDrag.what !== 'pan' && dDrag.moved) dMark(true);
   dDrag = null;
 }
@@ -1302,8 +1467,8 @@ async function dLoadList(selectId) {
     if (selectId) sel.value = String(selectId);
   }
   ['diag-new', 'diag-save', 'diag-rename', 'diag-delete', 'diag-connect',
-   'diag-seed', 'diag-add-box', 'diag-add-zone', 'diag-add-store',
-   'diag-add-cloud', 'diag-add-note'].forEach(id => {
+   'diag-seed', 'diag-add', 'diag-add-server', 'diag-add-zone',
+   'diag-add-note'].forEach(id => {
     const b = $('#' + id);
     if (b) b.disabled = !dCanWrite;
   });
@@ -1645,6 +1810,15 @@ function dWire() {
   new MutationObserver(() => { if (!$('#diag').hidden) dRender(); })
     .observe(document.documentElement, { attributeFilter: ['data-theme'] });
 
+  const picker = $('#diag-kind');
+  if (picker) {
+    picker.innerHTML = Object.keys(SHAPE_KINDS)
+      .map(k => '<option value="' + k + '">' + dEsc(SHAPE_KINDS[k].label) + '</option>')
+      .join('');
+  }
+  $('#diag-add').onclick = () => dAdd(picker ? picker.value : 'server');
+  /* The shortcut buttons, for the kinds that get used on every diagram. Bound
+   * by the same loop as before so a button named for any kind works. */
   Object.keys(SHAPE_KINDS).forEach(k => {
     const b = $('#diag-add-' + k);
     if (b) b.onclick = () => dAdd(k);
@@ -1823,11 +1997,16 @@ def page(user: str, role: str) -> str:
         # Grouped that way because the first is used constantly, the second
         # occasionally and the third at the end.
         "<div class=bar id=bar-diag hidden>"
+        # Sixteen kinds will not fit as sixteen buttons, and the four or five
+        # that would fit are the four or five somebody has to make do with --
+        # which is what "there are a lot more icons that should be used" was
+        # about. A picker plus one Add button scales to the seventeenth without
+        # the bar growing, and the three used constantly keep a button each.
+        "<select id=diag-kind title='What to add'></select>"
+        "<button id=diag-add>Add</button>"
         "<span class=seg id=diag-palette>"
-        "<button id=diag-add-box title='A server, service or component'>Box</button>"
+        "<button id=diag-add-server title='A physical or virtual machine'>Server</button>"
         "<button id=diag-add-zone title='A network, site or boundary to group things inside'>Zone</button>"
-        "<button id=diag-add-store title='A database or other store'>Store</button>"
-        "<button id=diag-add-cloud title='The internet, a provider, anything outside'>Cloud</button>"
         "<button id=diag-add-note title='A label or caption'>Note</button>"
         "</span>"
         "<button id=diag-connect aria-pressed=false "
