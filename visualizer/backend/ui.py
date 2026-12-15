@@ -1302,8 +1302,8 @@ async function dLoadList(selectId) {
     if (selectId) sel.value = String(selectId);
   }
   ['diag-new', 'diag-save', 'diag-rename', 'diag-delete', 'diag-connect',
-   'diag-add-box', 'diag-add-zone', 'diag-add-store', 'diag-add-cloud',
-   'diag-add-note'].forEach(id => {
+   'diag-seed', 'diag-add-box', 'diag-add-zone', 'diag-add-store',
+   'diag-add-cloud', 'diag-add-note'].forEach(id => {
     const b = $('#' + id);
     if (b) b.disabled = !dCanWrite;
   });
@@ -1410,6 +1410,203 @@ async function showDiagrams() {
   dWire();
 }
 
+/* ------------------------------------------------------- seeding from the fleet
+ *
+ * The one thing a drawing tool bolted onto a fleet console can do that a
+ * drawing tool cannot: start from what is actually there. /api/topology already
+ * correlates hosts into environments, subnets and hypervisor/guest nesting for
+ * the Fleet Topology view; this turns that answer into shapes.
+ *
+ * IDS ARE STABLE AND DERIVED FROM THE HOST, which is what makes this a sync
+ * rather than a paste. Seeding twice does not duplicate anything: a shape that
+ * is already on the canvas keeps the position and size somebody gave it and
+ * only its label is refreshed, new hosts are placed by the layout below, and
+ * anything hand-drawn is never touched. Rearranging a seeded diagram is
+ * therefore not work that the next seed throws away.
+ *
+ * What it does NOT draw: a line from every host to the Controller. That is a
+ * real relationship -- agents dial the Controller and nothing else -- but on a
+ * fleet of any size it is a hairball that hides the structure the picture
+ * exists to show. Hypervisor-to-guest lines are few and structural, so those
+ * are drawn.
+ */
+const SEED_HOST = { w: 190, h: 70 };
+const SEED_GAP = 22;
+const SEED_PAD = 30;
+const SEED_COLS = 3;            // hosts per row inside a zone
+const SEED_ZONE_COLS = 2;       // zones per row
+
+function dSeedId(label) { return 'fleet:' + label; }
+
+function dSeedGroupOf(n) {
+  /* The same grouping the topology view offers, in the same order of
+   * preference: the environment somebody tagged, else the network the address
+   * says it is on, else an honest "ungrouped" rather than a guess. */
+  return (n.env || '').trim() || (n.subnet || '').trim() || 'Ungrouped';
+}
+
+function dSeedLabel(n) {
+  const bits = [n.label || n.id || 'host'];
+  if (n.ip) bits.push(n.ip);
+  if (n.isController) bits[0] = 'Sysible Controller';
+  return bits.join(' ');
+}
+
+function dSeedOrder(members, parents) {
+  /* Controller first, then each hypervisor with its own guests immediately
+   * after it, then everything else by name.
+   *
+   * Not cosmetic. The guest-to-hypervisor line is drawn between whichever
+   * cells the two land in, and with them scattered across the grid that line
+   * crosses the zone and its label lands on top of somebody's box -- which is
+   * exactly how the first seeded diagram rendered, with two "runs on" chips
+   * sitting on a host name. Adjacent cells make the line short and local. */
+  const byName = new Map(members.map(m => [m.label, m]));
+  const guestsOf = new Map();
+  Object.keys(parents || {}).forEach(guest => {
+    const host = parents[guest];
+    if (!byName.has(guest) || !byName.has(host)) return;
+    if (!guestsOf.has(host)) guestsOf.set(host, []);
+    guestsOf.get(host).push(guest);
+  });
+  const isGuest = new Set([].concat(...[...guestsOf.values()]));
+  const rank = x => x.isController ? 0 : (guestsOf.has(x.label) ? 1 : 2);
+  const tops = members.filter(m => !isGuest.has(m.label))
+    .sort((a, b) => (rank(a) - rank(b)) || String(a.label).localeCompare(String(b.label)));
+
+  const out = [];
+  tops.forEach(m => {
+    out.push(m);
+    (guestsOf.get(m.label) || []).sort().forEach(g => out.push(byName.get(g)));
+  });
+  /* A guest whose hypervisor is in ANOTHER group still has to be drawn. */
+  members.forEach(m => { if (out.indexOf(m) === -1) out.push(m); });
+  return out;
+}
+
+function dSeedPlan(nodes, parents) {
+  /* Positions for everything, computed before anything is merged, so a seed
+   * that fails half way does not leave a half-laid-out canvas. */
+  const groups = new Map();
+  nodes.forEach(n => {
+    const g = dSeedGroupOf(n);
+    if (!groups.has(g)) groups.set(g, []);
+    groups.get(g).push(n);
+  });
+  /* Biggest group first, and alphabetical within a tie, so the same fleet
+   * always lays out the same way instead of following dictionary order. */
+  const keys = [...groups.keys()].sort((a, b) =>
+    (groups.get(b).length - groups.get(a).length) || a.localeCompare(b));
+
+  const shapes = [], edges = [];
+  let zx = 60, zy = 60, rowH = 0, col = 0;
+  keys.forEach(key => {
+    const members = dSeedOrder(groups.get(key), parents);
+    const cols = Math.min(SEED_COLS, members.length);
+    const rows = Math.ceil(members.length / cols);
+    const zw = SEED_PAD * 2 + cols * SEED_HOST.w + (cols - 1) * SEED_GAP;
+    const zh = SEED_PAD + 26 + rows * SEED_HOST.h + (rows - 1) * SEED_GAP + SEED_PAD;
+
+    shapes.push({ id: 'fleetzone:' + key, kind: 'zone', x: zx, y: zy, w: zw, h: zh,
+                  label: key + '  ·  ' + members.length
+                         + (members.length === 1 ? ' host' : ' hosts') });
+    members.forEach((n, i) => {
+      shapes.push({
+        id: dSeedId(n.label), kind: n.isController ? 'box' : (n.hypervisor ? 'box' : 'box'),
+        x: zx + SEED_PAD + (i % cols) * (SEED_HOST.w + SEED_GAP),
+        y: zy + SEED_PAD + 26 + Math.floor(i / cols) * (SEED_HOST.h + SEED_GAP),
+        w: SEED_HOST.w, h: SEED_HOST.h, label: dSeedLabel(n),
+      });
+    });
+
+    rowH = Math.max(rowH, zh);
+    col += 1;
+    if (col >= SEED_ZONE_COLS) { col = 0; zx = 60; zy += rowH + 40; rowH = 0; }
+    else { zx += zw + 40; }
+  });
+
+  /* A guest to the machine it runs on. parents is {guestLabel: hypervisorLabel}
+   * and is computed across environments, so this line can leave its zone --
+   * which is the point of drawing it. */
+  Object.keys(parents || {}).forEach(guest => {
+    const host = parents[guest];
+    /* No label. The dashed line between two adjacent boxes says it, and a
+     * chip in the middle of a short edge lands on top of a host name -- which
+     * is what it did. Somebody who wants it labelled can double-click it. */
+    edges.push({ id: 'fleetedge:' + guest, from: dSeedId(guest), to: dSeedId(host),
+                 label: '', dashed: true });
+  });
+  return { shapes: shapes, edges: edges };
+}
+
+function dSeedMerge(plan) {
+  const have = new Map(dDoc.shapes.map(s => [s.id, s]));
+  let added = 0, updated = 0;
+  plan.shapes.forEach(s => {
+    /* Only HOSTS are counted. The zones are scaffolding drawn around them, and
+     * counting them made "Drew 8 new hosts" out of a fleet of five -- a number
+     * an operator would check against the Controller and not find. */
+    const isHost = String(s.id).indexOf('fleet:') === 0;
+    const old = have.get(s.id);
+    if (old) {
+      /* Keep where somebody put it and how big they made it. Only the label
+       * follows the fleet, because that is the part the fleet owns. */
+      old.label = s.label;
+      old.kind = old.kind || s.kind;
+      if (isHost) updated += 1;
+    } else {
+      dDoc.shapes.push(s);
+      if (isHost) added += 1;
+    }
+  });
+  const haveEdge = new Set(dDoc.edges.map(e => e.id));
+  const known = new Set(dDoc.shapes.map(s => s.id));
+  plan.edges.forEach(e => {
+    /* Only draw a line whose BOTH ends are on the canvas. A guest whose
+     * hypervisor the caller cannot see would otherwise leave a line to
+     * nowhere, which renders as nothing and stores as rubbish. */
+    if (!haveEdge.has(e.id) && known.has(e.from) && known.has(e.to)) {
+      dDoc.edges.push(e);
+      haveEdge.add(e.id);
+    }
+  });
+  const mine = dDoc.shapes.filter(s => !String(s.id).startsWith('fleet')).length;
+  return { added: added, updated: updated, mine: mine };
+}
+
+async function dSeedFromFleet() {
+  if (!dCur) { dNote('Make or open a diagram first.', 'note'); return; }
+  if (!dCanWrite) return;
+  const btn = $('#diag-seed');
+  if (btn) { btn.disabled = true; btn.textContent = 'Reading…'; }
+  try {
+    const d = await jget(U('/api/topology'));
+    const nodes = (d.nodes || []).filter(n => n && n.label);
+    if (!nodes.length) {
+      dNote('The Controller reported no hosts, so there is nothing to draw yet.', 'note');
+      return;
+    }
+    const got = dSeedMerge(dSeedPlan(nodes, d.parents || {}));
+    dMark(true);
+    dRender();
+    dFit();
+    /* Upstream trouble degrades the map rather than blanking it, so a partial
+     * answer is normal and worth saying out loud -- a diagram drawn from half
+     * the fleet looks exactly like a diagram drawn from all of it. */
+    const trouble = [].concat(d.errors || [], d.notes || []);
+    dNote('Drew ' + got.added + ' new ' + (got.added === 1 ? 'host' : 'hosts')
+      + (got.updated ? ', refreshed ' + got.updated : '')
+      + (got.mine ? ', left your own ' + got.mine + ' alone' : '')
+      + '. Nothing is saved until you press Save.'
+      + (trouble.length ? ' The fleet reading was incomplete: ' + trouble.join(' ') : ''),
+      trouble.length ? 'err' : 'note');
+  } catch (e) {
+    dNote('Could not read the fleet: ' + e.message, 'err');
+  } finally {
+    if (btn) { btn.disabled = !dCanWrite; btn.textContent = 'From fleet'; }
+  }
+}
+
 let dWired = false;
 function dWire() {
   if (dWired) return;
@@ -1458,6 +1655,7 @@ function dWire() {
   $('#diag-rename').onclick = dRenameDiagram;
   $('#diag-delete').onclick = dDelete;
   $('#diag-fit').onclick = dFit;
+  $('#diag-seed').onclick = dSeedFromFleet;
   $('#diag-svg-btn').onclick = dExportSvg;
   $('#diag-png-btn').onclick = dExportPng;
   $('#diag-connect').onclick = () => {
@@ -1635,6 +1833,9 @@ def page(user: str, role: str) -> str:
         "<button id=diag-connect aria-pressed=false "
         "title='Select a shape, press Connect, then click the shape to join it to'>"
         "Connect</button>"
+        "<button id=diag-seed title='Draw the fleet the Controller knows about \u2014 "
+        "hosts grouped by environment or network, guests under their hypervisor. "
+        "Run it again later and your layout is kept.'>From fleet</button>"
         "<button id=diag-fit title='Fit the whole drawing on screen'>&#10530;</button>"
         "<span id=diag-hint style='font-size:12.5px;color:var(--muted)'></span>"
         "<span style='margin-left:auto'></span>"
