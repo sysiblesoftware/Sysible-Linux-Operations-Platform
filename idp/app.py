@@ -1444,6 +1444,16 @@ gap:0 1rem;align-items:start;margin:.4rem 0 0}
 .gf select,.gf input:not([type]),.gf input[type=text]{display:block;width:100%;
 margin-top:.3rem}
 .gf>p{grid-column:1/-1}
+/* The app picker spans the form's full width and lays its boxes out in the same
+   auto-fit rhythm as the fields above it, so adding a seventh app needs nothing
+   here. `legend` sits where the other fields' labels do. */
+.gf fieldset.apps{grid-column:1/-1;margin:.9em 0 0;padding:.6rem .8rem .2rem;
+border:1px solid var(--line);border-radius:8px}
+.gf fieldset.apps legend{padding:0 .35rem;font-size:.92em}
+.gf label.cb{display:inline-flex;align-items:center;gap:.45rem;margin:0 1.1rem .5rem 0;
+font-weight:normal}
+.gf label.cb input{width:auto;margin:0}
+.gf fieldset.apps>p{margin:.1rem 0 .5rem}
 .gf button{grid-column:1/-1;justify-self:start;width:auto;padding:10px 22px;
 margin-top:1.1em}
 .anav{display:grid;grid-template-columns:repeat(auto-fit,minmax(158px,1fr));
@@ -2868,14 +2878,29 @@ def _access_page(sess: sqlite3.Row, msg: str = "", kind: str = "ok", csrf: str =
                     + "</optgroup>" if groups else ""))
     org_opts = "<option value=''>every organization</option>" + opts(
         [str(o["id"]) for o in orgs], labels={str(o["id"]): o["name"] for o in orgs})
-    app_opts = ("<option value='%s'>every app</option>" % ANY_APP) + opts(
-        list(APPS), labels={a: _app_label(a) for a in APPS})
+    # Checkboxes, not a <select>. "Admin of the Controller and SLEP but not of
+    # Flashback" was a THREE-trip job through a one-at-a-time picker, and the
+    # storage model never needed that: `grants` has always been one row per app,
+    # so one submit can write several. A <select multiple> would also do it, but
+    # it hides half its options behind a scroll and needs ctrl-click to mean what
+    # it looks like; with six apps, six boxes fit and read at a glance.
+    #
+    # The field is still named `app`, so an older client posting a single value
+    # keeps working -- it arrives as a one-item list.
+    app_boxes = "".join(
+        "<label class=cb><input type=checkbox name=app value='%s'>%s</label>"
+        % (escape(a), escape(_app_label(a))) for a in APPS)
+    app_boxes = ("<label class=cb><input type=checkbox name=app value='%s'>"
+                 "<i>every app</i></label>" % escape(ANY_APP)) + app_boxes
 
     grant_form = (
         f"<form method=post action='/admin/access/grants' class=gf>{hidden}"
         f"<label>Who<select name=subject required>{subj_opts}</select></label>"
-        f"<label>App<select name=app>{app_opts}</select></label>"
         f"<label>Organization<select name=org_id>{org_opts}</select></label>"
+        f"<fieldset class=apps><legend>Apps</legend>{app_boxes}"
+        f"<p class=sub>Pick as many as the role should cover &mdash; one grant is "
+        f"written per app. &ldquo;Every app&rdquo; already covers all of them, so "
+        f"ticking it ignores the rest.</p></fieldset>"
         f"<p class=sub style='grid-column:1/-1;margin:.2rem 0 0'>A grant scoped to "
         f"one organization takes effect in apps that are told which organization a "
         f"request is about &mdash; SLEP is. Apps that are not still read the "
@@ -2992,20 +3017,73 @@ def admin_access_enforce(request: Request, on: str = Form("0"), csrf: str = Form
     return _csrf_html(_access_page(sess, note, "ok", csrf=tok), tok)
 
 
+def _chosen_apps(posted: list[str]) -> list[str]:
+    """The apps one submit should write a grant for.
+
+    Three rules, and each is here rather than in the loop below because getting
+    any of them wrong is silent:
+
+      * NOTHING TICKED IS AN ERROR, never a default. The old single <select>
+        defaulted to ANY_APP when the field was absent, which was harmless for a
+        dropdown that always posts something. With checkboxes, absent is what a
+        form posts when the administrator ticked nothing -- and silently reading
+        that as "every app" would hand out the widest grant on the page to
+        somebody who thought they had submitted an empty form.
+      * "Every app" absorbs the rest. One submit carries one role, and a '*'
+        grant already matches every app at that role, so the individual rows
+        would be duplicates that only make the Access table harder to read.
+      * Order is kept and duplicates dropped, so the confirmation lists the apps
+        in the order they appear on the page rather than in posting order.
+    """
+    seen, out = set(), []
+    for a in posted:
+        a = a.strip()
+        if a and a not in seen:
+            seen.add(a)
+            out.append(a)
+    if not out:
+        raise ValueError("pick at least one app, or tick 'every app'")
+    if ANY_APP in out:
+        return [ANY_APP]
+    return [a for a in APPS if a in seen] + [a for a in out if a not in APPS]
+
+
+def _and_list(items: list[str]) -> str:
+    """'a', 'a and b', 'a, b and c' -- so the confirmation reads as a sentence."""
+    if len(items) <= 1:
+        return items[0] if items else ""
+    return ", ".join(items[:-1]) + " and " + items[-1]
+
+
 @app.post("/admin/access/grants")
-def admin_access_grant(request: Request, subject: str = Form(...), app: str = Form(ANY_APP),
+def admin_access_grant(request: Request, subject: str = Form(...),
+                       app: list[str] = Form(default=[]),
                        role: str = Form(...), org_id: str = Form(""), csrf: str = Form("")):
     sess, tok, err = _access_guard(request, csrf)
     if err:
         return err
     kind, name = ("group", subject[6:]) if subject.startswith("group:") else ("user", subject)
     try:
-        set_grant(kind, name, app, role, int(org_id) if org_id.strip() else None)
+        apps = _chosen_apps(app)
+        # Validate EVERY app before writing ANY of them. set_grant opens its own
+        # connection per call, so a bad name in the middle of the list would
+        # otherwise leave the earlier ones written and report a failure -- the
+        # administrator then cannot tell from the message which half happened.
+        # The rest of set_grant's checks (subject exists, role known, org exists)
+        # are identical for every app in the loop, so this is the only one that
+        # can differ between iterations.
+        for a in apps:
+            if a != ANY_APP and a not in APPS:
+                raise ValueError("unknown app: " + a)
+        org = int(org_id) if org_id.strip() else None
+        for a in apps:
+            set_grant(kind, name, a, role, org)
     except (ValueError, TypeError) as e:
         return _csrf_html(_access_page(sess, str(e), "err", csrf=tok), tok, 400)
+    where = _and_list(["every app" if a == ANY_APP else _app_label(a) for a in apps])
     return _csrf_html(_access_page(
-        sess, f"{name} is now {ROLE_LABELS.get(role, role)} on "
-              f"{'every app' if app == ANY_APP else _app_label(app)}.", "ok", csrf=tok), tok)
+        sess, f"{name} is now {ROLE_LABELS.get(role, role)} on {where}.",
+        "ok", csrf=tok), tok)
 
 
 @app.post("/admin/access/grants/{grant_id}/revoke")
