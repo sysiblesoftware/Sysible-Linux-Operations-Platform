@@ -124,6 +124,17 @@ border-radius:8px;padding:.35em .7em;font:inherit;font-size:12.5px;cursor:pointe
 .crumb .where{font-size:13px;color:var(--text);font-weight:600}
 .topo-card{border:1px solid var(--line);border-radius:12px;overflow:hidden;background:var(--panel)}
 .topo-card svg{display:block;width:100%;max-height:74vh;cursor:grab;touch-action:none}
+/* The drawing surface. touch-action:none so a drag on a tablet moves a shape
+   instead of scrolling the page out from under it; user-select:none so a drag
+   across a label does not leave the whole canvas highlighted in blue. */
+.diag-card{background:var(--card);border:1px solid var(--line);border-radius:12px;
+overflow:hidden;margin-top:2px}
+.diag-card svg{display:block;width:100%;height:74vh;touch-action:none;
+user-select:none;-webkit-user-select:none;cursor:default;background:var(--bg)}
+.diag-card .dshape{cursor:move}
+.diag-card .dedge{cursor:pointer}
+.diag-card .dhandle{cursor:nwse-resize}
+#bar-diag select{min-width:9rem}
 .topo-card svg.grabbing{cursor:grabbing}
 .topo-legend{display:flex;gap:1.1em;flex-wrap:wrap;align-items:center;padding:.55em .9em;
 border-top:1px solid var(--line);font-size:12px;color:var(--muted)}
@@ -174,6 +185,11 @@ const ICON_ACTIVITY='<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" 
 const ICON_TOPO='<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" '
   +'stroke-linecap="round" aria-hidden="true"><path d="M7.1 4.6 4 10.9M8.9 4.6 12 10.9M5.1 12.4h5.8"/>'
   +'<circle cx="8" cy="3" r="2"/><circle cx="3" cy="12.4" r="2"/><circle cx="13" cy="12.4" r="2"/></svg>';
+const ICON_DIAG='<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" '
+  +'stroke-linejoin="round" aria-hidden="true">'
+  +'<rect x="1.3" y="2.2" width="5.4" height="4" rx="1"/>'
+  +'<rect x="9.3" y="9.8" width="5.4" height="4" rx="1"/>'
+  +'<path d="M4 6.2v3.4a1 1 0 0 0 1 1h4.3" stroke-linecap="round"/></svg>';
 const ICON_LOG='<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" '
   +'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
   +'<path d="M3.5 1.5h6l3 3v10h-9z"/><path d="M9.2 1.6v3.2h3.2M5.5 8h5M5.5 10.5h5"/></svg>';
@@ -194,6 +210,7 @@ function showHome(){
   $('#home').hidden=false; $('#crumb').hidden=true; $('#tabs').hidden=true;
   $('#bar-activity').hidden=true; $('#bar-topo').hidden=true;
   $('#body').hidden=true; $('#log').hidden=true; $('#topo').hidden=true;
+  $('#bar-diag').hidden=true; $('#diag').hidden=true;
   topoAuto(false);
   const g=$('#home-grid'); g.innerHTML='';
   g.appendChild(card(ICON_ACTIVITY,'Activity',
@@ -205,6 +222,11 @@ function showHome(){
     'The fleet as a picture \u2014 hosts grouped by environment or by network, with '
     +'posture as a second lens. Click a host to open it in the Controller.',
     '', ()=>select(TOPO)));
+  g.appendChild(card(ICON_DIAG,'Architecture diagrams',
+    'Draw how this estate is put together \u2014 shapes, zones and labelled '
+    +'connections \u2014 and export it as SVG or PNG. Saved here, so the next '
+    +'person opens the same picture.',
+    '', ()=>showDiagrams()));
   g.appendChild(card(ICON_LOG,'Logs',
     'The run and service logs the apps expose, read in place \u2014 SLEP run logs '
     +'and the Controller\u2019s own service log.',
@@ -240,6 +262,9 @@ function select(key){
   $('#crumb-where').textContent = isTopo ? 'Fleet Topology' : 'Activity';
   $('#bar-activity').hidden=isTopo; $('#bar-topo').hidden=!isTopo;
   $('#body').hidden=isTopo; $('#log').hidden=isTopo; $('#topo').hidden=!isTopo;
+  // Added with the diagram view: without this, picking Activity from inside a
+  // diagram left the canvas and its toolbar on screen underneath.
+  $('#bar-diag').hidden=true; $('#diag').hidden=true;
   $('#log').innerHTML=''; $('#msgs').innerHTML='';
   topoAuto(isTopo && tauto);
   if(isTopo) topoLoad(false); else load();
@@ -704,6 +729,752 @@ document.addEventListener('DOMContentLoaded',()=>{
   $('#topo-refresh').addEventListener('click',()=>topoLoad(true));
   boot();
 });
+
+/* ---------------------------------------------------------------- diagrams
+ *
+ * The drawing half of Visualizer. Everything else here reads somebody else's
+ * records; this is the one view that makes something.
+ *
+ * WHY SHAPES CARRY EXPLICIT fill/stroke ATTRIBUTES rather than CSS classes:
+ * export. A PNG is made by serialising this SVG, loading it into an <img> and
+ * painting it to a canvas, and at that point the document's stylesheet is gone
+ * -- an SVG referenced as an image cannot reach it. Styling by class would
+ * export a page of unstyled black-on-transparent rectangles. Attributes travel
+ * with the markup, so what you see is what lands in the file.
+ */
+const DIAG = '__diagrams__';   // a view key, like TOPO above
+const SHAPE_KINDS = {
+  box:   { label: 'Box',      w: 170, h: 74 },
+  zone:  { label: 'Zone',     w: 320, h: 220 },
+  store: { label: 'Store',    w: 150, h: 86 },
+  cloud: { label: 'Cloud',    w: 180, h: 96 },
+  note:  { label: 'Note',     w: 190, h: 80 },
+};
+const DW = 2400, DH = 1500;             // the drawing surface, in its own units
+const GRID = 10;
+
+let dList = [], dCur = null, dDoc = { shapes: [], edges: [], view: {} };
+let dSel = null, dDirty = false, dCanWrite = false;
+let dPan = { x: 0, y: 0 }, dZoom = 1;
+let dDrag = null, dConnectFrom = null;
+let dSeq = 0;
+
+function dNewId(p) { dSeq += 1; return p + Date.now().toString(36) + '-' + dSeq; }
+function dSnap(n) { return Math.round(n / GRID) * GRID; }
+function dShape(id) { return dDoc.shapes.find(s => s.id === id) || null; }
+
+/* Zones are containers; they must paint UNDER everything so a box dropped on
+ * one stays clickable. Sorting here rather than at insert keeps the stored
+ * order as the author's own. */
+function dPaintOrder() {
+  return dDoc.shapes.slice().sort(
+    (a, b) => (a.kind === 'zone' ? 0 : 1) - (b.kind === 'zone' ? 0 : 1));
+}
+
+function dMark(dirty) {
+  dDirty = dirty === undefined ? true : !!dirty;
+  const b = $('#diag-save');
+  if (b) { b.disabled = !dDirty || !dCanWrite; b.textContent = dDirty ? 'Save *' : 'Saved'; }
+}
+
+/* ----------------------------------------------------------------- geometry */
+function dAnchor(s, towards) {
+  /* Where an edge meets a shape: the point on its border facing the other end,
+   * so a line never stops in mid-air or buries its arrowhead inside the box. */
+  const cx = s.x + s.w / 2, cy = s.y + s.h / 2;
+  const dx = towards.x - cx, dy = towards.y - cy;
+  if (!dx && !dy) return { x: cx, y: cy };
+  const sx = dx ? (s.w / 2) / Math.abs(dx) : Infinity;
+  const sy = dy ? (s.h / 2) / Math.abs(dy) : Infinity;
+  const t = Math.min(sx, sy);
+  return { x: cx + dx * t, y: cy + dy * t };
+}
+
+function dCentre(s) { return { x: s.x + s.w / 2, y: s.y + s.h / 2 }; }
+
+/* ------------------------------------------------------------------ drawing */
+function dEsc(t) {
+  return String(t == null ? '' : t)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+/* SVG has no text wrapping. Break on spaces into at most `max` lines and put an
+ * ellipsis on the last one rather than letting a long name run out of its box
+ * and across the diagram. */
+function dWrap(text, width, max) {
+  const per = Math.max(4, Math.floor(width / 7.1));
+  const words = String(text || '').split(/\s+/).filter(Boolean);
+  const lines = [];
+  let line = '';
+  for (const w of words) {
+    const next = line ? line + ' ' + w : w;
+    if (next.length <= per) { line = next; continue; }
+    if (line) lines.push(line);
+    line = w.length > per ? w.slice(0, per - 1) + '…' : w;
+    if (lines.length === max) break;
+  }
+  if (line && lines.length < max) lines.push(line);
+  if (lines.length === max && words.length && !lines.join(' ').endsWith('…')) {
+    const joined = lines.join(' ');
+    if (joined.replace(/\s+/g, ' ') !== words.join(' ')) {
+      lines[max - 1] = lines[max - 1].slice(0, Math.max(1, per - 1)) + '…';
+    }
+  }
+  return lines;
+}
+
+/* Two palettes, because the console has two themes and a drawing surface that
+ * ignores the one in use looks like a bug -- a black canvas sitting inside a
+ * light page, which is exactly how this first rendered. The EXPORT uses the
+ * same palette as the screen, so what somebody puts in a document matches what
+ * they drew, and a light-theme export is light-on-white rather than a dark
+ * rectangle in the middle of their slide. */
+const DINK_DARK = {
+  box:   { fill: '#1d2a3a', stroke: '#5b8bd0', text: '#e8eef6' },
+  zone:  { fill: '#141c27', stroke: '#3c536e', text: '#9fb3c8' },
+  store: { fill: '#1b2b26', stroke: '#4f9d80', text: '#e4f2ec' },
+  cloud: { fill: '#241f33', stroke: '#8a76c9', text: '#ece7f7' },
+  note:  { fill: '#2c2718', stroke: '#b99a3f', text: '#f4eeda' },
+  paper: '#0b1016', line: '#7f93ab', lineOn: '#8ab4f8',
+  chip: '#0f151d', chipText: '#c9d6e4',
+};
+const DINK_LIGHT = {
+  box:   { fill: '#eaf1fb', stroke: '#3b6fb5', text: '#16222f' },
+  zone:  { fill: '#f4f6fa', stroke: '#90a3ba', text: '#51657c' },
+  store: { fill: '#e6f5ee', stroke: '#2f8a68', text: '#16352a' },
+  cloud: { fill: '#f0ecfa', stroke: '#6a55b0', text: '#241d3a' },
+  note:  { fill: '#fdf5dd', stroke: '#a8801c', text: '#3b3115' },
+  paper: '#ffffff', line: '#5a6b7d', lineOn: '#1b61c4',
+  chip: '#ffffff', chipText: '#36475a',
+};
+
+function dPal() {
+  return document.documentElement.getAttribute('data-theme') === 'light'
+    ? DINK_LIGHT : DINK_DARK;
+}
+
+function dShapeSvg(s, selected) {
+  const pal = dPal();
+  const ink = pal[s.kind] || pal.box;
+  const sel = selected ? ' stroke-width="3"' : ' stroke-width="1.6"';
+  let body;
+  if (s.kind === 'cloud') {
+    /* One path, scaled to the box, so a cloud resizes like everything else. */
+    const x = s.x, y = s.y, w = s.w, h = s.h;
+    body = '<path d="M' + (x + w * 0.22) + ' ' + (y + h * 0.78)
+      + 'a' + (w * 0.17) + ' ' + (h * 0.24) + ' 0 0 1 ' + (w * 0.02) + ' -' + (h * 0.47)
+      + 'a' + (w * 0.2) + ' ' + (h * 0.28) + ' 0 0 1 ' + (w * 0.36) + ' -' + (h * 0.16)
+      + 'a' + (w * 0.18) + ' ' + (h * 0.25) + ' 0 0 1 ' + (w * 0.34) + ' ' + (h * 0.2)
+      + 'a' + (w * 0.16) + ' ' + (h * 0.22) + ' 0 0 1 ' + (w * 0.02) + ' ' + (h * 0.43)
+      + 'z" fill="' + ink.fill + '" stroke="' + ink.stroke + '"' + sel + '/>';
+  } else if (s.kind === 'store') {
+    const rx = s.w / 2, ry = Math.min(16, s.h / 5);
+    body = '<path d="M' + s.x + ' ' + (s.y + ry) + 'v' + (s.h - ry * 2)
+      + 'a' + rx + ' ' + ry + ' 0 0 0 ' + s.w + ' 0v-' + (s.h - ry * 2)
+      + 'a' + rx + ' ' + ry + ' 0 0 0 -' + s.w + ' 0z" fill="' + ink.fill
+      + '" stroke="' + ink.stroke + '"' + sel + '/>'
+      + '<path d="M' + s.x + ' ' + (s.y + ry) + 'a' + rx + ' ' + ry + ' 0 0 0 '
+      + s.w + ' 0" fill="none" stroke="' + ink.stroke + '" stroke-width="1.2"/>';
+  } else {
+    const dash = s.kind === 'zone' ? ' stroke-dasharray="7 5"' : '';
+    body = '<rect x="' + s.x + '" y="' + s.y + '" width="' + s.w + '" height="' + s.h
+      + '" rx="' + (s.kind === 'note' ? 3 : 9) + '" fill="' + ink.fill
+      + '" stroke="' + ink.stroke + '"' + sel + dash + '/>';
+  }
+  /* A zone is a container, so its name sits at the top out of the way of
+   * whatever is dropped inside it; everything else is labelled in the middle. */
+  const top = s.kind === 'zone';
+  const lines = dWrap(s.label, s.w - 18, top ? 1 : 3);
+  const size = s.kind === 'zone' ? 13 : 14;
+  const y0 = top ? s.y + 20
+    : s.y + s.h / 2 - ((lines.length - 1) * (size + 3)) / 2 + 5;
+  const text = lines.map((ln, i) =>
+    '<text x="' + (top ? s.x + 12 : s.x + s.w / 2) + '" y="' + (y0 + i * (size + 3))
+    + '" fill="' + ink.text + '" font-size="' + size
+    + '" font-family="system-ui,-apple-system,Segoe UI,Roboto,sans-serif"'
+    + (top ? '' : ' text-anchor="middle"') + '>' + dEsc(ln) + '</text>').join('');
+  /* The handle is ALWAYS in the markup, shown or hidden by attribute.
+   *
+   * Adding and removing it on selection would change the DOM on pointerdown,
+   * and that is what broke every click on this canvas: destroying the element
+   * a mousedown landed on means Chromium never completes the click, so no
+   * click and no dblclick are ever dispatched. Everything selection does is
+   * now an attribute edit on nodes that stay put. */
+  const shown = selected && dCanWrite;
+  const handle = '<rect class="dhandle" data-handle="' + s.id + '" x="' + (s.x + s.w - 7)
+    + '" y="' + (s.y + s.h - 7) + '" width="14" height="14" rx="3" fill="#8ab4f8"'
+    + ' stroke="#0b1016" stroke-width="1.5" opacity="' + (shown ? 1 : 0) + '"'
+    + ' pointer-events="' + (shown ? 'all' : 'none') + '"/>';
+  return '<g class="dshape" data-id="' + s.id + '">' + body + text + handle + '</g>';
+}
+
+function dEdgeSvg(e, selected) {
+  const a = dShape(e.from), b = dShape(e.to);
+  if (!a || !b) return '';
+  const p1 = dAnchor(a, dCentre(b)), p2 = dAnchor(b, dCentre(a));
+  const pal = dPal();
+  const col = selected ? pal.lineOn : pal.line;
+  const dash = e.dashed ? ' stroke-dasharray="6 5"' : '';
+  let out = '<g class="dedge" data-id="' + e.id + '">'
+    + '<line x1="' + p1.x + '" y1="' + p1.y + '" x2="' + p2.x + '" y2="' + p2.y
+    + '" stroke="' + col + '" stroke-width="' + (selected ? 3 : 1.8)
+    + '" marker-end="url(#darrow)"' + dash + '/>'
+    /* A 1.8px line is a 1.8px click target. This invisible one is what the
+     * pointer actually hits, so selecting an edge does not need a steady hand. */
+    + '<line x1="' + p1.x + '" y1="' + p1.y + '" x2="' + p2.x + '" y2="' + p2.y
+    + '" stroke="transparent" stroke-width="14"/>';
+  if (e.label) {
+    const mx = (p1.x + p2.x) / 2, my = (p1.y + p2.y) / 2;
+    const w = String(e.label).length * 6.6 + 12;
+    out += '<rect x="' + (mx - w / 2) + '" y="' + (my - 11) + '" width="' + w
+      + '" height="20" rx="4" fill="' + pal.chip + '" stroke="' + col + '" stroke-width="1"/>'
+      + '<text x="' + mx + '" y="' + (my + 4) + '" fill="' + pal.chipText + '" font-size="12"'
+      + ' font-family="system-ui,-apple-system,Segoe UI,Roboto,sans-serif"'
+      + ' text-anchor="middle">' + dEsc(e.label) + '</text>';
+  }
+  return out + '</g>';
+}
+
+function dDefs() {
+  return '<defs><marker id="darrow" viewBox="0 0 10 10" refX="9" refY="5"'
+    + ' markerWidth="7" markerHeight="7" orient="auto-start-reverse">'
+    + '<path d="M0 0 L10 5 L0 10 z" fill="' + dPal().line + '"/></marker></defs>';
+}
+
+/* The whole drawing as standalone SVG markup. One function for the screen and
+ * for both exports, so what is downloaded cannot drift from what was drawn. */
+function dSvgMarkup(forExport) {
+  const sel = forExport ? null : dSel;
+  let body = dPaintOrder().map(s => dShapeSvg(s, sel && sel.kind === 'shape' && sel.id === s.id)).join('')
+    + dDoc.edges.map(e => dEdgeSvg(e, sel && sel.kind === 'edge' && sel.id === e.id)).join('');
+  if (!forExport) return dDefs() + body;
+  /* Editing furniture has no business in a file somebody puts in a document:
+   * the resize handles are present-but-hidden on screen, and the fat invisible
+   * lines exist only to be clicked. */
+  body = body.replace(/<rect class="dhandle"[^>]*\/>/g, '')
+             .replace(/<line[^>]*stroke="transparent"[^>]*\/>/g, '');
+  const box = dBounds(28);
+  return '<svg xmlns="http://www.w3.org/2000/svg" width="' + Math.round(box.w)
+    + '" height="' + Math.round(box.h) + '" viewBox="' + box.x + ' ' + box.y + ' '
+    + box.w + ' ' + box.h + '">' + dDefs()
+    + '<rect x="' + box.x + '" y="' + box.y + '" width="' + box.w + '" height="'
+    + box.h + '" fill="' + dPal().paper + '"/>' + body + '</svg>';
+}
+
+function dBounds(pad) {
+  if (!dDoc.shapes.length) return { x: 0, y: 0, w: 800, h: 500 };
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  dDoc.shapes.forEach(s => {
+    x0 = Math.min(x0, s.x); y0 = Math.min(y0, s.y);
+    x1 = Math.max(x1, s.x + s.w); y1 = Math.max(y1, s.y + s.h);
+  });
+  return { x: x0 - pad, y: y0 - pad, w: (x1 - x0) + pad * 2, h: (y1 - y0) + pad * 2 };
+}
+
+function dRender() {
+  const host = $('#diag-canvas');
+  if (!host) return;
+  /* dPan is the WORLD point at the viewport's top-left, so panning is just
+   * moving the viewBox. Screen coordinates are converted back with the SVG's
+   * own matrix (dPoint) rather than arithmetic on this, because
+   * preserveAspectRatio adds letterboxing that arithmetic would miss. */
+  const vb = [dPan.x, dPan.y, DW / dZoom, DH / dZoom].join(' ');
+  host.innerHTML = '<svg id="diag-svg" viewBox="' + vb + '" preserveAspectRatio="xMidYMid meet"'
+    + ' style="background:' + dPal().paper + '">' + dSvgMarkup(false) + '</svg>';
+  dHint();
+}
+
+function dHint() {
+  const st = $('#diag-hint');
+  if (!st) return;
+  st.textContent = dConnectFrom
+      ? 'Now click the shape to connect it to. Esc cancels.'
+      : (dSel ? 'Enter renames · Delete removes · drag the corner to resize'
+              : (dDoc.shapes.length ? '' : 'Add a shape to start.'));
+}
+
+/* --------------------------------------------------------------- the mouse */
+function dPoint(evt) {
+  /* Screen to drawing coordinates, via the SVG's own matrix. Doing this with
+   * arithmetic on the viewBox looks simpler and is wrong: preserveAspectRatio
+   * letterboxes the drawing inside the element, and the offset it adds is not
+   * in the viewBox numbers. */
+  const svg = $('#diag-svg');
+  if (!svg) return { x: 0, y: 0 };
+  const pt = svg.createSVGPoint();
+  pt.x = evt.clientX; pt.y = evt.clientY;
+  const m = svg.getScreenCTM();
+  if (!m) return { x: 0, y: 0 };
+  const p = pt.matrixTransform(m.inverse());
+  return { x: p.x, y: p.y };
+}
+
+function dPaintSelection() {
+  /* Selection, without touching the shape of the DOM. See dShapeSvg's note:
+   * replacing nodes under the pointer is what stops a click ever completing. */
+  const svg = $('#diag-svg');
+  if (!svg) return;
+  svg.querySelectorAll('.dshape').forEach(g => {
+    const on = !!dSel && dSel.kind === 'shape' && dSel.id === g.dataset.id;
+    const body = g.firstElementChild;
+    if (body) body.setAttribute('stroke-width', on ? '3' : '1.6');
+    const h = g.querySelector('.dhandle');
+    if (h) {
+      const shown = on && dCanWrite;
+      h.setAttribute('opacity', shown ? '1' : '0');
+      h.setAttribute('pointer-events', shown ? 'all' : 'none');
+    }
+  });
+  svg.querySelectorAll('.dedge').forEach(g => {
+    const on = !!dSel && dSel.kind === 'edge' && dSel.id === g.dataset.id;
+    const line = g.firstElementChild;
+    if (line) {
+      const pal = dPal();
+    line.setAttribute('stroke', on ? pal.lineOn : pal.line);
+      line.setAttribute('stroke-width', on ? '3' : '1.8');
+    }
+  });
+  dHint();
+}
+
+function dSelect(kind, id) {
+  dSel = kind ? { kind: kind, id: id } : null;
+  dPaintSelection();
+}
+
+function dSetView() {
+  /* Pan and zoom change one attribute. Rebuilding for them would break clicks
+   * exactly the way selection did. */
+  const svg = $('#diag-svg');
+  if (svg) svg.setAttribute('viewBox',
+    [dPan.x, dPan.y, DW / dZoom, DH / dZoom].join(' '));
+}
+
+function dCapture(evt) {
+  /* Capture on the HOST div, never on the <svg>.
+   *
+   * dRender() rebuilds the canvas by replacing host.innerHTML, so the <svg> the
+   * pointerdown landed on is detached the moment anything re-renders -- and
+   * selecting a shape re-renders before the drag is set up. setPointerCapture
+   * on a detached element throws InvalidStateError, which Chromium reports and
+   * then silently drops the drag. The host div is never replaced.
+   */
+  try { evt.currentTarget.setPointerCapture(evt.pointerId); }
+  catch (e) { /* no capture is a worse drag, not a broken one */ }
+}
+
+function dOnDown(evt) {
+  const svg = $('#diag-svg');
+  if (!svg) return;
+  const at = dPoint(evt);
+  const handle = evt.target.closest('[data-handle]');
+  const shape = evt.target.closest('.dshape');
+  const edge = evt.target.closest('.dedge');
+
+  if (handle && dCanWrite) {
+    const s = dShape(handle.getAttribute('data-handle'));
+    dDrag = { what: 'resize', id: s.id, ox: at.x - (s.x + s.w), oy: at.y - (s.y + s.h),
+              sx: evt.clientX, sy: evt.clientY, moved: false };
+    dCapture(evt);
+    return;
+  }
+  if (shape) {
+    const id = shape.getAttribute('data-id');
+    if (dConnectFrom) {
+      if (dConnectFrom !== id) {
+        dDoc.edges.push({ id: dNewId('e'), from: dConnectFrom, to: id, label: '' });
+        dMark(true);
+      }
+      dConnectFrom = null;
+      $('#diag-connect').setAttribute('aria-pressed', 'false');
+      dRender();                 // a new line is a new element
+      dSelect('shape', id);
+      return;
+    }
+    dSelect('shape', id);
+    if (dCanWrite) {
+      const s = dShape(id);
+      dDrag = { what: 'move', id: id, ox: at.x - s.x, oy: at.y - s.y,
+                sx: evt.clientX, sy: evt.clientY, moved: false };
+      dCapture(evt);
+    }
+    return;
+  }
+  if (edge) { dSelect('edge', edge.getAttribute('data-id')); return; }
+
+  /* Empty space: deselect, and drag the background to pan. */
+  dSelect(null);
+  dDrag = { what: 'pan', sx: evt.clientX, sy: evt.clientY,
+            px: dPan.x, py: dPan.y, moved: false };
+  dCapture(evt);
+}
+
+/* How far the pointer has to travel before a press counts as a drag.
+ *
+ * Not cosmetic. A click is a press and a release at the same spot, and the
+ * moment a drag redraws the canvas the element the press landed on is gone --
+ * which cancels the click, and with it every double-click. Below this
+ * threshold nothing redraws, so a click stays a click; a real drag of three
+ * pixels or more is nobody's click. */
+const DRAG_SLOP = 3;
+
+function dOnMove(evt) {
+  if (!dDrag) return;
+  if (!dDrag.moved) {
+    if (Math.abs(evt.clientX - dDrag.sx) < DRAG_SLOP
+        && Math.abs(evt.clientY - dDrag.sy) < DRAG_SLOP) return;
+    dDrag.moved = true;
+  }
+  if (dDrag.what === 'pan') {
+    const svg = $('#diag-svg');
+    const r = svg.getBoundingClientRect();
+    /* Convert the pixel delta into drawing units with the same scale the
+     * viewBox is using, so the drawing tracks the pointer at any zoom. */
+    const scale = (DW / dZoom) / r.width;
+    dPan.x = dDrag.px - (evt.clientX - dDrag.sx) * scale;
+    dPan.y = dDrag.py - (evt.clientY - dDrag.sy) * scale;
+    dSetView();
+    return;
+  }
+  const s = dShape(dDrag.id);
+  if (!s) return;
+  const at = dPoint(evt);
+  if (dDrag.what === 'move') {
+    s.x = dSnap(at.x - dDrag.ox);
+    s.y = dSnap(at.y - dDrag.oy);
+  } else {
+    s.w = Math.max(60, dSnap(at.x - dDrag.ox - s.x));
+    s.h = Math.max(40, dSnap(at.y - dDrag.oy - s.y));
+  }
+  dRender();
+}
+
+function dOnUp() {
+  if (dDrag && dDrag.what !== 'pan' && dDrag.moved) dMark(true);
+  dDrag = null;
+}
+
+/* ---------------------------------------------------------------- editing */
+function dAdd(kind) {
+  if (!dCanWrite) return;
+  const spec = SHAPE_KINDS[kind] || SHAPE_KINDS.box;
+  /* Dropped at the middle of what is on screen, not at a fixed point, so
+   * adding five shapes in a row does not stack them off the edge. */
+  const cx = dPan.x + (DW / dZoom) / 2, cy = dPan.y + (DH / dZoom) / 2;
+  const jitter = (dDoc.shapes.length % 6) * 18;
+  const s = { id: dNewId('s'), kind: kind, label: spec.label,
+              x: dSnap(cx - spec.w / 2 + jitter), y: dSnap(cy - spec.h / 2 + jitter),
+              w: spec.w, h: spec.h };
+  dDoc.shapes.push(s);
+  dMark(true);
+  dRender();                 // the document changed; dSelect only repaints
+  dSelect('shape', s.id);
+}
+
+function dRenameSelected() {
+  if (!dSel || !dCanWrite) return;
+  const it = dSel.kind === 'shape' ? dShape(dSel.id)
+    : dDoc.edges.find(e => e.id === dSel.id);
+  if (!it) return;
+  const next = prompt(dSel.kind === 'shape' ? 'Label for this shape'
+                                            : 'Label for this connection', it.label || '');
+  if (next === null) return;
+  it.label = next.trim();
+  dMark(true);
+  dRender();
+}
+
+function dDeleteSelected() {
+  if (!dSel || !dCanWrite) return;
+  if (dSel.kind === 'shape') {
+    dDoc.shapes = dDoc.shapes.filter(s => s.id !== dSel.id);
+    /* A line to a shape that is gone is not a line. Dropping them here rather
+     * than skipping them at render time keeps the stored document honest. */
+    dDoc.edges = dDoc.edges.filter(e => e.from !== dSel.id && e.to !== dSel.id);
+  } else {
+    dDoc.edges = dDoc.edges.filter(e => e.id !== dSel.id);
+  }
+  dSel = null;
+  dMark(true);
+  dRender();
+}
+
+function dKey(evt) {
+  if ($('#diag').hidden) return;
+  const t = evt.target.tagName;
+  if (t === 'INPUT' || t === 'TEXTAREA' || t === 'SELECT') return;
+  if (evt.key === 'Escape') {
+    dConnectFrom = null;
+    const b = $('#diag-connect'); if (b) b.setAttribute('aria-pressed', 'false');
+    dSelect(null);
+  } else if (evt.key === 'Delete' || evt.key === 'Backspace') {
+    if (dSel) { evt.preventDefault(); dDeleteSelected(); }
+  } else if (evt.key === 'Enter') {
+    if (dSel) { evt.preventDefault(); dRenameSelected(); }
+  }
+}
+
+function dFit() {
+  const b = dBounds(40);
+  dZoom = Math.max(0.2, Math.min(2.5, Math.min(DW / b.w, DH / b.h)));
+  dPan.x = b.x + b.w / 2 - (DW / dZoom) / 2;
+  dPan.y = b.y + b.h / 2 - (DH / dZoom) / 2;
+  dRender();
+}
+
+/* ---------------------------------------------------------------- exports */
+function dDownload(blob, name) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url; a.download = name;
+  document.body.appendChild(a); a.click(); a.remove();
+  /* Freed on a turn of the event loop, not immediately: revoking before the
+   * browser has started the download cancels it in Firefox. */
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
+}
+
+function dSafeName(ext) {
+  const base = (dCur && dCur.name ? dCur.name : 'diagram')
+    .replace(/[^A-Za-z0-9 ._-]+/g, '').trim().replace(/\s+/g, '-') || 'diagram';
+  return base + '.' + ext;
+}
+
+function dExportSvg() {
+  dDownload(new Blob([dSvgMarkup(true)], { type: 'image/svg+xml' }), dSafeName('svg'));
+}
+
+function dExportPng() {
+  /* SVG -> <img> -> canvas -> PNG. The image is loaded from a data: URL rather
+   * than a blob: URL because a blob taints the canvas in Safari, and a tainted
+   * canvas refuses toBlob(). Rendered at 2x so the file is usable in a slide
+   * rather than a blurry screenshot. */
+  const markup = dSvgMarkup(true);
+  const box = dBounds(28);
+  const scale = 2;
+  const img = new Image();
+  img.onload = () => {
+    const c = document.createElement('canvas');
+    c.width = Math.round(box.w * scale);
+    c.height = Math.round(box.h * scale);
+    const g = c.getContext('2d');
+    g.fillStyle = dPal().paper;
+    g.fillRect(0, 0, c.width, c.height);
+    g.drawImage(img, 0, 0, c.width, c.height);
+    c.toBlob(b => { if (b) dDownload(b, dSafeName('png')); else dNote('PNG export failed.', 'err'); });
+  };
+  img.onerror = () => dNote('That diagram could not be rendered to PNG. The SVG export still works.', 'err');
+  img.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(markup);
+}
+
+/* -------------------------------------------------------------- the server */
+function dNote(text, kind) {
+  const box = $('#msgs');
+  if (!box) return;
+  box.innerHTML = '';
+  box.appendChild(el('div', 'msg ' + (kind === 'err' ? 'err' : 'note'), text));
+}
+
+async function dSend(method, path, body) {
+  const r = await fetch(U(path), {
+    method: method,
+    headers: { 'Content-Type': 'application/json' },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  let data = null;
+  try { data = await r.json(); } catch (e) { data = null; }
+  if (!r.ok) {
+    const err = new Error((data && data.detail) || ('HTTP ' + r.status));
+    err.status = r.status;
+    throw err;
+  }
+  return data;
+}
+
+async function dLoadList(selectId) {
+  const d = await jget(U('/api/diagrams'));
+  dList = d.diagrams || [];
+  dCanWrite = !!d.can_write;
+  const sel = $('#diag-pick');
+  if (sel) {
+    sel.innerHTML = dList.length
+      ? dList.map(x => '<option value="' + x.id + '">' + dEsc(x.name) + '</option>').join('')
+      : '<option value="">No diagrams yet</option>';
+    if (selectId) sel.value = String(selectId);
+  }
+  ['diag-new', 'diag-save', 'diag-rename', 'diag-delete', 'diag-connect',
+   'diag-add-box', 'diag-add-zone', 'diag-add-store', 'diag-add-cloud',
+   'diag-add-note'].forEach(id => {
+    const b = $('#' + id);
+    if (b) b.disabled = !dCanWrite;
+  });
+  const ro = $('#diag-readonly');
+  if (ro) ro.hidden = dCanWrite;
+}
+
+async function dOpen(id) {
+  if (!id) { dCur = null; dDoc = { shapes: [], edges: [], view: {} }; dSel = null; dRender(); return; }
+  const d = await jget(U('/api/diagrams/' + encodeURIComponent(id)));
+  dCur = d.diagram;
+  dCanWrite = !!d.can_write;
+  const doc = dCur.doc || {};
+  dDoc = { shapes: doc.shapes || [], edges: doc.edges || [], view: doc.view || {} };
+  dSel = null;
+  dConnectFrom = null;
+  if (dCur.damaged) {
+    dNote('This diagram’s stored drawing could not be read, so it has opened '
+      + 'empty. Saving now replaces the damaged copy.', 'err');
+  }
+  const v = dDoc.view || {};
+  if (typeof v.zoom === 'number' && typeof v.panX === 'number') {
+    dZoom = v.zoom; dPan = { x: v.panX, y: v.panY || 0 };
+    dRender();
+  } else {
+    dFit();
+  }
+  dMark(false);
+  const sel = $('#diag-pick');
+  if (sel) sel.value = String(dCur.id);
+}
+
+async function dSave() {
+  if (!dCur || !dCanWrite) return;
+  dDoc.view = { zoom: dZoom, panX: dPan.x, panY: dPan.y };
+  try {
+    const d = await dSend('PUT', '/api/diagrams/' + dCur.id,
+      { name: dCur.name, doc: dDoc, rev: dCur.rev });
+    dCur = d.diagram;
+    dMark(false);
+    dNote('Saved.', 'note');
+  } catch (e) {
+    /* 409 is somebody else's save, and it is the one error where carrying on is
+     * destructive. Say whose work is at risk and leave the drawing untouched so
+     * the author can copy out of it before reloading. */
+    dNote(e.status === 409
+      ? e.message + ' Your drawing is still on screen — export it before reloading if you need it.'
+      : 'Could not save: ' + e.message, 'err');
+  }
+}
+
+async function dNew() {
+  const name = prompt('Name for the new diagram', 'Architecture');
+  if (name === null) return;
+  try {
+    const d = await dSend('POST', '/api/diagrams', { name: name, doc: { shapes: [], edges: [] } });
+    await dLoadList(d.diagram.id);
+    await dOpen(d.diagram.id);
+    dNote('Created “' + d.diagram.name + '”.', 'note');
+  } catch (e) { dNote('Could not create it: ' + e.message, 'err'); }
+}
+
+async function dRenameDiagram() {
+  if (!dCur) return;
+  const name = prompt('Rename this diagram', dCur.name);
+  if (name === null) return;
+  try {
+    const d = await dSend('POST', '/api/diagrams/' + dCur.id + '/rename', { name: name });
+    dCur = d.diagram;
+    await dLoadList(dCur.id);
+  } catch (e) { dNote('Could not rename it: ' + e.message, 'err'); }
+}
+
+async function dDelete() {
+  if (!dCur) return;
+  if (!confirm('Delete “' + dCur.name + '”? This cannot be undone.')) return;
+  try {
+    await dSend('DELETE', '/api/diagrams/' + dCur.id);
+    const gone = dCur.id;
+    dCur = null;
+    await dLoadList();
+    const next = dList.find(x => x.id !== gone);
+    await dOpen(next ? next.id : null);
+    dNote('Deleted.', 'note');
+  } catch (e) { dNote('Could not delete it: ' + e.message, 'err'); }
+}
+
+/* ------------------------------------------------------------------ the view */
+async function showDiagrams() {
+  cur = DIAG;
+  $('#home').hidden = true; $('#crumb').hidden = false; $('#tabs').hidden = true;
+  $('#bar-activity').hidden = true; $('#bar-topo').hidden = true;
+  $('#body').hidden = true; $('#log').hidden = true; $('#topo').hidden = true;
+  $('#bar-diag').hidden = false; $('#diag').hidden = false;
+  $('#crumb-where').textContent = 'Architecture diagrams';
+  topoAuto(false);
+  $('#msgs').innerHTML = '';
+  try {
+    await dLoadList();
+    await dOpen(dList.length ? dList[0].id : null);
+  } catch (e) {
+    dNote('Diagrams are unavailable: ' + e.message, 'err');
+  }
+  dWire();
+}
+
+let dWired = false;
+function dWire() {
+  if (dWired) return;
+  dWired = true;
+  const host = $('#diag-canvas');
+  host.addEventListener('pointerdown', dOnDown);
+  host.addEventListener('pointermove', dOnMove);
+  host.addEventListener('pointerup', dOnUp);
+  host.addEventListener('pointercancel', dOnUp);
+  /* Renames what is SELECTED, not what the event says was double-clicked.
+   *
+   * dRender() replaces the canvas on every pointerdown, so the element the
+   * first click of a double-click landed on no longer exists when the second
+   * arrives. Chromium then reports the dblclick against the nearest common
+   * ancestor that survived -- this container -- and closest('.dshape') on that
+   * finds nothing, so double-clicking a shape did precisely nothing. The
+   * pointerdown that precedes it has already selected the shape, so the
+   * selection is both more reliable and the same answer. */
+  host.addEventListener('dblclick', () => { if (dSel) dRenameSelected(); });
+  host.addEventListener('wheel', e => {
+    e.preventDefault();
+    const before = dPoint(e);
+    dZoom = Math.max(0.2, Math.min(3, dZoom * (e.deltaY < 0 ? 1.1 : 1 / 1.1)));
+    dSetView();
+    const after = dPoint(e);
+    /* Keep the point under the cursor still, which is what makes wheel-zoom
+     * feel like a map rather than a slider. */
+    dPan.x += before.x - after.x;
+    dPan.y += before.y - after.y;
+    dSetView();
+  }, { passive: false });
+  document.addEventListener('keydown', dKey);
+  /* The theme is set on <html data-theme> before first paint and can change
+   * later (another tab, the OS). Repaint when it does, or the drawing keeps
+   * yesterday's palette inside today's page. */
+  new MutationObserver(() => { if (!$('#diag').hidden) dRender(); })
+    .observe(document.documentElement, { attributeFilter: ['data-theme'] });
+
+  Object.keys(SHAPE_KINDS).forEach(k => {
+    const b = $('#diag-add-' + k);
+    if (b) b.onclick = () => dAdd(k);
+  });
+  $('#diag-pick').onchange = e => dOpen(e.target.value);
+  $('#diag-new').onclick = dNew;
+  $('#diag-save').onclick = dSave;
+  $('#diag-rename').onclick = dRenameDiagram;
+  $('#diag-delete').onclick = dDelete;
+  $('#diag-fit').onclick = dFit;
+  $('#diag-svg-btn').onclick = dExportSvg;
+  $('#diag-png-btn').onclick = dExportPng;
+  $('#diag-connect').onclick = () => {
+    if (!dCanWrite) return;
+    if (dConnectFrom) { dConnectFrom = null; }
+    else if (dSel && dSel.kind === 'shape') { dConnectFrom = dSel.id; }
+    else { dNote('Select the shape to connect FROM first.', 'note'); return; }
+    $('#diag-connect').setAttribute('aria-pressed', dConnectFrom ? 'true' : 'false');
+    dRender();
+  };
+
+  /* Leaving with unsaved work is the one thing a drawing tool must not do
+   * silently. Only armed while something is actually unsaved. */
+  window.addEventListener('beforeunload', e => {
+    if (dDirty && dCanWrite) { e.preventDefault(); e.returnValue = ''; }
+  });
+}
 """
 
 
@@ -849,9 +1620,44 @@ def page(user: str, role: str) -> str:
         "<label class=chk><input type=checkbox id=topo-auto checked> Auto</label>"
         "<button id=topo-refresh>Refresh</button>"
         "</div>"
+        # The diagram toolbar. Shapes on the left (what you add), the diagram
+        # itself in the middle (which one, and saving it), exports on the right.
+        # Grouped that way because the first is used constantly, the second
+        # occasionally and the third at the end.
+        "<div class=bar id=bar-diag hidden>"
+        "<span class=seg id=diag-palette>"
+        "<button id=diag-add-box title='A server, service or component'>Box</button>"
+        "<button id=diag-add-zone title='A network, site or boundary to group things inside'>Zone</button>"
+        "<button id=diag-add-store title='A database or other store'>Store</button>"
+        "<button id=diag-add-cloud title='The internet, a provider, anything outside'>Cloud</button>"
+        "<button id=diag-add-note title='A label or caption'>Note</button>"
+        "</span>"
+        "<button id=diag-connect aria-pressed=false "
+        "title='Select a shape, press Connect, then click the shape to join it to'>"
+        "Connect</button>"
+        "<button id=diag-fit title='Fit the whole drawing on screen'>&#10530;</button>"
+        "<span id=diag-hint style='font-size:12.5px;color:var(--muted)'></span>"
+        "<span style='margin-left:auto'></span>"
+        "<select id=diag-pick title='Which diagram'></select>"
+        "<button id=diag-new>New</button>"
+        "<button id=diag-rename>Rename</button>"
+        "<button id=diag-save disabled>Saved</button>"
+        "<button id=diag-delete class=danger>Delete</button>"
+        "<span class=seg>"
+        "<button id=diag-svg-btn title='Download as SVG \u2014 vector, opens in "
+        "Inkscape, Illustrator or a browser'>SVG</button>"
+        "<button id=diag-png-btn title='Download as PNG at 2x, for a slide or a document'>PNG</button>"
+        "</span>"
+        "</div>"
         "<div id=msgs></div>"
         "<div class=wrap><div id=body></div><div id=log></div>"
-        "<div id=topo hidden></div></div>"
+        "<div id=topo hidden></div>"
+        "<div id=diag hidden>"
+        "<div class='msg note' id=diag-readonly hidden>You can look at these and "
+        "export them. Changing one needs an operator grant on Visualizer, in "
+        "SLOP Administration &rarr; Access.</div>"
+        "<div class=diag-card id=diag-canvas></div>"
+        "</div></div>"
         + f"<script>{_JS}</script>"
         + "</body></html>"
     )
