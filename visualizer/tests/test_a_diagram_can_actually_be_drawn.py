@@ -183,8 +183,16 @@ def test_the_shape_carries_its_own_colours_not_a_css_class(page):
     page's stylesheet, so a shape styled by class exports as a blank outline."""
     pg, errors, _ = page
     _open_diagrams(pg)
-    fill = pg.eval_on_selector("#diag-svg .dshape rect", "e => e.getAttribute('fill')")
-    assert fill and fill.startswith("#"), f"fill is {fill!r}, not an explicit colour"
+    # On `.dbody` and the label, not on "the first rect in the group": that is
+    # now the invisible rectangle that makes a thin icon clickable, and
+    # `transparent` is exactly what it is supposed to say.
+    seen, bad = pg.eval_on_selector_all(
+        "#diag-svg .dshape .dbody, #diag-svg .dshape text", """els => [
+            els.length,
+            els.flatMap(e => [e.getAttribute('fill'), e.getAttribute('stroke')])
+              .filter(v => v !== null && v !== 'none' && !v.startsWith('#'))]""")
+    assert seen, "nothing was drawn, so nothing is proven"
+    assert bad == [], f"coloured by something other than an explicit value: {bad}"
 
 
 def test_a_shape_can_be_dragged_to_a_new_place(page):
@@ -597,22 +605,29 @@ def test_no_two_kinds_are_drawn_with_the_same_mark(page):
 
 
 def test_every_kind_is_tellable_from_every_other(page):
-    """A kind is distinguishable either by its own mark or by an outline that
-    is not a rectangle. Nothing may rely on its label alone."""
+    """Every kind draws something of its own. Since the icon became the shape
+    this is not a nicety: a kind with no drawing renders as an empty patch of
+    canvas with a word under it."""
     pg, errors, _ = page
     _open_diagrams(pg)
-    # The four without a mark are the four whose OUTLINE is the icon: the
-    # database cylinder, the cloud, the dashed zone and the deliberately plain
-    # box. Any other kind losing its mark is a kind nobody can identify.
-    bare = pg.evaluate(
-        "() => Object.entries(SHAPE_KINDS).filter(([k, v]) => !SHAPE_ICONS[v.icon])"
-        ".map(([k]) => k).sort()")
-    assert bare == ["box", "cloud", "store", "zone"], bare
+    glyphs = pg.evaluate(
+        "() => Object.fromEntries(Object.entries(SHAPE_KINDS)"
+        ".map(([k, v]) => [k, SHAPE_ICONS[v.icon] || '']))")
+    framed = {"box", "note", "zone"}      # an outline is what these ARE
+    silhouette = {"cloud", "store"}       # drawn as their own shape, at icon size
+    for kind, glyph in sorted(glyphs.items()):
+        if kind in framed or kind in silhouette:
+            assert not glyph, (
+                f"{kind} is a shape in its own right and should not also carry "
+                "a mark -- a page glyph drawn inside a page")
+        else:
+            assert glyph, f"{kind} would be drawn as nothing at all"
 
 
-def test_the_marks_are_big_enough_to_look_at(page):
-    """They were 14 units in the corner of a 70-unit box, which is most of
-    where "they all look the same" came from.
+def test_the_mark_is_the_shape_not_a_badge_on_it(page):
+    """It was 14 units in the corner of a 70-unit box, and four kinds in a row
+    read as four of the same thing -- "it should just be the glyph not a box
+    around it". The drawing of the kind IS the shape now.
 
     As a FRACTION of the shape, because the canvas is at whatever zoom the
     last test left it at and a screen-pixel figure measures that instead."""
@@ -624,12 +639,12 @@ def test_the_marks_are_big_enough_to_look_at(page):
     # Against the BODY, not the group: the group's box now includes the
     # connection points, which stick out past the shape on every side.
     ratio = pg.eval_on_selector(f'.dshape[data-id="{sid}"]', """e => {
-        const mark = e.querySelector('g').getBoundingClientRect().height;
-        return mark / e.firstElementChild.getBoundingClientRect().height;
+        const mark = e.querySelector('.dbody').getBoundingClientRect().height;
+        return mark / e.querySelector('.dhitbox').getBoundingClientRect().height;
     }""")
-    assert ratio >= 0.15, (
+    assert ratio >= 0.4, (
         f"the mark is {ratio:.0%} of the shape it is meant to identify; it was "
-        "12% when four different kinds all looked the same")
+        "12% when it was a badge in the corner and four kinds all looked alike")
 
 
 # ------------------------------------------ rearranging a connector once drawn
@@ -861,3 +876,191 @@ def test_the_export_leaves_out_the_connector_handles(wired, tmp_path):
     text = out.read_text(encoding="utf-8")
     for junk in ('class="dend"', 'class="dbend"', 'class="dhit"'):
         assert junk not in text, f"{junk} went into the exported drawing"
+
+
+# ------------------------------------------------- the icon IS the shape now
+
+def _add(pg, kind):
+    """The id of what was just added, from the selection rather than from the
+    end of the DOM: zones paint FIRST so that a shape dropped on one stays
+    clickable, so a new zone is not the last element on the canvas."""
+    pg.select_option("#diag-kind", kind)
+    pg.click("#diag-add")
+    sid = pg.evaluate("() => dSel && dSel.id")
+    assert sid, "nothing was added"
+    return sid
+
+
+def test_an_icon_kind_has_no_box_drawn_round_it(page):
+    """Reported as "It should just be the glyph not a box around it"."""
+    pg, errors, _ = page
+    _open_diagrams(pg)
+    sid = _add(pg, "router")
+    # Furniture excluded: the resize handle is a filled rectangle too, and it
+    # is not a box round the shape -- it is the corner you drag.
+    painted = pg.eval_on_selector_all(
+        f'.dshape[data-id="{sid}"] rect',
+        """els => els.filter(e => !e.classList.contains('dhandle')
+                                 && (e.getAttribute('fill') || '').startsWith('#')
+           ).length""")
+    assert painted == 0, f"{painted} filled rectangles are still drawn round the icon"
+    assert pg.eval_on_selector(f'.dshape[data-id="{sid}"] .dbody',
+                               "e => e.tagName.toLowerCase()") == "g", (
+        "the body of an icon kind should be the drawing itself")
+    assert not errors, errors
+
+
+def test_the_name_sits_under_the_icon(page):
+    pg, errors, _ = page
+    _open_diagrams(pg)
+    sid = _add(pg, "firewall")
+    where = pg.eval_on_selector(f'.dshape[data-id="{sid}"]', """e => {
+        const art = e.querySelector('.dbody').getBoundingClientRect();
+        const txt = e.querySelector('text').getBoundingClientRect();
+        return {artBottom: art.bottom, textTop: txt.top};
+    }""")
+    assert where["textTop"] >= where["artBottom"] - 1, (
+        f"the name is drawn over the icon, not under it: {where}")
+
+
+def test_a_zone_and_a_note_keep_their_outline(page):
+    """They are not things with a picture; an outline is what they ARE -- a
+    container to drop shapes into, and a sticky with words on it."""
+    pg, errors, _ = page
+    _open_diagrams(pg)
+    for kind in ("zone", "note"):
+        sid = _add(pg, kind)
+        tag = pg.eval_on_selector(f'.dshape[data-id="{sid}"] .dbody',
+                                  "e => e.tagName.toLowerCase()")
+        fill = pg.eval_on_selector(f'.dshape[data-id="{sid}"] .dbody',
+                                   "e => e.getAttribute('fill')")
+        assert tag == "rect" and fill.startswith("#"), f"{kind}: {tag} {fill}"
+        assert pg.eval_on_selector_all(f'.dshape[data-id="{sid}"] .dbody path',
+                                       "e => e.length") == 0, (
+            f"a {kind} is drawing a mark inside itself")
+
+
+def test_a_chosen_shape_is_ringed(page):
+    """With no box to thicken, an icon-only shape had nothing to show for
+    being chosen."""
+    pg, errors, _ = page
+    _open_diagrams(pg)
+    sid = _add(pg, "server")
+    on = pg.eval_on_selector(f'.dshape[data-id="{sid}"] .dselbox',
+                             "e => e.getAttribute('opacity')")
+    assert on == "1", "the shape was just added and chosen, and shows no ring"
+    pg.click("#diag-svg", position={"x": 15, "y": 15})
+    off = pg.eval_on_selector(f'.dshape[data-id="{sid}"] .dselbox',
+                              "e => e.getAttribute('opacity')")
+    assert off == "0", "the ring stays on a shape nobody chose"
+
+
+def test_choosing_an_icon_does_not_turn_it_into_a_blob(page):
+    """A glyph is drawn on a 16-unit grid blown up by five or more, so the
+    flat "3" that thickened a selected rectangle is 3 times THAT here. Each
+    body carries the two widths it wants instead."""
+    pg, errors, _ = page
+    _open_diagrams(pg)
+    sid = _add(pg, "switch")                       # added, and therefore chosen
+    units = pg.eval_on_selector(f'.dshape[data-id="{sid}"] .dbody', """e => {
+        const m = e.transform.baseVal.consolidate();
+        return parseFloat(e.getAttribute('stroke-width')) * (m ? m.matrix.a : 1);
+    }""")
+    assert 1.4 < units < 3.5, (
+        f"the chosen icon is stroked at {units:.1f} drawing units")
+
+
+def test_the_export_leaves_out_the_invisible_furniture(page, tmp_path):
+    pg, errors, _ = page
+    _open_diagrams(pg)
+    with pg.expect_download() as got:
+        pg.click("#diag-svg-btn")
+    out = tmp_path / "furniture.svg"
+    got.value.save_as(str(out))
+    text = out.read_text(encoding="utf-8")
+    for junk in ('class="dhitbox"', 'class="dselbox"', 'transparent'):
+        assert junk not in text, f"{junk} went into the exported drawing"
+
+
+# ------------------------------------------------------------------ zooming
+
+def _zoom(pg):
+    return pg.evaluate("() => dZoom")
+
+
+def test_there_are_buttons_to_zoom_in_and_out(page):
+    """The wheel has always zoomed this canvas. A gesture with no button and
+    no reading on screen is a gesture nobody finds -- reported as "there is no
+    zoom in or out"."""
+    pg, errors, _ = page
+    _open_diagrams(pg)
+    pg.click("#diag-fit")
+    start = _zoom(pg)
+    pg.click("#diag-in")
+    assert _zoom(pg) > start, "the zoom-in button did not zoom in"
+    pg.click("#diag-out")
+    pg.click("#diag-out")
+    assert _zoom(pg) < start, "the zoom-out button did not zoom out"
+    assert not errors, errors
+
+
+def test_the_zoom_reading_says_what_the_zoom_is(page):
+    pg, errors, _ = page
+    _open_diagrams(pg)
+    pg.click("#diag-in")
+    shown = pg.eval_on_selector("#diag-zoom", "e => e.textContent")
+    assert shown == f"{round(_zoom(pg) * 100)}%", (
+        f"the canvas is at {_zoom(pg)} and the toolbar says {shown}")
+
+
+def test_the_reading_follows_the_wheel_too(page):
+    """Not just the buttons: the wheel was the only way to zoom before, and a
+    reading that only the buttons update is a reading that lies."""
+    pg, errors, _ = page
+    _open_diagrams(pg)
+    pg.click("#diag-fit")
+    before = pg.eval_on_selector("#diag-zoom", "e => e.textContent")
+    box = _grab(pg, "#diag-canvas")
+    pg.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+    pg.mouse.wheel(0, -240)
+    pg.wait_for_timeout(120)
+    after = pg.eval_on_selector("#diag-zoom", "e => e.textContent")
+    assert after != before, f"the wheel zoomed and the reading stayed at {before}"
+    assert after == f"{round(_zoom(pg) * 100)}%", after
+
+
+def _outside(pg):
+    """How many shapes are not wholly inside what the canvas is showing."""
+    return pg.eval_on_selector_all("#diag-svg .dshape", """els => {
+        const vb = document.querySelector('#diag-svg')
+          .getAttribute('viewBox').split(' ').map(Number);
+        return els.filter(e => {
+          const b = e.getBBox();
+          return b.x < vb[0] || b.y < vb[1]
+              || b.x + b.width > vb[0] + vb[2] || b.y + b.height > vb[1] + vb[3];
+        }).length;
+    }""")
+
+
+def test_fit_puts_the_whole_drawing_back_on_screen(page):
+    """With two shapes most of a canvas apart, so that zooming in genuinely
+    pushes one off and Fit has something to undo. Written against whatever
+    the earlier tests had left lying around, it passed against a Fit that
+    ignored the drawing and zoomed to a fixed 250%: that cluster of shapes
+    was small enough to fit on screen either way."""
+    pg, errors, _ = page
+    _open_diagrams(pg)
+    pg.evaluate("""() => {
+      dDoc.shapes.push(
+        {id: 'farleft', kind: 'server', label: 'left', x: 40, y: 60, w: 120, h: 108},
+        {id: 'farright', kind: 'server', label: 'right', x: 2180, y: 1280, w: 120, h: 108});
+      dSel = null; dRender();
+    }""")
+    pg.click("#diag-fit")
+    assert _outside(pg) == 0, "Fit left part of the drawing off screen"
+    pg.click("#diag-in")
+    pg.click("#diag-in")
+    assert _outside(pg) > 0, "zooming in twice pushed nothing off screen"
+    pg.click("#diag-fit")
+    assert _outside(pg) == 0, "Fit did not bring the drawing back"
+    assert not errors, errors

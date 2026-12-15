@@ -765,21 +765,21 @@ const DIAG = '__diagrams__';   // a view key, like TOPO above
  * holds data is store-coloured.
  */
 const SHAPE_KINDS = {
-  server:     { label: 'Server',     w: 170, h: 74, tone: 'box',   icon: 'server' },
-  hypervisor: { label: 'Hypervisor', w: 180, h: 80, tone: 'box',   icon: 'hypervisor' },
-  vm:         { label: 'VM',         w: 160, h: 70, tone: 'box',   icon: 'vm' },
-  container:  { label: 'Container',  w: 160, h: 70, tone: 'box',   icon: 'container' },
-  service:    { label: 'Service',    w: 170, h: 70, tone: 'box',   icon: 'service' },
-  router:     { label: 'Router',     w: 150, h: 70, tone: 'net',   icon: 'router' },
-  switch:     { label: 'Switch',     w: 150, h: 70, tone: 'net',   icon: 'switch' },
-  firewall:   { label: 'Firewall',   w: 160, h: 70, tone: 'alert', icon: 'firewall' },
-  balancer:   { label: 'Load bal.',  w: 160, h: 70, tone: 'net',   icon: 'balancer' },
-  store:      { label: 'Database',   w: 150, h: 86, tone: 'store', icon: '' },
-  storage:    { label: 'Storage',    w: 160, h: 72, tone: 'store', icon: 'storage' },
-  cloud:      { label: 'Cloud',      w: 180, h: 96, tone: 'cloud', icon: '' },
-  user:       { label: 'People',     w: 150, h: 70, tone: 'cloud', icon: 'user' },
+  server:     { label: 'Server',     w: 120, h: 108, tone: 'box',   icon: 'server' },
+  hypervisor: { label: 'Hypervisor', w: 120, h: 108, tone: 'box',   icon: 'hypervisor' },
+  vm:         { label: 'VM',         w: 120, h: 108, tone: 'box',   icon: 'vm' },
+  container:  { label: 'Container',  w: 120, h: 108, tone: 'box',   icon: 'container' },
+  service:    { label: 'Service',    w: 120, h: 108, tone: 'box',   icon: 'service' },
+  router:     { label: 'Router',     w: 120, h: 108, tone: 'net',   icon: 'router' },
+  switch:     { label: 'Switch',     w: 120, h: 108, tone: 'net',   icon: 'switch' },
+  firewall:   { label: 'Firewall',   w: 120, h: 108, tone: 'alert', icon: 'firewall' },
+  balancer:   { label: 'Load bal.',  w: 120, h: 108, tone: 'net',   icon: 'balancer' },
+  store:      { label: 'Database',   w: 120, h: 108, tone: 'store', icon: '' },
+  storage:    { label: 'Storage',    w: 120, h: 108, tone: 'store', icon: 'storage' },
+  cloud:      { label: 'Cloud',      w: 120, h: 108, tone: 'cloud', icon: '' },
+  user:       { label: 'People',     w: 120, h: 108, tone: 'cloud', icon: 'user' },
   zone:       { label: 'Zone',       w: 320, h: 220, tone: 'zone', icon: '' },
-  note:       { label: 'Note',       w: 190, h: 80, tone: 'note',  icon: 'note' },
+  note:       { label: 'Note',       w: 190, h: 80, tone: 'note',  icon: '' },
   box:        { label: 'Box',        w: 170, h: 74, tone: 'box',   icon: '' },
 };
 
@@ -815,8 +815,8 @@ const SHAPE_ICONS = {
         + 'M11.4 9.8H4.6M4.6 9.8l1.8-1.7M4.6 9.8l1.8 1.7',
 
   /* A patch panel: a flat box with a row of ports along the front. */
-  switch: 'M1.3 5.2h13.4v5.6H1.3zM3.4 8.6h1.5M6 8.6h1.5M8.6 8.6h1.5M11.2 8.6h1.5'
-        + 'M3.4 6.9h.1M6 6.9h.1',
+  switch: 'M1.3 4.6h13.4v6.8H1.3zM3 8.2h1.8v1.8H3zM5.6 8.2h1.8v1.8H5.6z'
+        + 'M8.2 8.2h1.8v1.8H8.2zM10.8 8.2h1.8v1.8h-1.8zM3 6.3h.1M5 6.3h.1',
 
   /* A brick wall. */
   firewall: 'M1.8 3.4h12.4v9.2H1.8zM1.8 6.5h12.4M1.8 9.5h12.4M5.6 3.4v3.1'
@@ -835,8 +835,6 @@ const SHAPE_ICONS = {
   user: 'M6.2 4.4a2.1 2.1 0 1 0 .01 0zM1.8 13.4c0-2.4 1.9-3.9 4.4-3.9s4.4 1.5 4.4 3.9'
       + 'M11 4.6a2 2 0 0 1 0 3.9M12.1 9.8c1.3.5 2.1 1.7 2.1 3.6',
 
-  /* A page with a folded corner. */
-  note: 'M3.4 1.8h6.4l2.8 2.8v9.6H3.4zM9.8 1.8v2.8h2.8M5.6 7.6h4.8M5.6 10.2h4.8',
 };const DW = 2400, DH = 1500;             // the drawing surface, in its own units
 const GRID = 10;
 
@@ -988,59 +986,99 @@ function dShapeSvg(s, selected) {
   const pal = dPal();
   const spec = SHAPE_KINDS[s.kind] || SHAPE_KINDS.box;
   const ink = pal[spec.tone] || pal.box;
-  const sel = selected ? ' stroke-width="3"' : ' stroke-width="1.6"';
-  let body;
-  if (s.kind === 'cloud') {
-    /* One path, scaled to the box, so a cloud resizes like everything else. */
-    const x = s.x, y = s.y, w = s.w, h = s.h;
-    body = '<path d="M' + (x + w * 0.22) + ' ' + (y + h * 0.78)
-      + 'a' + (w * 0.17) + ' ' + (h * 0.24) + ' 0 0 1 ' + (w * 0.02) + ' -' + (h * 0.47)
-      + 'a' + (w * 0.2) + ' ' + (h * 0.28) + ' 0 0 1 ' + (w * 0.36) + ' -' + (h * 0.16)
-      + 'a' + (w * 0.18) + ' ' + (h * 0.25) + ' 0 0 1 ' + (w * 0.34) + ' ' + (h * 0.2)
-      + 'a' + (w * 0.16) + ' ' + (h * 0.22) + ' 0 0 1 ' + (w * 0.02) + ' ' + (h * 0.43)
-      + 'z" fill="' + ink.fill + '" stroke="' + ink.stroke + '"' + sel + '/>';
-  } else if (s.kind === 'store') {
-    const rx = s.w / 2, ry = Math.min(16, s.h / 5);
-    body = '<path d="M' + s.x + ' ' + (s.y + ry) + 'v' + (s.h - ry * 2)
-      + 'a' + rx + ' ' + ry + ' 0 0 0 ' + s.w + ' 0v-' + (s.h - ry * 2)
-      + 'a' + rx + ' ' + ry + ' 0 0 0 -' + s.w + ' 0z" fill="' + ink.fill
-      + '" stroke="' + ink.stroke + '"' + sel + '/>'
-      + '<path d="M' + s.x + ' ' + (s.y + ry) + 'a' + rx + ' ' + ry + ' 0 0 0 '
-      + s.w + ' 0" fill="none" stroke="' + ink.stroke + '" stroke-width="1.2"/>';
-  } else {
+  const sel = ' data-sw="1.6" data-sw-on="3" stroke-width="'
+    + (selected ? 3 : 1.6) + '"';
+
+  /* THE ICON IS THE SHAPE. It used to be a coloured box with a small mark in
+   * the corner, and four of those in a row read as four of the same thing --
+   * "it should just be the glyph not a box around it". So the drawing of the
+   * kind is now the object itself, at the size of the shape, with the name
+   * underneath it.
+   *
+   * Three kinds keep an outline, because an outline is what they ARE: a zone
+   * is a dashed container to drop things into, a note is a sticky with words
+   * on it, and a box is the deliberately plain one for anything with no kind.
+   * They carry no mark -- a page glyph drawn inside a page is the same
+   * mistake in miniature. */
+  const framed = s.kind === 'zone' || s.kind === 'note' || s.kind === 'box';
+  const lines = dWrap(s.label, s.w - 10, framed ? 3 : 2);
+  const fs = s.kind === 'zone' ? 13 : 14;
+
+  /* Always first and always there: a transparent rectangle over the whole
+   * shape, so an icon of thin strokes can be clicked and dragged anywhere
+   * inside its box rather than only exactly on a line of the drawing. */
+  let out = '<rect class="dhitbox" x="' + s.x + '" y="' + s.y + '" width="' + s.w
+    + '" height="' + s.h + '" fill="transparent"/>'
+  /* And the selection ring, shown by attribute like every other piece of
+   * furniture here: with no box to thicken, an icon-only shape had nothing
+   * to show for being chosen. */
+    + '<rect class="dselbox" x="' + (s.x - 5) + '" y="' + (s.y - 5) + '" width="'
+    + (s.w + 10) + '" height="' + (s.h + 10) + '" rx="8" fill="none" stroke="'
+    + pal.lineOn + '" stroke-width="1.5" stroke-dasharray="5 4" opacity="'
+    + (selected ? 1 : 0) + '"/>';
+
+  if (framed) {
     const dash = s.kind === 'zone' ? ' stroke-dasharray="7 5"' : '';
-    body = '<rect x="' + s.x + '" y="' + s.y + '" width="' + s.w + '" height="' + s.h
-      + '" rx="' + (s.kind === 'note' ? 3 : 9) + '" fill="' + ink.fill
-      + '" stroke="' + ink.stroke + '"' + sel + dash + '/>';
+    out += '<rect class="dbody" x="' + s.x + '" y="' + s.y + '" width="' + s.w
+      + '" height="' + s.h + '" rx="' + (s.kind === 'note' ? 3 : 9) + '" fill="'
+      + ink.fill + '" stroke="' + ink.stroke + '"' + sel + dash + '/>';
+    /* A zone is a container, so its name sits at the top out of the way of
+     * whatever is dropped inside it; the other two are labelled in the
+     * middle, where there is nothing else. */
+    const top = s.kind === 'zone';
+    const y0 = top ? s.y + 20
+      : s.y + s.h / 2 - ((lines.length - 1) * (fs + 3)) / 2 + 5;
+    out += lines.map((ln, i) =>
+      '<text x="' + (top ? s.x + 12 : s.x + s.w / 2) + '" y="' + (y0 + i * (fs + 3))
+      + '" fill="' + ink.text + '" font-size="' + fs
+      + '" font-family="system-ui,-apple-system,Segoe UI,Roboto,sans-serif"'
+      + (top ? '' : ' text-anchor="middle"') + '>' + dEsc(ln) + '</text>').join('');
+  } else {
+    /* The art sits in whatever is left once the name has its lines, and stays
+     * square: a router stretched to 400px wide is still a router, and
+     * stretching the drawing with the box turns it into something else. */
+    const lh = fs + 3;
+    const labelH = lines.length * lh;
+    const size = Math.max(14, Math.min(s.w - 10, s.h - labelH - 8));
+    const ax = s.x + s.w / 2 - size / 2;
+    const ay = s.y + Math.max(2, (s.h - labelH - size) / 2);
+    const glyph = SHAPE_ICONS[spec.icon];
+    if (glyph) {
+      /* Scaled from the 16-unit grid every mark is drawn on. The stroke is
+       * divided back out so a big icon is not also a fat one. */
+      const k = size / 16;
+      out += '<g class="dbody" transform="translate(' + ax + ',' + ay + ') scale(' + k
+        + ')" fill="none" stroke="' + ink.stroke + '" data-sw="' + (1.35 / k)
+        + '" data-sw-on="' + (2.1 / k) + '" stroke-width="'
+        + ((selected ? 2.1 : 1.35) / k) + '" stroke-linecap="round"'
+        + ' stroke-linejoin="round"><path d="' + glyph + '"/></g>';
+    } else if (s.kind === 'store') {
+      const w = size, h = size, rx = w / 2, ry = Math.max(5, h / 5);
+      out += '<path class="dbody" d="M' + ax + ' ' + (ay + ry) + 'v' + (h - ry * 2)
+        + 'a' + rx + ' ' + ry + ' 0 0 0 ' + w + ' 0v-' + (h - ry * 2)
+        + 'a' + rx + ' ' + ry + ' 0 0 0 -' + w + ' 0z" fill="' + ink.fill
+        + '" stroke="' + ink.stroke + '"' + sel + '/>'
+        + '<path d="M' + ax + ' ' + (ay + ry) + 'a' + rx + ' ' + ry + ' 0 0 0 '
+        + w + ' 0" fill="none" stroke="' + ink.stroke + '" stroke-width="1.2"/>';
+    } else {
+      /* One path, scaled to its box, so a cloud resizes like everything else. */
+      const w = size * 1.15, h = size, x = s.x + s.w / 2 - w / 2, y = ay;
+      out += '<path class="dbody" d="M' + (x + w * 0.22) + ' ' + (y + h * 0.78)
+        + 'a' + (w * 0.17) + ' ' + (h * 0.24) + ' 0 0 1 ' + (w * 0.02) + ' -' + (h * 0.47)
+        + 'a' + (w * 0.2) + ' ' + (h * 0.28) + ' 0 0 1 ' + (w * 0.36) + ' -' + (h * 0.16)
+        + 'a' + (w * 0.18) + ' ' + (h * 0.25) + ' 0 0 1 ' + (w * 0.34) + ' ' + (h * 0.2)
+        + 'a' + (w * 0.16) + ' ' + (h * 0.22) + ' 0 0 1 ' + (w * 0.02) + ' ' + (h * 0.43)
+        + 'z" fill="' + ink.fill + '" stroke="' + ink.stroke + '"' + sel + '/>';
+    }
+    /* UNDERNEATH the drawing, not over it. */
+    const base = s.y + s.h - labelH + fs;
+    out += lines.map((ln, i) =>
+      '<text x="' + (s.x + s.w / 2) + '" y="' + (base + i * lh) + '" fill="' + ink.text
+      + '" font-size="' + fs + '"'
+      + ' font-family="system-ui,-apple-system,Segoe UI,Roboto,sans-serif"'
+      + ' text-anchor="middle">' + dEsc(ln) + '</text>').join('');
   }
-  /* The kind's mark, top-left, at a FIXED size rather than scaled with the
-   * shape: a router stretched to 400px wide is still a router, and a glyph
-   * that grew with it would read as a second object. Hidden on a shape too
-   * small to hold both it and a name. */
-  const glyph = SHAPE_ICONS[spec.icon];
-  const roomy = s.w >= 110 && s.h >= 46;
-  const mark = (glyph && roomy)
-    ? '<g transform="translate(' + (s.x + 11) + ',' + (s.y + 10) + ') scale(1.3)"'
-      + ' fill="none" stroke="' + ink.stroke + '" stroke-width="1.25"'
-      + ' stroke-linecap="round" stroke-linejoin="round" opacity="0.95">'
-      + '<path d="' + glyph + '"/></g>'
-    : '';
-  /* A zone is a container, so its name sits at the top out of the way of
-   * whatever is dropped inside it; everything else is labelled in the middle. */
-  const top = s.kind === 'zone';
-  const lines = dWrap(s.label, s.w - 18, top ? 1 : 3);
-  const size = s.kind === 'zone' ? 13 : 14;
-  /* A glyph in the corner steals the top of the box, so the name sits a little
-   * lower on the kinds that have one -- otherwise a two-line label runs into
-   * it on a default-sized shape. */
-  const drop = mark ? 9 : 0;
-  const y0 = top ? s.y + 20
-    : s.y + s.h / 2 - ((lines.length - 1) * (size + 3)) / 2 + 5 + drop;
-  const text = lines.map((ln, i) =>
-    '<text x="' + (top ? s.x + 12 : s.x + s.w / 2) + '" y="' + (y0 + i * (size + 3))
-    + '" fill="' + ink.text + '" font-size="' + size
-    + '" font-family="system-ui,-apple-system,Segoe UI,Roboto,sans-serif"'
-    + (top ? '' : ' text-anchor="middle"') + '>' + dEsc(ln) + '</text>').join('');
+
   /* The handle is ALWAYS in the markup, shown or hidden by attribute.
    *
    * Adding and removing it on selection would change the DOM on pointerdown,
@@ -1049,34 +1087,28 @@ function dShapeSvg(s, selected) {
    * click and no dblclick are ever dispatched. Everything selection does is
    * now an attribute edit on nodes that stay put. */
   const shown = selected && dCanWrite;
-  /* FOUR CONNECTION PORTS, one per edge, drawn on every shape and revealed on
-   * hover. Reported as "there is no way to connect the icons": there was one --
-   * select a shape, press Connect, click the target -- and nobody found it,
-   * because a modal two-step hidden behind a toolbar button is not how anyone
-   * expects to draw a line. Dragging from the edge of a box to another box is.
-   * The button stays for anyone who has learnt it.
-   *
-   * Always in the markup and shown by attribute, for the same reason the resize
-   * handle is: adding nodes under the pointer is what stops a click completing.
-   */
-  const ports = ['N', s.x + s.w / 2, s.y, 'E', s.x + s.w, s.y + s.h / 2,
-                 'S', s.x + s.w / 2, s.y + s.h, 'W', s.x, s.y + s.h / 2];
-  let portMarkup = '';
-  if (s.kind !== 'zone' && dCanWrite) {
-    for (let i = 0; i < ports.length; i += 3) {
-      portMarkup += '<circle class="dport" data-port="' + s.id + '" data-side="'
-        + ports[i] + '" cx="' + ports[i + 1]
-        + '" cy="' + ports[i + 2] + '" r="5.5" fill="' + pal.lineOn
-        + '" stroke="' + pal.paper + '" stroke-width="1.5"/>';
-    }
-  }
-
-  const handle = '<rect class="dhandle" data-handle="' + s.id + '" x="' + (s.x + s.w - 7)
+  out += '<rect class="dhandle" data-handle="' + s.id + '" x="' + (s.x + s.w - 7)
     + '" y="' + (s.y + s.h - 7) + '" width="14" height="14" rx="3" fill="#8ab4f8"'
     + ' stroke="#0b1016" stroke-width="1.5" opacity="' + (shown ? 1 : 0) + '"'
     + ' pointer-events="' + (shown ? 'all' : 'none') + '"/>';
-  return '<g class="dshape" data-id="' + s.id + '">' + body + mark + text
-    + handle + portMarkup + '</g>';
+
+  /* FOUR CONNECTION PORTS, one per edge of the shape's box, revealed on
+   * hover. Reported as "there is no way to connect the icons": there was one
+   * -- select a shape, press Connect, click the target -- and nobody found
+   * it, because a modal two-step hidden behind a toolbar button is not how
+   * anyone expects to draw a line. Dragging from the edge of a shape to
+   * another shape is. The button stays for anyone who has learnt it. */
+  const ports = ['N', s.x + s.w / 2, s.y, 'E', s.x + s.w, s.y + s.h / 2,
+                 'S', s.x + s.w / 2, s.y + s.h, 'W', s.x, s.y + s.h / 2];
+  if (s.kind !== 'zone' && dCanWrite) {
+    for (let i = 0; i < ports.length; i += 3) {
+      out += '<circle class="dport" data-port="' + s.id + '" data-side="'
+        + ports[i] + '" cx="' + ports[i + 1]
+        + '" cy="' + ports[i + 2] + '" r="5.5" fill="' + ink.stroke
+        + '" stroke="' + pal.paper + '" stroke-width="1.5"/>';
+    }
+  }
+  return '<g class="dshape" data-id="' + s.id + '">' + out + '</g>';
 }
 
 function dEdgeSvg(e, selected) {
@@ -1151,6 +1183,8 @@ function dSvgMarkup(forExport) {
    * the resize handles are present-but-hidden on screen, and the fat invisible
    * lines exist only to be clicked. */
   body = body.replace(/<rect class="dhandle"[^>]*\/>/g, '')
+             .replace(/<rect class="dhitbox"[^>]*\/>/g, '')
+             .replace(/<rect class="dselbox"[^>]*\/>/g, '')
              .replace(/<circle class="dport"[^>]*\/>/g, '')
              .replace(/<rect class="dend"[^>]*\/>/g, '')
              .replace(/<circle class="dbend"[^>]*\/>/g, '')
@@ -1223,8 +1257,15 @@ function dPaintSelection() {
   if (!svg) return;
   svg.querySelectorAll('.dshape').forEach(g => {
     const on = !!dSel && dSel.kind === 'shape' && dSel.id === g.dataset.id;
-    const body = g.firstElementChild;
-    if (body) body.setAttribute('stroke-width', on ? '3' : '1.6');
+    /* By CLASS, not by position: the first child is now the transparent
+     * rectangle that makes a thin icon clickable, and each body carries the
+     * two stroke widths it wants -- a glyph is drawn on a scaled grid, so a
+     * flat "3" there is three times whatever that scale happens to be. */
+    const body = g.querySelector('.dbody');
+    if (body) body.setAttribute('stroke-width',
+      body.getAttribute(on ? 'data-sw-on' : 'data-sw') || (on ? '3' : '1.6'));
+    const ring = g.querySelector('.dselbox');
+    if (ring) ring.setAttribute('opacity', on ? '1' : '0');
     const h = g.querySelector('.dhandle');
     if (h) {
       const shown = on && dCanWrite;
@@ -1260,6 +1301,20 @@ function dSetView() {
   const svg = $('#diag-svg');
   if (svg) svg.setAttribute('viewBox',
     [dPan.x, dPan.y, DW / dZoom, DH / dZoom].join(' '));
+  /* Here rather than in the button handlers, so the wheel, Fit and a reloaded
+   * diagram's saved view all keep the reading honest. */
+  const pct = $('#diag-zoom');
+  if (pct) pct.textContent = Math.round(dZoom * 100) + '%';
+}
+
+/* Zoom about the MIDDLE of what is on screen, which is what a button press
+ * means; the wheel zooms about the pointer, which is what a wheel means. */
+function dZoomBy(f) {
+  const cx = dPan.x + (DW / dZoom) / 2, cy = dPan.y + (DH / dZoom) / 2;
+  dZoom = Math.max(0.2, Math.min(3, dZoom * f));
+  dPan.x = cx - (DW / dZoom) / 2;
+  dPan.y = cy - (DH / dZoom) / 2;
+  dSetView();
 }
 
 function dCapture(evt) {
@@ -2026,6 +2081,8 @@ function dWire() {
   $('#diag-rename').onclick = dRenameDiagram;
   $('#diag-delete').onclick = dDelete;
   $('#diag-fit').onclick = dFit;
+  $('#diag-in').onclick = () => dZoomBy(1.25);
+  $('#diag-out').onclick = () => dZoomBy(1 / 1.25);
   $('#diag-seed').onclick = dSeedFromFleet;
   $('#diag-svg-btn').onclick = dExportSvg;
   $('#diag-png-btn').onclick = dExportPng;
@@ -2212,7 +2269,16 @@ def page(user: str, role: str) -> str:
         "<button id=diag-seed title='Draw the fleet the Controller knows about \u2014 "
         "hosts grouped by environment or network, guests under their hypervisor. "
         "Run it again later and your layout is kept.'>From fleet</button>"
+        # Zoom. The wheel has always zoomed this canvas, and a gesture with
+        # no button and no reading on screen is a gesture nobody finds --
+        # reported as "there is no zoom in or out". Same three controls, in
+        # the same order, as the Topology toolbar above.
+        "<span class=seg>"
+        "<button id=diag-in title='Zoom in'>&plus;</button>"
+        "<button id=diag-out title='Zoom out'>&minus;</button>"
         "<button id=diag-fit title='Fit the whole drawing on screen'>&#10530;</button>"
+        "</span>"
+        "<span id=diag-zoom title='Zoom' style='font-size:12.5px;color:var(--muted);min-width:3.2em'>100%</span>"
         "<span id=diag-hint style='font-size:12.5px;color:var(--muted)'></span>"
         "<span style='margin-left:auto'></span>"
         "<select id=diag-pick title='Which diagram'></select>"
