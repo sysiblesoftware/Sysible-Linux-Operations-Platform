@@ -271,10 +271,14 @@ services:
 
   # Visualizer — the platform-wide activity & log console. Like the IdP and
   # Flashback it is a SLOP-native service in this stack: expose-only (no host
-  # port), reached by the gateway at visualizer:8080. It is STATELESS and
-  # READ-ONLY — no volume — because it stores nothing: every record it shows is
-  # fetched live from the app that owns it, using the caller's own forwarded
-  # identity so each app applies its own role rules.
+  # port), reached by the gateway at visualizer:8080.
+  #
+  # Everything it SHOWS is still fetched live from the app that owns it, using
+  # the caller's own forwarded identity so each app applies its own role rules.
+  # It owns one thing, and that is why it has a volume now: hand-drawn
+  # architecture diagrams have no upstream to re-fetch them from. Losing this
+  # volume loses the drawings and nothing else — the activity, topology and log
+  # views need no storage and keep working without it.
   visualizer:
     build:
       context: ./visualizer
@@ -294,6 +298,9 @@ services:
       SLOP_CONNECT_UPSTREAM: ${SLOP_CONNECT_UPSTREAM:-host.docker.internal:8700}
       SLOP_FLASHBACK_UPSTREAM: ${SLOP_FLASHBACK_UPSTREAM:-flashback:8080}
       SLOP_BASELINE_UPSTREAM: ${SLOP_BASELINE_UPSTREAM:-baseline:8080}
+      SYSIBLE_VISUALIZER_DATA_DIR: /data
+    volumes:
+      - visualizer-data:/data      # stored architecture diagrams, and nothing else
     expose:
       - "8080"                     # internal only; the gateway is the sole front door
     extra_hosts:
@@ -559,6 +566,9 @@ volumes:
   slop-tls:
   flashback-data:
   baseline-data:
+  # Visualizer's one piece of state: the architecture diagrams people draw. It
+  # has no upstream, so this volume IS the copy — back it up with the rest.
+  visualizer-data:
   # The three vendored apps' data. Only created when the `integrated` profile
   # brings them up; a plain `up` never names them.
   #

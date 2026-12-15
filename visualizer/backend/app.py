@@ -2,10 +2,16 @@
 
 One place to read what happened across the whole platform, SEPARATED BY APP:
 Controller, SLEP, Connect and Flashback each get their own panel, fed by that
-app's own activity/audit API. Visualizer stores nothing and mutates nothing — it
-is a read-only aggregator that forwards the caller's own SSO identity upstream, so
-each app applies its own role rules to the real human behind the request
-(see sources.py for the trust argument).
+app's own activity/audit API. Everything it SHOWS is read-only: Visualizer stores
+none of it and mutates nothing upstream, forwarding the caller's own SSO identity
+so each app applies its own role rules to the real human behind the request (see
+sources.py for the trust argument).
+
+It does own one thing. Hand-drawn architecture diagrams have no upstream to be
+fetched from — the firewall, the ISP and the boxes somebody drew around them
+exist nowhere in the fleet — so those are stored here, and those routes are the
+only ones that write. See diagrams.py for why that was worth ending the
+read-only contract for, and what had to come with it.
 
 Endpoints
     GET  /                      the console (server-rendered UI)
@@ -14,15 +20,21 @@ Endpoints
     GET  /api/apps              the app list + which are reachable
     GET  /api/activity?app=&limit=   one app's normalised events
     GET  /api/log?app=&ref=     a raw log body (SLEP run log / Controller service log)
+    GET  /api/diagrams          stored architecture diagrams (any signed-in role)
+    POST /api/diagrams          create one                        (operator+)
+    GET  /api/diagrams/{id}     one diagram with its document
+    PUT  /api/diagrams/{id}     overwrite one                     (operator+)
+    POST /api/diagrams/{id}/rename                                (operator+)
+    DELETE /api/diagrams/{id}                                     (operator+)
 """
 from __future__ import annotations
 
 import os
 
-from fastapi import FastAPI, HTTPException, Query, Request, Response
+from fastapi import Body, FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
 
-from . import identity, sources, ui
+from . import diagrams, identity, sources, ui
 
 app = FastAPI(title="Sysible Visualizer", docs_url=None, redoc_url=None, openapi_url=None)
 
@@ -90,6 +102,16 @@ async def _security_headers(request: Request, call_next):
 @app.on_event("startup")
 def _startup() -> None:
     print(identity.startup_notice(), flush=True)
+    # The diagram store, created on first boot. Guarded: a Visualizer whose
+    # volume is missing or unwritable must still serve the activity, topology
+    # and log views, which need no storage at all. Losing the drawings is bad;
+    # losing the console because of them would be worse, and that is exactly
+    # what an unhandled error here would do -- uvicorn refuses to start.
+    try:
+        diagrams.init_db()
+    except Exception as exc:  # noqa: BLE001
+        print(f"Visualizer: diagrams are unavailable ({exc}). "
+              f"Everything else still works.", flush=True)
 
 
 def _wants_html(request: Request) -> bool:
@@ -116,6 +138,28 @@ def _require_identity(request: Request) -> identity.Identity:
     who = identity.current(request)
     if who is None:
         raise HTTPException(status_code=401, detail="Not signed in.")
+    return who
+
+
+def _require_writer(request: Request) -> identity.Identity:
+    """Signed in AND allowed to change something.
+
+    The role floor for every route that writes a diagram. Reading one is still
+    open to an auditor -- looking at a drawing is reading -- so this guards the
+    mutating half only, exactly as Flashback does behind the same gateway.
+
+    Failing closed is the point: identity.current() returns None for a request
+    that did not come through the gateway, and can_write is False for any role
+    this module does not recognise, so a missing header is a refusal rather than
+    a default.
+    """
+    who = _require_identity(request)
+    if not who.can_write:
+        raise HTTPException(
+            status_code=403,
+            detail=(f"{who.user} is an auditor here, and diagrams are editable by "
+                    "operators and admins. Ask for an operator grant on Visualizer "
+                    "in SLOP Administration -> Access."))
     return who
 
 
@@ -188,3 +232,79 @@ def api_log(request: Request, app: str = Query(...), ref: str = Query("")):
     if err:
         raise HTTPException(status_code=502, detail=err)
     return PlainTextResponse(text or "")
+
+
+# ---------------------------------------------------------------- diagrams
+#
+# The only writes in this service. Everything above reads from the app that owns
+# the record; nothing owns a hand-drawn diagram, so these own it here.
+def _diagram_or_404(diagram_id: int) -> dict:
+    d = diagrams.get_diagram(diagram_id)
+    if d is None:
+        raise HTTPException(status_code=404, detail="No such diagram.")
+    return d
+
+
+def _bad(exc: diagrams.DiagramError) -> HTTPException:
+    """A Conflict is 409 and everything else is 400, so a client can tell "you
+    sent something wrong" from "somebody else got there first" without reading
+    the sentence."""
+    code = 409 if isinstance(exc, diagrams.Conflict) else 400
+    return HTTPException(status_code=code, detail=str(exc))
+
+
+@app.get("/api/diagrams")
+def api_diagrams(request: Request) -> dict:
+    who = _require_identity(request)
+    return {"diagrams": diagrams.list_diagrams(), "can_write": who.can_write}
+
+
+@app.get("/api/diagrams/{diagram_id}")
+def api_diagram(request: Request, diagram_id: int) -> dict:
+    who = _require_identity(request)
+    return {"diagram": _diagram_or_404(diagram_id), "can_write": who.can_write}
+
+
+@app.post("/api/diagrams", status_code=201)
+def api_diagram_create(request: Request, body: dict = Body(default={})) -> dict:
+    who = _require_writer(request)
+    try:
+        return {"diagram": diagrams.create_diagram(
+            body.get("name", ""), who.user, body.get("doc"))}
+    except diagrams.DiagramError as exc:
+        raise _bad(exc)
+
+
+@app.put("/api/diagrams/{diagram_id}")
+def api_diagram_save(request: Request, diagram_id: int,
+                     body: dict = Body(default={})) -> dict:
+    who = _require_writer(request)
+    _diagram_or_404(diagram_id)
+    rev = body.get("rev")
+    try:
+        return {"diagram": diagrams.save_diagram(
+            diagram_id, body.get("name", ""), body.get("doc"), who.user,
+            int(rev) if rev is not None else None)}
+    except diagrams.DiagramError as exc:
+        raise _bad(exc)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="rev must be a number.")
+
+
+@app.post("/api/diagrams/{diagram_id}/rename")
+def api_diagram_rename(request: Request, diagram_id: int,
+                       body: dict = Body(default={})) -> dict:
+    who = _require_writer(request)
+    _diagram_or_404(diagram_id)
+    try:
+        return {"diagram": diagrams.rename_diagram(diagram_id, body.get("name", ""), who.user)}
+    except diagrams.DiagramError as exc:
+        raise _bad(exc)
+
+
+@app.delete("/api/diagrams/{diagram_id}")
+def api_diagram_delete(request: Request, diagram_id: int) -> dict:
+    _require_writer(request)
+    if not diagrams.delete_diagram(diagram_id):
+        raise HTTPException(status_code=404, detail="No such diagram.")
+    return {"deleted": diagram_id}
