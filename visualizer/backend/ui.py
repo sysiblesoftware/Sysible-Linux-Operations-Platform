@@ -779,7 +779,7 @@ const SHAPE_KINDS = {
   cloud:      { label: 'Cloud',      w: 180, h: 96, tone: 'cloud', icon: '' },
   user:       { label: 'People',     w: 150, h: 70, tone: 'cloud', icon: 'user' },
   zone:       { label: 'Zone',       w: 320, h: 220, tone: 'zone', icon: '' },
-  note:       { label: 'Note',       w: 190, h: 80, tone: 'note',  icon: '' },
+  note:       { label: 'Note',       w: 190, h: 80, tone: 'note',  icon: 'note' },
   box:        { label: 'Box',        w: 170, h: 74, tone: 'box',   icon: '' },
 };
 
@@ -787,19 +787,57 @@ const SHAPE_KINDS = {
  * and stays visible in both themes without a second palette. Paths only --
  * an icon font would be a download this console does not make. */
 const SHAPE_ICONS = {
-  server: 'M2 3h12v4H2zM2 9h12v4H2zM4.4 5h.1M4.4 11h.1',
-  hypervisor: 'M1.6 4.2h12.8v7.6H1.6zM4 6.3h3v3.4H4zM9 6.3h3v3.4H9z',
-  vm: 'M2 3h12v8H2zM6 13h4M8 11v2',
-  container: 'M2.4 5.1 8 2.4l5.6 2.7v5.8L8 13.6 2.4 10.9zM8 8l5.6-2.9M8 8v5.6M8 8 2.4 5.1',
-  service: 'M8 2.6a5.4 5.4 0 1 0 .01 0zM2.6 8h10.8M8 2.6c1.8 2 1.8 8.8 0 10.8M8 2.6c-1.8 2-1.8 8.8 0 10.8',
-  router: 'M2 9.5h12v3.5H2zM4.3 11.2h.1M8 7.6V3.2M8 3.2 6.2 5M8 3.2 9.8 5M12 7.6V3.2',
-  switch: 'M2 9.5h12v3.5H2zM4.3 11.2h.1M4.6 7.3V3.4M4.6 3.4 3 5M11.4 3.4v3.9M11.4 7.3 13 5.6',
-  firewall: 'M1.8 3.4h12.4v9.2H1.8zM1.8 6.5h12.4M1.8 9.5h12.4M5.6 3.4v3.1M10.2 3.4v3.1M7.9 6.5v3M4 9.5v3.1M12 9.5v3.1',
-  balancer: 'M8 2.4v4M8 6.4 3.4 9.6M8 6.4l4.6 3.2M2 9.6h2.8M11.2 9.6H14M3.4 12.4h.1M8 12.4h.1M12.6 12.4h.1',
-  storage: 'M2 4.4h12v3H2zM2 8.6h12v3H2zM4.3 5.9h.1M4.3 10.1h.1M11 5.9h1.4M11 10.1h1.4',
-  user: 'M8 3.2a2.3 2.3 0 1 0 .01 0zM3.4 13.2c0-2.6 2-4.2 4.6-4.2s4.6 1.6 4.6 4.2',
-};
-const DW = 2400, DH = 1500;             // the drawing surface, in its own units
+  /* A rack: three bays, their lamps and their drive sleds, drawn tall. */
+  server: 'M3.2 1.8h9.6v12.4H3.2zM3.2 5.9h9.6M3.2 10h9.6M5.4 3.9h.1M5.4 8h.1'
+        + 'M5.4 12.1h.1M7.6 3.9h3.2M7.6 8h3.2M7.6 12.1h3.2',
+
+  /* A host with guests inside it: upright panes where the server has
+   * horizontal bays, so the two cannot be confused at a glance. */
+  hypervisor: 'M1.4 2.6h13.2v10.8H1.4zM3.6 5h2.6v6H3.6zM6.9 5h2.2v6H6.9z'
+            + 'M9.8 5h2.8v6H9.8z',
+
+  /* A screen on a stand. */
+  vm: 'M1.8 2.6h12.4v8.2H1.8zM6 14h4M8 10.8V14',
+
+  /* The 3D box everyone draws for a container image. */
+  container: 'M2.4 5.1 8 2.4l5.6 2.7v5.8L8 13.6 2.4 10.9zM8 8l5.6-2.9M8 8v5.6'
+           + 'M8 8 2.4 5.1',
+
+  /* A hexagon: the one shape on this sheet that is neither a box nor a
+   * circle. Tried as a sun first (rays round a hub -- a brightness control)
+   * and then as a cog, whose teeth are mush at 16px. */
+  service: 'M8 1.5 13.7 4.8v6.4L8 14.5 2.3 11.2V4.8zM8 6.4a1.6 1.6 0 1 0 .01 0z',
+
+  /* A round puck with traffic crossing it, which is what everyone draws for a
+   * router. Deliberately CIRCULAR: this and the switch were near-identical
+   * boxes-with-two-arrows before, and that is the thing being fixed. */
+  router: 'M8 1.9a6.1 6.1 0 1 0 .01 0zM4.6 6.2h6.8M11.4 6.2 9.6 4.5M11.4 6.2 9.6 7.9'
+        + 'M11.4 9.8H4.6M4.6 9.8l1.8-1.7M4.6 9.8l1.8 1.7',
+
+  /* A patch panel: a flat box with a row of ports along the front. */
+  switch: 'M1.3 5.2h13.4v5.6H1.3zM3.4 8.6h1.5M6 8.6h1.5M8.6 8.6h1.5M11.2 8.6h1.5'
+        + 'M3.4 6.9h.1M6 6.9h.1',
+
+  /* A brick wall. */
+  firewall: 'M1.8 3.4h12.4v9.2H1.8zM1.8 6.5h12.4M1.8 9.5h12.4M5.6 3.4v3.1'
+          + 'M10.2 3.4v3.1M7.9 6.5v3M4 9.5v3.1M12 9.5v3.1',
+
+  /* One request in, three servers out. */
+  balancer: 'M8 1.6v3.6M8 5.2 2.9 9.1M8 5.2v3.9M8 5.2l5.1 3.9M1.5 9.1h2.8v3.3H1.5z'
+          + 'M6.6 9.1h2.8v3.3H6.6zM11.7 9.1h2.8v3.3h-2.8z',
+
+  /* An archive box with its lid. It was a cylinder on a spindle, which is
+   * the shape the Database kind already IS, and then a platter in a frame,
+   * which is what every photo placeholder on the web looks like. */
+  storage: 'M1.5 2.9h13v3.2h-13zM2.9 6.1h10.2v7h-10.2zM6.2 8.8h3.6',
+
+  /* Two people, so it is not one person's account. */
+  user: 'M6.2 4.4a2.1 2.1 0 1 0 .01 0zM1.8 13.4c0-2.4 1.9-3.9 4.4-3.9s4.4 1.5 4.4 3.9'
+      + 'M11 4.6a2 2 0 0 1 0 3.9M12.1 9.8c1.3.5 2.1 1.7 2.1 3.6',
+
+  /* A page with a folded corner. */
+  note: 'M3.4 1.8h6.4l2.8 2.8v9.6H3.4zM9.8 1.8v2.8h2.8M5.6 7.6h4.8M5.6 10.2h4.8',
+};const DW = 2400, DH = 1500;             // the drawing surface, in its own units
 const GRID = 10;
 
 let dList = [], dCur = null, dDoc = { shapes: [], edges: [], view: {} };
@@ -827,9 +865,15 @@ function dMark(dirty) {
 }
 
 /* ----------------------------------------------------------------- geometry */
-function dAnchor(s, towards) {
-  /* Where an edge meets a shape: the point on its border facing the other end,
-   * so a line never stops in mid-air or buries its arrowhead inside the box. */
+function dAnchor(s, towards, side) {
+  /* Where an edge meets a shape. With a SIDE it is pinned there, because the
+   * author dropped that end on that connection point and meant it; without
+   * one it is the point on the border facing the other end, so a line never
+   * stops in mid-air or buries its arrowhead inside the box. */
+  if (side === 'N') return { x: s.x + s.w / 2, y: s.y };
+  if (side === 'S') return { x: s.x + s.w / 2, y: s.y + s.h };
+  if (side === 'W') return { x: s.x, y: s.y + s.h / 2 };
+  if (side === 'E') return { x: s.x + s.w, y: s.y + s.h / 2 };
   const cx = s.x + s.w / 2, cy = s.y + s.h / 2;
   const dx = towards.x - cx, dy = towards.y - cy;
   if (!dx && !dy) return { x: cx, y: cy };
@@ -840,6 +884,40 @@ function dAnchor(s, towards) {
 }
 
 function dCentre(s) { return { x: s.x + s.w / 2, y: s.y + s.h / 2 }; }
+
+/* ONE place that works out where a connector runs, so the drawn line, its
+ * click target, its label and its three handles cannot disagree about it.
+ *
+ * A bend is stored as the point the author dragged it to. The curve is a
+ * quadratic whose control point is placed so that the curve passes exactly
+ * through that point at its own midpoint -- which is what lets the handle sit
+ * on the line and stay under the pointer while it is being dragged. Putting
+ * the control point AT the dragged point instead makes the line lag behind
+ * the pointer by half the distance, and feels broken. */
+function dEdgeGeom(e) {
+  const a = dShape(e.from), b = dShape(e.to);
+  if (!a || !b) return null;
+  const bend = (e.bend && typeof e.bend.x === 'number'
+                && typeof e.bend.y === 'number') ? e.bend : null;
+  const p1 = dAnchor(a, bend || dCentre(b), e.fromSide);
+  const p2 = dAnchor(b, bend || dCentre(a), e.toSide);
+  const mid = bend || { x: (p1.x + p2.x) / 2, y: (p1.y + p2.y) / 2 };
+  const d = bend
+    ? 'M' + p1.x + ' ' + p1.y + 'Q' + (2 * bend.x - (p1.x + p2.x) / 2) + ' '
+      + (2 * bend.y - (p1.y + p2.y) / 2) + ' ' + p2.x + ' ' + p2.y
+    : 'M' + p1.x + ' ' + p1.y + 'L' + p2.x + ' ' + p2.y;
+  return { p1: p1, p2: p2, mid: mid, d: d };
+}
+
+/* Where the connector would sit with no bend at all: dragging the bend handle
+ * back to there is how a bend is taken out again. */
+function dStraightMid(e) {
+  const a = dShape(e.from), b = dShape(e.to);
+  if (!a || !b) return null;
+  const q1 = dAnchor(a, dCentre(b), e.fromSide);
+  const q2 = dAnchor(b, dCentre(a), e.toSide);
+  return { x: (q1.x + q2.x) / 2, y: (q1.y + q2.y) / 2 };
+}
 
 /* ------------------------------------------------------------------ drawing */
 function dEsc(t) {
@@ -942,8 +1020,8 @@ function dShapeSvg(s, selected) {
   const glyph = SHAPE_ICONS[spec.icon];
   const roomy = s.w >= 110 && s.h >= 46;
   const mark = (glyph && roomy)
-    ? '<g transform="translate(' + (s.x + 10) + ',' + (s.y + 9) + ') scale(0.9)"'
-      + ' fill="none" stroke="' + ink.stroke + '" stroke-width="1.35"'
+    ? '<g transform="translate(' + (s.x + 11) + ',' + (s.y + 10) + ') scale(1.3)"'
+      + ' fill="none" stroke="' + ink.stroke + '" stroke-width="1.25"'
       + ' stroke-linecap="round" stroke-linejoin="round" opacity="0.95">'
       + '<path d="' + glyph + '"/></g>'
     : '';
@@ -955,7 +1033,7 @@ function dShapeSvg(s, selected) {
   /* A glyph in the corner steals the top of the box, so the name sits a little
    * lower on the kinds that have one -- otherwise a two-line label runs into
    * it on a default-sized shape. */
-  const drop = mark ? 7 : 0;
+  const drop = mark ? 9 : 0;
   const y0 = top ? s.y + 20
     : s.y + s.h / 2 - ((lines.length - 1) * (size + 3)) / 2 + 5 + drop;
   const text = lines.map((ln, i) =>
@@ -981,12 +1059,13 @@ function dShapeSvg(s, selected) {
    * Always in the markup and shown by attribute, for the same reason the resize
    * handle is: adding nodes under the pointer is what stops a click completing.
    */
-  const ports = ['M', s.x + s.w / 2, s.y, 'E', s.x + s.w, s.y + s.h / 2,
+  const ports = ['N', s.x + s.w / 2, s.y, 'E', s.x + s.w, s.y + s.h / 2,
                  'S', s.x + s.w / 2, s.y + s.h, 'W', s.x, s.y + s.h / 2];
   let portMarkup = '';
   if (s.kind !== 'zone' && dCanWrite) {
     for (let i = 0; i < ports.length; i += 3) {
-      portMarkup += '<circle class="dport" data-port="' + s.id + '" cx="' + ports[i + 1]
+      portMarkup += '<circle class="dport" data-port="' + s.id + '" data-side="'
+        + ports[i] + '" cx="' + ports[i + 1]
         + '" cy="' + ports[i + 2] + '" r="5.5" fill="' + pal.lineOn
         + '" stroke="' + pal.paper + '" stroke-width="1.5"/>';
     }
@@ -1001,32 +1080,57 @@ function dShapeSvg(s, selected) {
 }
 
 function dEdgeSvg(e, selected) {
-  const a = dShape(e.from), b = dShape(e.to);
-  if (!a || !b) return '';
-  const p1 = dAnchor(a, dCentre(b)), p2 = dAnchor(b, dCentre(a));
+  const g = dEdgeGeom(e);
+  if (!g) return '';
   const pal = dPal();
   const col = selected ? pal.lineOn : pal.line;
   const dash = e.dashed ? ' stroke-dasharray="6 5"' : '';
   let out = '<g class="dedge" data-id="' + e.id + '">'
-    + '<line x1="' + p1.x + '" y1="' + p1.y + '" x2="' + p2.x + '" y2="' + p2.y
-    + '" stroke="' + col + '" stroke-width="' + (selected ? 3 : 1.8)
-    + '" marker-end="url(#darrow)"'
+    + '<path class="dline" d="' + g.d + '" fill="none" stroke="' + col
+    + '" stroke-width="' + (selected ? 3 : 1.8) + '" marker-end="url(#darrow)"'
     /* One marker definition serves both ends: it is declared
      * orient="auto-start-reverse", which exists for exactly this. */
     + (e.both ? ' marker-start="url(#darrow)"' : '') + dash + '/>'
     /* A 1.8px line is a 1.8px click target. This invisible one is what the
      * pointer actually hits, so selecting an edge does not need a steady hand. */
-    + '<line x1="' + p1.x + '" y1="' + p1.y + '" x2="' + p2.x + '" y2="' + p2.y
-    + '" stroke="transparent" stroke-width="14"/>';
+    + '<path class="dhit" d="' + g.d + '" fill="none" stroke="transparent"'
+    + ' stroke-width="14"/>';
   if (e.label) {
-    const mx = (p1.x + p2.x) / 2, my = (p1.y + p2.y) / 2;
+    /* OFF THE LINE, not on it. Centred on the midpoint, the chip covers the
+     * bend handle that lives there, so a labelled connector could not be bent
+     * -- and it hid the line it was labelling into the bargain. Pushed along
+     * the perpendicular, and always upwards, so a row of them stays level. */
     const w = String(e.label).length * 6.6 + 12;
-    out += '<rect x="' + (mx - w / 2) + '" y="' + (my - 11) + '" width="' + w
+    const vx = g.p2.x - g.p1.x, vy = g.p2.y - g.p1.y;
+    const len = Math.hypot(vx, vy) || 1;
+    let nx = -vy / len, ny = vx / len;
+    if (ny > 0) { nx = -nx; ny = -ny; }
+    const lx = g.mid.x + nx * 15, ly = g.mid.y + ny * 15;
+    out += '<rect x="' + (lx - w / 2) + '" y="' + (ly - 11) + '" width="' + w
       + '" height="20" rx="4" fill="' + pal.chip + '" stroke="' + col + '" stroke-width="1"/>'
-      + '<text x="' + mx + '" y="' + (my + 4) + '" fill="' + pal.chipText + '" font-size="12"'
+      + '<text x="' + lx + '" y="' + (ly + 4) + '" fill="' + pal.chipText
+      + '" font-size="12"'
       + ' font-family="system-ui,-apple-system,Segoe UI,Roboto,sans-serif"'
       + ' text-anchor="middle">' + dEsc(e.label) + '</text>';
   }
+  /* THREE HANDLES, so a connector can be rearranged after it is drawn: a
+   * square at each end to move that end somewhere else, and a round one in
+   * the middle to bend the line out of the way of whatever it is crossing.
+   *
+   * Always in the markup, shown by attribute, like every other piece of
+   * furniture on this canvas -- see dShapeSvg: adding nodes under the pointer
+   * is what stops a click ever completing. */
+  const shown = selected && dCanWrite;
+  const vis = ' opacity="' + (shown ? 1 : 0) + '" pointer-events="'
+    + (shown ? 'all' : 'none') + '"';
+  const sq = (p, which) => '<rect class="dend" data-eid="' + e.id + '" data-eend="'
+    + which + '" x="' + (p.x - 5.5) + '" y="' + (p.y - 5.5)
+    + '" width="11" height="11" rx="2" fill="' + pal.paper + '" stroke="'
+    + pal.lineOn + '" stroke-width="2"' + vis + '/>';
+  out += sq(g.p1, 'from') + sq(g.p2, 'to')
+    + '<circle class="dbend" data-eid="' + e.id + '" cx="' + g.mid.x + '" cy="'
+    + g.mid.y + '" r="5.5" fill="' + pal.lineOn + '" stroke="' + pal.paper
+    + '" stroke-width="1.5"' + vis + '/>';
   return out + '</g>';
 }
 
@@ -1048,7 +1152,9 @@ function dSvgMarkup(forExport) {
    * lines exist only to be clicked. */
   body = body.replace(/<rect class="dhandle"[^>]*\/>/g, '')
              .replace(/<circle class="dport"[^>]*\/>/g, '')
-             .replace(/<line[^>]*stroke="transparent"[^>]*\/>/g, '');
+             .replace(/<rect class="dend"[^>]*\/>/g, '')
+             .replace(/<circle class="dbend"[^>]*\/>/g, '')
+             .replace(/<path class="dhit"[^>]*\/>/g, '');
   const box = dBounds(28);
   return '<svg xmlns="http://www.w3.org/2000/svg" width="' + Math.round(box.w)
     + '" height="' + Math.round(box.h) + '" viewBox="' + box.x + ' ' + box.y + ' '
@@ -1086,7 +1192,8 @@ function dHint() {
   st.textContent = dConnectFrom
     ? 'Now click the shape to connect it to. Esc cancels.'
     : (dSel && dSel.kind === 'edge'
-        ? 'Enter labels this route · Delete removes it · drag it the other way for a two-way arrow'
+        ? 'Drag an end square to move it · the round one bends the line · '
+          + 'Enter labels · Delete removes'
         : (dSel ? 'Enter renames · Delete removes · drag the corner to resize'
                 : (dDoc.shapes.length
                     ? 'Drag from the edge of a shape to another to join them.'
@@ -1127,12 +1234,17 @@ function dPaintSelection() {
   });
   svg.querySelectorAll('.dedge').forEach(g => {
     const on = !!dSel && dSel.kind === 'edge' && dSel.id === g.dataset.id;
-    const line = g.firstElementChild;
+    const line = g.querySelector('.dline');
     if (line) {
       const pal = dPal();
-    line.setAttribute('stroke', on ? pal.lineOn : pal.line);
+      line.setAttribute('stroke', on ? pal.lineOn : pal.line);
       line.setAttribute('stroke-width', on ? '3' : '1.8');
     }
+    const shown = on && dCanWrite;
+    g.querySelectorAll('.dend,.dbend').forEach(h => {
+      h.setAttribute('opacity', shown ? '1' : '0');
+      h.setAttribute('pointer-events', shown ? 'all' : 'none');
+    });
   });
   dHint();
 }
@@ -1163,6 +1275,21 @@ function dCapture(evt) {
   catch (e) { /* no capture is a worse drag, not a broken one */ }
 }
 
+/* The rubber band: ONE element appended to the live svg and moved by
+ * attribute, never a re-render. Redrawing the canvas mid-drag would destroy
+ * the node the pointer is captured on. */
+function dBand(svg, at) {
+  const band = document.createElementNS('http://www.w3.org/2000/svg', 'line');
+  band.setAttribute('id', 'diag-band');
+  band.setAttribute('stroke', dPal().lineOn);
+  band.setAttribute('stroke-width', '2');
+  band.setAttribute('stroke-dasharray', '5 4');
+  band.setAttribute('pointer-events', 'none');
+  band.setAttribute('x1', at.x); band.setAttribute('y1', at.y);
+  band.setAttribute('x2', at.x); band.setAttribute('y2', at.y);
+  svg.appendChild(band);
+}
+
 function dOnDown(evt) {
   const svg = $('#diag-svg');
   if (!svg) return;
@@ -1171,24 +1298,39 @@ function dOnDown(evt) {
   const shape = evt.target.closest('.dshape');
   const edge = evt.target.closest('.dedge');
 
+  /* An edge's own handles come first: they sit ON the line, so the generic
+   * "an edge was clicked" branch below would swallow them. */
+  const bendH = evt.target.closest('.dbend');
+  if (bendH && dCanWrite) {
+    dDrag = { what: 'bend', id: bendH.getAttribute('data-eid'),
+              sx: evt.clientX, sy: evt.clientY, moved: false };
+    dCapture(evt);
+    return;
+  }
+  const endH = evt.target.closest('.dend');
+  if (endH && dCanWrite) {
+    const ed = dDoc.edges.find(x => x.id === endH.getAttribute('data-eid'));
+    const geom = ed && dEdgeGeom(ed);
+    if (geom) {
+      const which = endH.getAttribute('data-eend');
+      const anchor = which === 'from' ? geom.p2 : geom.p1;
+      dDrag = { what: 'reattach', id: ed.id, end: which,
+                sx: evt.clientX, sy: evt.clientY, moved: false };
+      dBand(svg, anchor);
+      dCapture(evt);
+      return;
+    }
+  }
+
   const port = evt.target.closest('[data-port]');
   if (port && dCanWrite) {
     /* Start a line. The rubber band is one element appended to the live svg and
      * moved by attribute, never a re-render: redrawing the canvas mid-drag
      * would destroy the node the pointer is captured on. */
     dDrag = { what: 'link', from: port.getAttribute('data-port'),
+              fromSide: port.getAttribute('data-side'),
               sx: evt.clientX, sy: evt.clientY, moved: false };
-    const band = document.createElementNS('http://www.w3.org/2000/svg', 'line');
-    band.setAttribute('id', 'diag-band');
-    band.setAttribute('stroke', dPal().lineOn);
-    band.setAttribute('stroke-width', '2');
-    band.setAttribute('stroke-dasharray', '5 4');
-    band.setAttribute('pointer-events', 'none');
-    band.setAttribute('x1', port.getAttribute('cx'));
-    band.setAttribute('y1', port.getAttribute('cy'));
-    band.setAttribute('x2', port.getAttribute('cx'));
-    band.setAttribute('y2', port.getAttribute('cy'));
-    svg.appendChild(band);
+    dBand(svg, { x: +port.getAttribute('cx'), y: +port.getAttribute('cy') });
     dCapture(evt);
     return;
   }
@@ -1246,10 +1388,18 @@ function dOnMove(evt) {
         && Math.abs(evt.clientY - dDrag.sy) < DRAG_SLOP) return;
     dDrag.moved = true;
   }
-  if (dDrag.what === 'link') {
+  if (dDrag.what === 'link' || dDrag.what === 'reattach') {
     const band = $('#diag-band');
     const at = dPoint(evt);
     if (band) { band.setAttribute('x2', at.x); band.setAttribute('y2', at.y); }
+    return;
+  }
+  if (dDrag.what === 'bend') {
+    const e = dDoc.edges.find(x => x.id === dDrag.id);
+    if (!e) return;
+    const at = dPoint(evt);
+    e.bend = { x: dSnap(at.x), y: dSnap(at.y) };
+    dRender();
     return;
   }
   if (dDrag.what === 'pan') {
@@ -1277,6 +1427,47 @@ function dOnMove(evt) {
 }
 
 function dOnUp(evt) {
+  if (dDrag && dDrag.what === 'bend') {
+    const e = dDoc.edges.find(x => x.id === dDrag.id);
+    if (e && dDrag.moved && e.bend) {
+      /* DRAGGED BACK ONTO THE STRAIGHT LINE TAKES THE BEND OUT. Dragging it
+       * back is the only thing anyone tries, so it is the thing that works --
+       * there is no separate "straighten" button to find. */
+      const mid = dStraightMid(e);
+      if (mid && Math.hypot(e.bend.x - mid.x, e.bend.y - mid.y) < 14) delete e.bend;
+      dMark(true); dRender(); dSelect('edge', e.id);
+    }
+    dDrag = null;
+    return;
+  }
+  if (dDrag && dDrag.what === 'reattach') {
+    const band = $('#diag-band');
+    if (band) band.remove();
+    const e = dDoc.edges.find(x => x.id === dDrag.id);
+    const over = evt && document.elementFromPoint(evt.clientX, evt.clientY);
+    const port = over && over.closest && over.closest('[data-port]');
+    const target = over && over.closest && over.closest('.dshape');
+    const onto = target && target.getAttribute('data-id');
+    const other = e && (dDrag.end === 'from' ? e.to : e.from);
+    if (e && onto && onto !== other) {
+      /* DROPPED ON A CONNECTION POINT pins that end to that side of the box.
+       * DROPPED ON THE BODY frees it again, so it goes back to following
+       * whatever the other end is doing. Those are the only two states, and
+       * which one you get is decided by where you let go. */
+      const side = port ? port.getAttribute('data-side') : null;
+      if (dDrag.end === 'from') {
+        e.from = onto;
+        if (side) e.fromSide = side; else delete e.fromSide;
+      } else {
+        e.to = onto;
+        if (side) e.toSide = side; else delete e.toSide;
+      }
+      dMark(true);
+    }
+    if (e) { dRender(); dSelect('edge', e.id); }
+    dDrag = null;
+    return;
+  }
   if (dDrag && dDrag.what === 'link') {
     const band = $('#diag-band');
     if (band) band.remove();
@@ -1307,7 +1498,13 @@ function dOnUp(evt) {
         if (same.both) { same.both = false; dMark(true); dRender(); }
         dSelect('edge', same.id);
       } else {
+        /* It leaves from the dot it was dragged from: the author picked
+         * that side by grabbing that dot. The far end is left free unless it
+         * was dropped on a dot of its own. */
         const ne = { id: dNewId('e'), from: dDrag.from, to: to, label: '' };
+        if (dDrag.fromSide) ne.fromSide = dDrag.fromSide;
+        const dropPort = over && over.closest && over.closest('[data-port]');
+        if (dropPort) ne.toSide = dropPort.getAttribute('data-side');
         dDoc.edges.push(ne);
         dMark(true); dRender(); dSelect('edge', ne.id);
       }

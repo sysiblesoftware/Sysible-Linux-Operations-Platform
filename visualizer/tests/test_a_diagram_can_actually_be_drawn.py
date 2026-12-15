@@ -517,7 +517,7 @@ def test_dragging_it_back_makes_the_route_two_way(two):
     assert len(_edges(pg)) == 1, (
         "dragging back added a second line instead of making the first two-way; "
         "two lines between the same pair sit exactly on top of each other")
-    assert pg.eval_on_selector("#diag-svg .dedge line",
+    assert pg.eval_on_selector("#diag-svg .dedge .dline",
                                "e => e.getAttribute('marker-start')"), (
         "the line has no arrowhead at the far end")
 
@@ -526,7 +526,7 @@ def test_dragging_it_back_again_takes_the_second_arrow_off(two):
     """The gesture is its own undo, which is the only way to remove it."""
     pg, errors, ids = two
     _drag(pg, ids[1], ids[0])
-    assert not pg.eval_on_selector("#diag-svg .dedge line",
+    assert not pg.eval_on_selector("#diag-svg .dedge .dline",
                                    "e => e.getAttribute('marker-start')")
     assert len(_edges(pg)) == 1
 
@@ -534,11 +534,11 @@ def test_dragging_it_back_again_takes_the_second_arrow_off(two):
 def test_dragging_the_same_way_twice_changes_nothing(two):
     """There is already a line saying exactly that."""
     pg, errors, ids = two
-    before = pg.eval_on_selector("#diag-svg .dedge line",
+    before = pg.eval_on_selector("#diag-svg .dedge .dline",
                                  "e => e.getAttribute('marker-start')")
     _drag(pg, ids[0], ids[1])
     assert len(_edges(pg)) == 1
-    assert pg.eval_on_selector("#diag-svg .dedge line",
+    assert pg.eval_on_selector("#diag-svg .dedge .dline",
                                "e => e.getAttribute('marker-start')") == before
 
 
@@ -574,3 +574,290 @@ def test_the_export_leaves_out_the_connection_points(page, tmp_path):
     out = tmp_path / "ports.svg"
     got.value.save_as(str(out))
     assert "dport" not in out.read_text(encoding="utf-8")
+
+
+# ------------------------------------------- one icon per kind, all different
+
+def test_no_two_kinds_are_drawn_with_the_same_mark(page):
+    """The complaint was "these should all be different icons". Four boxes in
+    a row with near-identical marks is what it looked like, and the router and
+    the switch really were the same drawing with the arrows moved."""
+    pg, errors, _ = page
+    _open_diagrams(pg)
+    marks = pg.evaluate(
+        "() => Object.fromEntries(Object.entries(SHAPE_KINDS)"
+        ".map(([k, v]) => [k, SHAPE_ICONS[v.icon] || '']))")
+    seen = {}
+    for kind, path in marks.items():
+        if not path:
+            continue
+        assert path not in seen, f"{kind} is drawn exactly like {seen[path]}"
+        seen[path] = kind
+    assert not errors, errors
+
+
+def test_every_kind_is_tellable_from_every_other(page):
+    """A kind is distinguishable either by its own mark or by an outline that
+    is not a rectangle. Nothing may rely on its label alone."""
+    pg, errors, _ = page
+    _open_diagrams(pg)
+    # The four without a mark are the four whose OUTLINE is the icon: the
+    # database cylinder, the cloud, the dashed zone and the deliberately plain
+    # box. Any other kind losing its mark is a kind nobody can identify.
+    bare = pg.evaluate(
+        "() => Object.entries(SHAPE_KINDS).filter(([k, v]) => !SHAPE_ICONS[v.icon])"
+        ".map(([k]) => k).sort()")
+    assert bare == ["box", "cloud", "store", "zone"], bare
+
+
+def test_the_marks_are_big_enough_to_look_at(page):
+    """They were 14 units in the corner of a 70-unit box, which is most of
+    where "they all look the same" came from.
+
+    As a FRACTION of the shape, because the canvas is at whatever zoom the
+    last test left it at and a screen-pixel figure measures that instead."""
+    pg, errors, _ = page
+    _open_diagrams(pg)
+    pg.select_option("#diag-kind", "firewall")
+    pg.click("#diag-add")
+    sid = _shapes(pg)[-1]
+    # Against the BODY, not the group: the group's box now includes the
+    # connection points, which stick out past the shape on every side.
+    ratio = pg.eval_on_selector(f'.dshape[data-id="{sid}"]', """e => {
+        const mark = e.querySelector('g').getBoundingClientRect().height;
+        return mark / e.firstElementChild.getBoundingClientRect().height;
+    }""")
+    assert ratio >= 0.15, (
+        f"the mark is {ratio:.0%} of the shape it is meant to identify; it was "
+        "12% when four different kinds all looked the same")
+
+
+# ------------------------------------------ rearranging a connector once drawn
+
+@pytest.fixture(scope="module")
+def wired(page):
+    """Three shapes and one connector between the first two, laid out clear of
+    each other, in a diagram of its own."""
+    pg, errors, _ = page
+    _open_diagrams(pg)
+    pg.once("dialog", lambda d: d.accept("Routing"))
+    pg.click("#diag-new")
+    pg.wait_for_function(
+        "() => document.querySelector('#diag-pick').selectedOptions[0].text === 'Routing'")
+    pg.evaluate("""() => {
+      dDoc.shapes = [
+        {id: 'one', kind: 'server', label: 'one', x: 120, y: 120, w: 170, h: 74},
+        {id: 'two', kind: 'router', label: 'two', x: 620, y: 120, w: 150, h: 70},
+        {id: 'three', kind: 'store', label: 'three', x: 620, y: 460, w: 150, h: 86},
+      ];
+      dDoc.edges = [{id: 'wire', from: 'one', to: 'two', label: ''}];
+      dSel = null; dRender(); dFit();
+    }""")
+    return pg, errors
+
+
+def _edge(pg, eid="wire"):
+    return pg.evaluate("(id) => dDoc.edges.find(e => e.id === id)", eid)
+
+
+def _grab(pg, sel):
+    return pg.eval_on_selector(sel, "e => e.getBoundingClientRect().toJSON()")
+
+
+def _pick(pg, eid="wire"):
+    """Click the connector a QUARTER of the way along, not in the middle: the
+    bend handle sits on the middle and takes the click, which is correct
+    behaviour and makes a plain `click` on the line time out."""
+    at = pg.evaluate("""(id) => {
+      const svg = document.querySelector('#diag-svg');
+      const path = document.querySelector('.dedge[data-id="' + id + '"] .dline');
+      const p = path.getPointAtLength(path.getTotalLength() * 0.25);
+      const s = p.matrixTransform(svg.getScreenCTM());
+      return {x: s.x, y: s.y};
+    }""", eid)
+    pg.mouse.click(at["x"], at["y"])
+
+
+def _screen(pg, x, y):
+    """A point in the drawing, in screen pixels. Picking drag targets by
+    adding pixels to a handle's position is how you end up dragging something
+    off the top of the canvas, where the next pointerdown lands on the
+    toolbar and the gesture silently does nothing."""
+    return pg.evaluate("""(p) => {
+      const svg = document.querySelector('#diag-svg');
+      const pt = svg.createSVGPoint(); pt.x = p.x; pt.y = p.y;
+      const s = pt.matrixTransform(svg.getScreenCTM());
+      return {x: s.x, y: s.y};
+    }""", {"x": x, "y": y})
+
+
+def _pull(pg, sel, to_x, to_y):
+    b = _grab(pg, sel)
+    pg.mouse.move(b["x"] + b["width"] / 2, b["y"] + b["height"] / 2)
+    pg.mouse.down()
+    pg.mouse.move(to_x, to_y, steps=10)
+    pg.mouse.up()
+
+
+def test_a_chosen_connector_offers_three_handles(wired):
+    """One at each end to move it somewhere else, one in the middle to bend
+    it. Asked for as "I should also be able to rearrange the arrows"."""
+    pg, errors = wired
+    _pick(pg)
+    shown = pg.eval_on_selector_all(
+        '.dedge[data-id="wire"] .dend, .dedge[data-id="wire"] .dbend',
+        "e => e.filter(h => h.getAttribute('opacity') === '1').length")
+    assert shown == 3, f"{shown} handles on the chosen connector"
+    assert not errors, errors
+
+
+def test_the_handles_are_hidden_until_it_is_chosen(wired):
+    pg, errors = wired
+    pg.click("#diag-svg", position={"x": 20, "y": 20})     # empty canvas
+    shown = pg.eval_on_selector_all(
+        '.dedge[data-id="wire"] .dend, .dedge[data-id="wire"] .dbend',
+        "e => e.filter(h => h.getAttribute('opacity') === '1').length")
+    assert shown == 0, "the handles are on show on a connector nobody chose"
+
+
+def test_dragging_the_middle_handle_bends_the_line(wired):
+    pg, errors = wired
+    _pick(pg)
+    mid = pg.evaluate("() => dStraightMid(dDoc.edges.find(e => e.id === 'wire'))")
+    to = _screen(pg, mid["x"], mid["y"] + 220)
+    _pull(pg, '.dedge[data-id="wire"] .dbend', to["x"], to["y"])
+    e = _edge(pg)
+    assert e.get("bend"), "nothing was stored, so the bend is gone on reload"
+    assert "Q" in pg.eval_on_selector('.dedge[data-id="wire"] .dline',
+                                      "e => e.getAttribute('d')"), (
+        "the line is still drawn straight through the point it was bent at")
+    assert not errors, errors
+
+
+def test_the_bend_handle_follows_the_line_it_bent(wired):
+    """It has to stay ON the curve. Put the control point at the dragged
+    point instead and the line lags the pointer by half the distance, so the
+    handle ends up beside the line it is supposed to be bending."""
+    pg, errors = wired
+    pg.evaluate("""() => {
+      const e = dDoc.edges.find(x => x.id === 'wire');
+      e.bend = {x: 300, y: 330};          // well off the straight line
+      dRender(); dSelect('edge', 'wire');
+    }""")
+    off = pg.evaluate("""() => {
+      const dot = document.querySelector('.dedge[data-id="wire"] .dbend');
+      const path = document.querySelector('.dedge[data-id="wire"] .dline');
+      const cx = +dot.getAttribute('cx'), cy = +dot.getAttribute('cy');
+      let best = Infinity;
+      const n = path.getTotalLength();
+      for (let i = 0; i <= 200; i++) {
+        const p = path.getPointAtLength(n * i / 200);
+        best = Math.min(best, Math.hypot(p.x - cx, p.y - cy));
+      }
+      return best;
+    }""")
+    assert off < 1.5, f"the handle sits {off:.1f} units off the line it bends"
+    pg.evaluate("() => { delete dDoc.edges[0].bend; dRender(); dSelect('edge','wire'); }")
+
+
+def test_a_label_does_not_sit_on_the_bend_handle(wired):
+    """Centred on the midpoint the chip covered the handle, so a labelled
+    connector could not be bent at all."""
+    pg, errors = wired
+    pg.evaluate("() => { dDoc.edges[0].label = 'uplink'; dRender(); dSelect('edge','wire'); }")
+    chip = _grab(pg, '.dedge[data-id="wire"] rect')
+    dot = _grab(pg, '.dedge[data-id="wire"] .dbend')
+    gap = abs((chip["y"] + chip["height"] / 2) - (dot["y"] + dot["height"] / 2))
+    assert gap > 8, f"the label sits {gap:.0f}px from the handle, on top of it"
+    pg.evaluate("() => { dDoc.edges[0].label = ''; dRender(); dSelect('edge','wire'); }")
+
+
+def test_dragging_the_middle_handle_back_straightens_it(wired):
+    """The gesture is its own undo; there is no straighten button to find.
+
+    BENDS IT FIRST. Written without that it dragged a handle that was already
+    on the straight line to where it already was, which moves nothing, and
+    then asserted there was no bend -- true before the test did anything. It
+    passed against a build where a bend could never be removed at all."""
+    pg, errors = wired
+    _pick(pg)
+    mid = pg.evaluate("() => dStraightMid(dDoc.edges.find(e => e.id === 'wire'))")
+    out = _screen(pg, mid["x"], mid["y"] + 220)
+    _pull(pg, '.dedge[data-id="wire"] .dbend', out["x"], out["y"])
+    assert _edge(pg).get("bend"), "the line would not bend, so nothing is proven"
+    back = _screen(pg, mid["x"], mid["y"])
+    _pull(pg, '.dedge[data-id="wire"] .dbend', back["x"], back["y"])
+    assert not _edge(pg).get("bend"), "the bend survived being dragged back"
+    assert "Q" not in pg.eval_on_selector('.dedge[data-id="wire"] .dline',
+                                          "e => e.getAttribute('d')")
+
+
+def test_dragging_an_end_moves_it_to_another_shape(wired):
+    pg, errors = wired
+    _pick(pg)
+    target = _box(pg, "three")
+    _pull(pg, '.dedge[data-id="wire"] .dend[data-eend="to"]',
+          target["x"] + target["width"] / 2, target["y"] + target["height"] / 2)
+    assert _edge(pg)["to"] == "three", (
+        "the end was dropped on another shape and stayed where it was")
+    assert len(_edges(pg)) == 1, "re-attaching drew a second connector"
+    assert not errors, errors
+
+
+def test_dropping_an_end_on_a_connection_point_pins_that_side(wired):
+    """Dropped on a dot it stays on that side of the box; dropped on the body
+    it goes back to following the other end. Those are the only two states."""
+    pg, errors = wired
+    _pick(pg)
+    port = pg.eval_on_selector_all('.dshape[data-id="three"] .dport',
+                                   "e => e.map(x => x.getBoundingClientRect().toJSON())")[0]
+    _pull(pg, '.dedge[data-id="wire"] .dend[data-eend="to"]',
+          port["x"] + port["width"] / 2, port["y"] + port["height"] / 2)
+    assert _edge(pg).get("toSide") == "N", (
+        "dropped on the top dot and the connector still floats to wherever")
+    # In drawing units, against the shape's own stored box: a screen-pixel
+    # comparison measures whatever zoom the canvas happens to be at.
+    off = pg.evaluate("""() => {
+      const g = dEdgeGeom(dDoc.edges.find(x => x.id === 'wire'));
+      const s = dShape('three');
+      return {dx: Math.abs(g.p2.x - (s.x + s.w / 2)), dy: Math.abs(g.p2.y - s.y)};
+    }""")
+    assert off["dx"] < 1 and off["dy"] < 1, (
+        f"pinned to the top in the document but drawn {off} away from it")
+
+
+def test_dropping_it_back_on_the_body_frees_it_again(wired):
+    pg, errors = wired
+    _pick(pg)
+    b = _box(pg, "three")
+    _pull(pg, '.dedge[data-id="wire"] .dend[data-eend="to"]',
+          b["x"] + b["width"] / 2, b["y"] + b["height"] / 2)
+    assert "toSide" not in _edge(pg), "the end stayed pinned to the side it had"
+
+
+def test_a_bend_is_still_there_after_a_reload(wired):
+    pg, errors = wired
+    pg.evaluate("""() => {
+      const e = dDoc.edges.find(x => x.id === 'wire');
+      e.bend = {x: 400, y: 40}; dMark(true); dRender();
+    }""")
+    pg.click("#diag-save")
+    pg.wait_for_function("() => document.querySelector('#diag-save').textContent === 'Saved'")
+    pg.reload(wait_until="networkidle")
+    _open_diagrams(pg)
+    pg.select_option("#diag-pick", label="Routing")
+    pg.wait_for_function("() => dDoc.edges.length === 1")
+    assert _edge(pg)["bend"] == {"x": 400, "y": 40}, (
+        "the bend was not stored, so every reload straightens the drawing out")
+
+
+def test_the_export_leaves_out_the_connector_handles(wired, tmp_path):
+    pg, errors = wired
+    _pick(pg)
+    with pg.expect_download() as got:
+        pg.click("#diag-svg-btn")
+    out = tmp_path / "handles.svg"
+    got.value.save_as(str(out))
+    text = out.read_text(encoding="utf-8")
+    for junk in ('class="dend"', 'class="dbend"', 'class="dhit"'):
+        assert junk not in text, f"{junk} went into the exported drawing"
