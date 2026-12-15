@@ -247,7 +247,25 @@ def api_targets(request: Request) -> dict:
     """
     who = _require_read(request)
     hosts, envs, note = controller.list_targets(who)
-    return {"hosts": hosts, "environments": envs, "note": note}
+    # THE LEFTOVERS, named here because nothing else can see them. Every screen
+    # in the console draws its hosts from this list, so a target with
+    # assignments and no host renders NOWHERE -- while /api/agent/desired still
+    # answers it by host_id. The host is gone from every screen and still
+    # configured.
+    #
+    # `fleet_known` is what stops that becoming nonsense during an outage: every
+    # failure path above returns an EMPTY host list, so without it every
+    # assignment in the fleet would be reported as a leftover and the console
+    # would offer to clear the lot. With no Controller configured there is no
+    # fleet to be absent from, so nothing is a leftover either.
+    fleet_known = controller.configured() and note is None
+    orphans = []
+    if fleet_known:
+        live = {h["id"] for h in hosts}
+        orphans = [t for t in store.assigned_targets()
+                   if not t.startswith("env:") and t not in live]
+    return {"hosts": hosts, "environments": envs, "note": note,
+            "fleet_known": fleet_known, "orphans": orphans}
 
 
 @app.delete("/api/states/{name}")
@@ -262,6 +280,49 @@ def api_delete_state(name: str, request: Request) -> dict:
         return store.delete_state(name)
     except KeyError:
         raise HTTPException(status_code=404, detail="No such state.")
+
+
+@app.delete("/api/hosts/{target}")
+def api_forget_target(target: str, request: Request) -> dict:
+    """Stop configuring a host that is no longer in the fleet.
+
+    Reported, about Flashback, as "there is no way to remove hosts" -- and this
+    side is the quieter half of the same fault. The console draws its hosts from
+    the Controller, so a decommissioned machine vanishes from every screen while
+    its assignments stay here, invisible and still served to any agent that asks
+    by that host id.
+
+    Its RUNS are kept: they are what happened, not what was declared.
+    """
+    who = _require(request, "operator")
+    if target.startswith("env:"):
+        raise HTTPException(
+            status_code=400,
+            detail="That is an environment, not a host. Unassign its states "
+                   "individually, or delete the state.")
+    # A CHECK THAT CANNOT RUN MUST NOT BECOME A PERMISSION -- nor a refusal.
+    # list_targets returns an empty host list on every failure, so "is it still
+    # enrolled?" answers "no" exactly when the Controller cannot be asked.
+    if controller.configured():
+        hosts, _envs, note = controller.list_targets(who)
+        if note:
+            raise HTTPException(
+                status_code=503,
+                detail=f"The Controller could not be asked whether this host is "
+                       f"still enrolled: {note}")
+        if any(h.get("id") == target for h in hosts):
+            raise HTTPException(
+                status_code=409,
+                detail="This host is still enrolled in the Controller. Unassign "
+                       "the states you no longer want it to have, or disenroll "
+                       "it first (SLEP's decom step does this).")
+    try:
+        return store.forget_target(target)
+    except KeyError:
+        raise HTTPException(status_code=404,
+                            detail="Baseline has no assignments for that target.")
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
 
 
 @app.post("/api/assign")

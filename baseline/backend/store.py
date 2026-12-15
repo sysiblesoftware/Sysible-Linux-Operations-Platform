@@ -242,6 +242,54 @@ def delete_state(name: str) -> dict:
     return {"name": name, "versions": versions, "unassigned": targets}
 
 
+def forget_target(target: str) -> dict:
+    """Stop a target being configured at all: drop every assignment to it.
+
+    THERE WAS NO WAY TO DO THIS. Reported, about Flashback, as "there is no way
+    to remove hosts" -- and this side is the quieter half of the same fault.
+    The console draws every host from the Controller's live fleet, so a
+    decommissioned machine simply vanishes from it; its ASSIGNMENTS stay in this
+    table, where nothing renders them, and /api/agent/desired still answers them
+    by host_id. So the host is gone from every screen and still configured --
+    and a host id that comes round again inherits and APPLIES the old one's
+    states.
+
+    RUNS ARE KEPT, the same rule delete_state follows and for the same reason:
+    they are the record of what actually happened on a host, not part of the
+    declaration, and deleting history because its subject went away is how an
+    audit trail becomes useless. The host stops being configured; what it did
+    stays readable.
+
+    Returns the states it was unassigned from, so the console can name them.
+    """
+    target = (target or "").strip()
+    if not target:
+        raise ValueError("no target given")
+    with _LOCK, _db() as c:
+        states = [r["state_name"] for r in c.execute(
+            "SELECT state_name FROM assignments WHERE target=? ORDER BY state_name",
+            (target,)).fetchall()]
+        if not states:
+            raise KeyError(target)
+        c.execute("DELETE FROM assignments WHERE target=?", (target,))
+        runs = c.execute("SELECT COUNT(*) n FROM runs WHERE host_id=?",
+                         (target,)).fetchone()["n"]
+    return {"target": target, "unassigned": states, "runs_kept": int(runs)}
+
+
+def assigned_targets() -> list:
+    """Every target that has at least one assignment.
+
+    The console needs this to find the LEFTOVERS: it draws hosts from the
+    Controller's fleet, so a target with assignments and no host is invisible
+    there -- which is precisely the state this file's forget_target exists to
+    clear, and the state nothing could see.
+    """
+    with _LOCK, _db() as c:
+        return [r["target"] for r in c.execute(
+            "SELECT DISTINCT target FROM assignments ORDER BY target").fetchall()]
+
+
 def assignments_for_state(name: str) -> list:
     """Which targets this state is assigned to — what the console names in the
     confirmation BEFORE anything is deleted."""

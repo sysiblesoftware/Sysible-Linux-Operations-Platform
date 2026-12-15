@@ -1088,9 +1088,13 @@ function viewHosts(){
   const head = vh('Hosts', `${hosts.length} host${hosts.length === 1 ? '' : 's'}`,
                   srch('hosts', 'Filter hosts\u2026'));
   if(!hosts.length){
+    // THE LEFTOVERS BELONG HERE TOO. This returned before orphanPanel() was
+    // reached, so a fleet with no hosts left -- every one decommissioned, which
+    // is exactly when there is most to clear -- showed "no hosts enrolled yet"
+    // and nothing else, with the old assignments still live and still invisible.
     return head + `<div class=grid><div class=empty>${esc(STATE.fleetNote ||
       'The Controller has no hosts enrolled yet.')} States can still be declared,
-      and assigned by typing a target.</div></div>`;
+      and assigned by typing a target.</div></div>` + orphanPanel();
   }
   const q = (FILTER.hosts || '').trim().toLowerCase();
   const byEnv = {};
@@ -1142,8 +1146,39 @@ function viewHosts(){
     }).join('');
   }
   out += '</div>';
-  return any ? out : head + `<div class=grid><div class=empty>Nothing matches
+  out += orphanPanel();
+  return any ? out : head + orphanPanel() + `<div class=grid><div class=empty>Nothing matches
     \u201c${esc(q)}\u201d.</div></div>`;
+}
+
+// LEFT OVER. A target with assignments and no host in the fleet renders nowhere
+// else in this console -- every screen draws its hosts from the Controller -- so
+// a decommissioned machine disappears from all of them while its assignments
+// stay here and /api/agent/desired keeps answering them by host id. Gone from
+// every screen and still configured, which is the worst of the two states to be
+// in, and the one nothing could show.
+//
+// Only when the fleet was actually READ (`fleetKnown`): every failure path
+// returns an empty host list, so without that this would report the whole fleet
+// as leftovers during an outage and invite clearing it.
+function orphanPanel(){
+  const orphans = (STATE.fleetKnown && STATE.orphans) || [];
+  if(!orphans.length) return '';
+  return `<div class=sec><h4>Left over</h4></div><div class=grid>`
+    + `<div class=empty>These targets still have states assigned and are no
+       longer enrolled in the Controller. Nothing applies them while the host is
+       gone \u2014 but a host given the same id would inherit them.</div>`
+    + orphans.map((t) => {
+        const states = (STATE.assign || []).filter((a) => a.target === t)
+          .map((a) => a.state);
+        return `<div class=r style="grid-template-columns:minmax(0,14em) minmax(0,1fr) auto">
+          <span class="c m">${esc(t)}</span>
+          <span class="c f">${esc(states.join(', '))}</span>
+          <span class="c f">${CAN_WRITE
+            ? `<button class="sm danger" data-forget="${esc(t)}">Forget</button>`
+            : ''}</span></div>`;
+      }).join('')
+    + '</div>';
 }
 
 // ---- states ------------------------------------------------------------------
@@ -2142,6 +2177,18 @@ document.addEventListener('click', async (ev) => {
       await api('rules/' + encodeURIComponent(t.dataset.delrule), {method: 'DELETE'});
       say('Rule deleted.', 'ok'); return load();
     }
+    if(t.dataset.forget){
+      const target = t.dataset.forget;
+      const states = (STATE.assign || []).filter((a) => a.target === target)
+        .map((a) => a.state);
+      if(!confirm(`Forget "${target}"?\n\nIts ${states.length} assignment`
+          + `${states.length === 1 ? '' : 's'}`
+          + `${states.length ? ' (' + states.join(', ') + ')' : ''} are removed, so a `
+          + `host given this id again does not inherit them. What it DID stays in `
+          + `the run history.`)) return;
+      await api('hosts/' + encodeURIComponent(target), {method: 'DELETE'});
+      say(`Forgot ${target}.`, 'ok'); return load();
+    }
     if(t.dataset.unassign){
       const [target, state] = t.dataset.unassign.split('|');
       if(!confirm(`Stop applying "${state}" to ${target}? The host keeps its current configuration — Baseline simply stops holding it there.`)) return;
@@ -2213,7 +2260,8 @@ async function load(){
       api('targets').catch((e) => ({hosts: [], environments: [], note: e.message}))]);
     STATE = {states: s.states, rules: r.rules, runs: runs.runs,
              drift: runs.drift, assign: a.assignments, meta: r,
-             hosts: t.hosts || [], envs: t.environments || [], fleetNote: t.note};
+             hosts: t.hosts || [], envs: t.environments || [], fleetNote: t.note,
+             orphans: t.orphans || [], fleetKnown: !!t.fleet_known};
     // A selection that no longer exists — a host the Controller stopped
     // reporting, a state somebody deleted — must not leave a detail pane
     // describing something that is gone.

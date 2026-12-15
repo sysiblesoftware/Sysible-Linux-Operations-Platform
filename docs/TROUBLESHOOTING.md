@@ -334,6 +334,25 @@ A host may only write its own restore points. A refusal naming another host is
 the ownership check working — the `host_id` in the request body is ignored in
 favour of the one the agent authenticated as.
 
+### A decommissioned host is still on the list
+
+The host list is stored history **plus** the Controller's enrolled agents, so
+disenrolling a machine removes it from the second half and leaves it in the
+first — with everything it ever captured. Open the host and press **Forget this
+host**: its config history, its restore points and the bytes nothing else shares
+go with it. Content shared with another host is kept, which on a fleet of
+identical machines is most of it.
+
+The button appears only on a host the Controller no longer knows, and only when
+the Controller answered. If it is missing on a host you have decommissioned,
+check the Controller still lists the fleet — during an outage every host would
+look abandoned, so the console declines to guess.
+
+Removing a host that is **still enrolled** is refused, and the refusal is the
+point: it would delete the backups and leave the host on the list, because the
+next capture puts it straight back. Disenroll it first — SLEP's `decom` step
+does that for you.
+
 ---
 
 ## Baseline (declared state)
@@ -348,6 +367,24 @@ so. A host without it now says so on its own page and can be fixed from there.
 A host that ran an **older version** of a state is not "as declared". If the
 console disagrees with the host, compare the state version the host last applied
 with the current one before assuming drift.
+
+### A decommissioned host is gone from every screen and still configured
+
+Every screen here draws its hosts from the Controller's live fleet, so a
+decommissioned machine disappears from all of them — while its assignments stay
+in Baseline, where nothing rendered them, and `/api/agent/desired` still answers
+them by host id. Nothing applies them while the host is gone; a host given the
+same id later inherits and applies them.
+
+**Hosts** now ends with a **Left over** section naming exactly those targets,
+with the states each still has and a **Forget** button. Forgetting a target
+removes its assignments only: its runs are kept, because they are the record of
+what happened on it rather than part of what was declared for it.
+
+Leftovers are shown only when the Controller answered — during an outage the
+fleet reads as empty and every assignment in it would look abandoned.
+`env:` targets are never leftovers: an environment is a target with no host by
+design. To stop applying one state rather than all of them, use **Unassign**.
 
 ---
 

@@ -628,7 +628,48 @@ function hostRow(h,d,col,canPick){
     };
     wrap.appendChild(nb);
   }
+  // FORGET. Only on a host the Controller no longer knows, and only when the
+  // fleet was actually read -- `enrolled` and `fleet_known` both come from the
+  // server, because `online` is null for an unknown host AND for every host
+  // during a Controller outage, and a console guessing from it would offer to
+  // delete the backups of a whole working fleet.
+  //
+  // Reported as "there is no way to remove hosts from flashback". There was
+  // not: the list is stored history UNION the fleet, so a decommissioned
+  // machine stayed on it for ever with every byte it ever captured.
+  if(CAN_WRITE && d && d.fleet_known && h.enrolled === false){
+    const fb=el('button','btn ghost sm danger forget','Forget this host');
+    fb.title='Delete this host\u2019s captured history and restore points. '
+      +'It is no longer enrolled in the Controller.';
+    fb.onclick=function(ev){ ev.stopPropagation(); forgetHost(h, fb); };
+    wrap.appendChild(fb);
+  }
   return wrap;
+}
+
+// Delete a host’s stored history. Says what goes BEFORE it goes, and what
+// survives: content shared with another host is kept, which is most of it on a
+// fleet of identical machines.
+async function forgetHost(h, btn){
+  const name=h.label||h.host_id;
+  const bits=[];
+  if(h.versions) bits.push(h.versions+' stored version'+(h.versions===1?'':'s')
+                           +' of '+h.files+' file'+(h.files===1?'':'s'));
+  if(h.points)   bits.push(h.points+' restore point'+(h.points===1?'':'s'));
+  if(!confirm('Forget \u201c'+name+'\u201d?\n\n'
+      +(bits.length?('This deletes '+bits.join(' and ')+'. '):'')
+      +'It can no longer be restored from Flashback. File content shared with '
+      +'another host is kept.\n\nThis cannot be undone.')) return;
+  btn.disabled=true;
+  try{
+    const r=await fetch(U('/api/hosts/'+encodeURIComponent(h.host_id)),
+                        {method:'DELETE'});
+    const j=await r.json().catch(function(){return {};});
+    if(!r.ok){ setMsg(j.detail||'Could not remove it.','err'); btn.disabled=false; return; }
+    setMsg('Removed \u201c'+name+'\u201d.','ok');
+    if(state.host===h.host_id){ state.host=null; state.path=null; state.point=null; }
+    loadHosts();
+  }catch(e){ setMsg(String(e&&e.message||e),'err'); btn.disabled=false; }
 }
 // ---------------------------------------------------------------------------
 // Restore points — a whole machine

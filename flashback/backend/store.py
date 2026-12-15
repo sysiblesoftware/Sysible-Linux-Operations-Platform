@@ -953,6 +953,79 @@ def delete_restore_point(point_id: int) -> bool:
     return True
 
 
+def delete_host(host_id: str) -> dict:
+    """Forget a host entirely: its config history, its restore points, its
+    restore records, and the content none of that shares any more.
+
+    THERE WAS NO WAY TO DO THIS. Reported as "there is no way to remove hosts
+    from flashback". The host list is stored history UNION the Controller's
+    enrolled hosts, so disenrolling a machine takes it out of the second half
+    and leaves it in the first -- for ever, with every byte it ever captured.
+    A fleet that has rebuilt its VMs a few times reads as a fleet of ghosts,
+    and the one thing this store exists to avoid is filling a disk.
+
+    REFUSED WHILE A RESTORE OF IT IS IN FLIGHT, the same rule delete_restore_point
+    follows and for the same reason: an agent part-way through rewriting a
+    filesystem would be left holding a manifest that no longer exists.
+
+    The collection goes through _gc_blobs, which asks BOTH the config history
+    and the other hosts' restore points before dropping a byte -- content is
+    shared across hosts by design (ten identical Ubuntu machines hold one copy
+    of /usr), so deleting a host must never take another's content with it.
+
+    Returns what went, so the console can say it rather than claim it.
+    """
+    host_id = (host_id or "").strip()
+    if not host_id:
+        raise ValueError("no host id given")
+    with _LOCK, _db() as c:
+        busy = c.execute("SELECT id FROM restore_jobs WHERE host_id=? AND status "
+                         "IN (?,?) LIMIT 1", (host_id, *_ACTIVE)).fetchone()
+        if busy:
+            raise ValueError(f"a whole-machine restore of this host is in progress "
+                             f"(job #{busy['id']}) — it cannot be removed yet")
+        pending = c.execute("SELECT id FROM restores WHERE host_id=? AND status=? "
+                            "LIMIT 1", (host_id, "pending")).fetchone()
+        if pending:
+            raise ValueError(f"a file restore for this host is still queued "
+                             f"(#{pending['id']}) — it cannot be removed yet")
+
+        known = c.execute("SELECT 1 FROM hosts WHERE host_id=? LIMIT 1",
+                          (host_id,)).fetchone()
+        points = [r["id"] for r in c.execute(
+            "SELECT id FROM restore_points WHERE host_id=?", (host_id,))]
+        if not known and not points:
+            raise KeyError(host_id)
+
+        # Every sha this host pointed at, from both halves, BEFORE the rows go.
+        shas = [r["sha256"] for r in c.execute(
+            "SELECT DISTINCT sha256 FROM versions WHERE host_id=? AND sha256<>''",
+            (host_id,))]
+        if points:
+            marks = ",".join("?" * len(points))
+            shas += [r["sha256"] for r in c.execute(
+                f"SELECT DISTINCT sha256 FROM restore_point_entries "
+                f"WHERE point_id IN ({marks}) AND sha256<>''", points)]
+
+        files = c.execute("SELECT COUNT(DISTINCT path) AS n FROM versions "
+                          "WHERE host_id=?", (host_id,)).fetchone()["n"]
+        versions = c.execute("SELECT COUNT(id) AS n FROM versions WHERE host_id=?",
+                             (host_id,)).fetchone()["n"]
+
+        if points:
+            marks = ",".join("?" * len(points))
+            c.execute(f"DELETE FROM restore_point_entries WHERE point_id IN ({marks})",
+                      points)
+        c.execute("DELETE FROM restore_points WHERE host_id=?", (host_id,))
+        c.execute("DELETE FROM restore_jobs WHERE host_id=?", (host_id,))
+        c.execute("DELETE FROM restores WHERE host_id=?", (host_id,))
+        c.execute("DELETE FROM versions WHERE host_id=?", (host_id,))
+        c.execute("DELETE FROM hosts WHERE host_id=?", (host_id,))
+        _gc_blobs(c, shas)
+    return {"host_id": host_id, "files": int(files), "versions": int(versions),
+            "points": len(points)}
+
+
 # -----------------------------------------------------------------------------
 # Restoring a whole machine
 # -----------------------------------------------------------------------------

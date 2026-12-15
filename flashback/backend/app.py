@@ -253,6 +253,17 @@ def api_hosts(request: Request) -> dict:
         h["online"] = onlines.get(h["host_id"])
     for h in hosts:
         h.setdefault("points", 0)
+    # STILL IN THE FLEET, OR LEFT OVER? Said here rather than inferred in the
+    # console from `online`, which is None both for a host the Controller has
+    # never heard of and for every host when the Controller cannot be reached --
+    # so a console guessing from it would offer to forget the whole fleet during
+    # an outage. `fleet_known` is what makes the answer trustworthy: with no
+    # Controller configured there is nothing to be enrolled in, so a stored host
+    # is a leftover by definition; with one, the fleet has to have been read.
+    fleet_known = (not controller.configured()) or note is None
+    fleet_ids = {h["host_id"] for h in fleet}
+    for h in hosts:
+        h["enrolled"] = h["host_id"] in fleet_ids
     hosts.sort(key=lambda h: (not (h["backed_up"] or h.get("points")),
                               (h.get("label") or "").lower()))
     # When the CONTROLLER itself has no Flashback wiring, no host can ever
@@ -264,7 +275,7 @@ def api_hosts(request: Request) -> dict:
         for h in hosts:
             if not h.get("backed_up"):
                 h["capture_capable"] = None      # unknown — the fault is upstream
-    return {"hosts": hosts, "note": note,
+    return {"hosts": hosts, "note": note, "fleet_known": fleet_known,
             "can_request": controller.configured() and not controller_blocked,
             "config_backup_configured": cbcfg.get("configured"),
             "config_backup_reason": cbcfg.get("reason")}
@@ -454,6 +465,61 @@ def api_restore(request: Request, host_id: str, body: dict = Body(...)) -> dict:
         return store.queue_restore(host_id, path, sha, who.user)
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e))
+
+
+@app.delete("/api/hosts/{host_id}")
+def api_delete_host(host_id: str, request: Request) -> dict:
+    """Forget a host: its history, its restore points, and the bytes nothing
+    else shares. Reported as "there is no way to remove hosts from flashback".
+
+    REFUSED WHILE THE HOST IS STILL ENROLLED. The list is stored history UNION
+    the Controller's fleet, so forgetting an enrolled host deletes its history
+    and leaves the row -- it reappears empty, and reappears with history again
+    at the next capture. That reads as "the delete did not work", when what
+    actually happened is worse: the backups are gone and the host is still
+    there. Decommission it in the Controller first; that is the order the
+    product already works in, and SLEP's decom step does it for you.
+    """
+    who = _require_writer(request)
+    # A CHECK THAT CANNOT RUN MUST NOT BECOME A PERMISSION. Every failure path in
+    # controller.list_hosts returns an EMPTY list with a note -- unreachable,
+    # refused, HTTP 500, malformed -- so reading "is it enrolled?" off the list
+    # alone would answer "no" precisely when the Controller is down, and delete
+    # the backups of a host that is still in the fleet. The NOTE is what makes
+    # those answerable: it is set on every one of those paths and on none of the
+    # successful ones.
+    #
+    # The configured() gate is narrower than it looks, and is here for the one
+    # case the note cannot express: a Flashback with no Controller wired at all
+    # still reports a reason when httpx is missing from the image, and refusing
+    # to forget a host because of a dependency that only the host IMPORT needs
+    # would be a refusal with nothing behind it. Standalone, nothing can
+    # contradict us, so nothing is asked.
+    if controller.configured():
+        fleet, note, _cfg = controller.list_hosts(who)
+        if note:
+            raise HTTPException(
+                status_code=503,
+                detail=f"The Controller could not be asked whether this host is "
+                       f"still enrolled, and removing it would delete its backups: "
+                       f"{note}")
+        if any(h.get("host_id") == host_id for h in fleet):
+            raise HTTPException(
+                status_code=409,
+                detail="This host is still enrolled in the Controller, so removing "
+                       "it here would delete its backups and leave the host on the "
+                       "list. Disenroll it in the Controller first (SLEP's decom "
+                       "step does this), then remove it here.")
+    try:
+        gone = store.delete_host(host_id)
+    except KeyError:
+        raise HTTPException(status_code=404, detail="Flashback has nothing stored for that host.")
+    except ValueError as e:
+        raise HTTPException(status_code=409, detail=str(e))
+    store.log_audit(who.user, "host.delete",
+                    f"{host_id} files={gone['files']} versions={gone['versions']} "
+                    f"points={gone['points']}")
+    return {"ok": True, **gone}
 
 
 @app.get("/api/audit")
@@ -703,8 +769,8 @@ def api_delete_restore_point(point_id: int, request: Request) -> dict:
     if not p:
         raise HTTPException(status_code=404, detail="No such restore point.")
     store.delete_restore_point(point_id)
-    store.audit(who.user, "restore-point.delete",
-                f"{p['host_id']} {p.get('label') or point_id}")
+    store.log_audit(who.user, "restore-point.delete",
+                    f"{p['host_id']} {p.get('label') or point_id}")
     return {"ok": True}
 
 
