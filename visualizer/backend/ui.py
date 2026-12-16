@@ -2185,6 +2185,63 @@ _THEME_JS = (
     "Storage.setItem(K,t)}catch(e){}}}})();"
 )
 
+
+# --------------------------------------------------------------------------- #
+# The light/dark TOGGLE.
+#
+# The script above is the setting; this is the control that flips it. Until
+# now this console shipped the setting with nothing to set it: the comment
+# above has always said the script "exposes window.sysibleTheme for the toggle
+# to call", and in Baseline, Flashback and the Visualizer no toggle ever
+# called it. The Controller, SLEP and the IdP each have one, so on a dark
+# desktop nothing looked wrong -- and on a light-mode desktop these three were
+# consoles you could not make dark. Reported as "There's no dark mode".
+#
+# It goes through window.sysibleTheme.set, which writes the ONE key every
+# Sysible console reads, so flipping it here flips the Controller and SLEP
+# too. Writing localStorage directly from here is what let the theme drift
+# apart in the first place.
+#
+# Duplicated deliberately in all three consoles, like the script itself: three
+# services, three images, no shared bundle, so the only thing that can keep
+# them honest is a test that fails when a copy drifts. That is
+# tests/test_every_console_can_be_made_dark.py.
+#
+# BOTH icons ship in the markup and CSS picks one off <html data-theme>, so the
+# right one is showing before any script runs and the toggle never writes to
+# the DOM -- which is also why nothing can wipe the SVGs.
+_THEME_BTN = (
+    "<button class=theme-btn id=theme title='Toggle light / dark'"
+    " aria-label='Toggle theme'>"
+    "<svg class=i-sun viewBox='0 0 24 24' fill=none stroke=currentColor"
+    " stroke-width=2 stroke-linecap=round aria-hidden=true>"
+    "<circle cx=12 cy=12 r='4.2'/>"
+    "<path d='M12 2.2v2.6M12 19.2v2.6M2.2 12h2.6M19.2 12h2.6M5.1 5.1l1.8 1.8"
+    "M17.1 17.1l1.8 1.8M18.9 5.1l-1.8 1.8M6.9 17.1l-1.8 1.8'/></svg>"
+    "<svg class=i-moon viewBox='0 0 24 24' fill=none stroke=currentColor"
+    " stroke-width=2 stroke-linecap=round stroke-linejoin=round aria-hidden=true>"
+    "<path d='M20.5 14.2A8.6 8.6 0 0 1 9.8 3.5a8.6 8.6 0 1 0 10.7 10.7z'/></svg>"
+    "</button>"
+)
+
+_THEME_BTN_JS = (
+    "(function(){var b=document.getElementById('theme'),"
+    "r=document.documentElement;if(!b)return;b.addEventListener('click',"
+    "function(){window.sysibleTheme.set("
+    "r.getAttribute('data-theme')==='light'?'dark':'light')})})();"
+)
+
+_CSS += """
+.theme-btn{background:transparent;border:1px solid var(--line);color:var(--muted);
+width:30px;height:30px;border-radius:8px;cursor:pointer;padding:0;flex:none;
+display:inline-flex;align-items:center;justify-content:center}
+.theme-btn svg{width:15px;height:15px;display:block;flex:none}
+.theme-btn .i-moon{display:none}
+:root[data-theme="light"] .theme-btn .i-sun{display:none}
+:root[data-theme="light"] .theme-btn .i-moon{display:block}
+.theme-btn:hover{color:var(--text);border-color:var(--accent)}
+"""
+
 def page(user: str, role: str) -> str:
     who = f"{escape(user)} · {escape(role)}" if user else ""
     return (
@@ -2195,7 +2252,8 @@ def page(user: str, role: str) -> str:
         f"<script>{_THEME_JS}</script>"
         f"<style>{_CSS}</style></head><body>"
         "<header class=head><div class=brand>Sysible <b>Visualizer</b> — activity, logs &amp; fleet topology</div>"
-        f"<span class=who>{who}</span>{build_info.chip()}</header>"
+        f"<span class=who>{who}</span>{build_info.chip()}{_THEME_BTN}</header>"
+        f"<script>{_THEME_BTN_JS}</script>"
         "<div class=home id=home>"
         "<h2>What would you like to look at?</h2>"
         "<p class=lede>Visualizer reads the rest of the platform. It changes nothing "

@@ -1064,3 +1064,61 @@ def test_fit_puts_the_whole_drawing_back_on_screen(page):
     pg.click("#diag-fit")
     assert _outside(pg) == 0, "Fit did not bring the drawing back"
     assert not errors, errors
+
+
+# ------------------------------------------------ the toggle that flips it
+
+def test_the_toggle_actually_flips_the_console(page):
+    """Reported as "There's no dark mode". The console has followed
+    <html data-theme> since it was written, and had no control to change it --
+    on a browser that prefers light, a console that could not be made dark.
+
+    This clicks the real button rather than setting the attribute, which is
+    what every other theme test in this file does and what let a missing
+    toggle go unnoticed."""
+    pg, errors, _ = page
+    _open_diagrams(pg)
+    before = pg.evaluate("() => document.documentElement.getAttribute('data-theme')")
+    pg.click("#theme")
+    pg.wait_for_function("b => document.documentElement.getAttribute('data-theme') !== b",
+                         arg=before)
+    after = pg.evaluate("() => document.documentElement.getAttribute('data-theme')")
+    assert {before, after} == {"light", "dark"}, f"{before} -> {after}"
+    assert not errors, errors
+
+
+def test_the_choice_is_remembered_under_the_one_shared_key(page):
+    """`sysible-theme`, which every Sysible console reads -- so flipping it
+    here flips the Controller and SLEP too."""
+    pg, errors, _ = page
+    _open_diagrams(pg)
+    now = pg.evaluate("() => document.documentElement.getAttribute('data-theme')")
+    stored = pg.evaluate("() => localStorage.getItem('sysible-theme')")
+    assert stored == now, f"the page is {now} and storage says {stored}"
+
+
+def test_the_drawing_repaints_when_the_toggle_is_used(page):
+    """The canvas carries its own two palettes and watches the attribute. A
+    toggle that flips the page and leaves a black rectangle in the middle of a
+    white one is not a toggle anybody wants."""
+    pg, errors, _ = page
+    _open_diagrams(pg)
+    first = _paint(pg)
+    pg.click("#theme")
+    pg.wait_for_function("p => { const s = document.querySelector('#diag-svg');"
+                         " return s && s.style.background !== p; }", arg=first)
+    assert _paint(pg) != first
+    pg.click("#theme")          # and back, so the file leaves the theme it found
+    pg.wait_for_function("p => { const s = document.querySelector('#diag-svg');"
+                         " return s && s.style.background === p; }", arg=first)
+
+
+def test_the_icon_says_which_way_it_will_go(page):
+    """Both icons are in the markup and CSS shows one. If both showed, or
+    neither, the button is a mystery."""
+    pg, errors, _ = page
+    _open_diagrams(pg)
+    shown = pg.eval_on_selector_all(
+        "#theme svg",
+        "els => els.filter(e => getComputedStyle(e).display !== 'none').length")
+    assert shown == 1, f"{shown} icons are showing on the theme button"
