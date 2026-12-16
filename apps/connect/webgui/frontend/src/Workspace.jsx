@@ -3,7 +3,7 @@ import { api, apiUrl, BASE } from './api.js'
 import Terminal from './Terminal.jsx'
 import Logo from './Logo.jsx'
 import { IconSplitRight, IconSplitDown, IconPopout, IconClose, IconSave, IconSun, IconMoon } from './icons.jsx'
-import { getTheme, toggleTheme } from './theme.js'
+import { getTheme, toggleTheme, onThemeChange } from './theme.js'
 import { leaf, splitLeaf, closeLeaf, setRatio, firstLeafId, layout, dropTarget } from './layout.js'
 
 // Sidebar host list. A three-host fleet fits on screen; a three-hundred-host one
@@ -89,6 +89,9 @@ export default function Workspace({ me, onLogout }) {
   const [fleet, setFleet] = useState(null)    // {label, loading} | {label, results}
   const [filesFor, setFilesFor] = useState(null)   // host name whose Files modal is open
   const [theme, setTheme] = useState(getTheme())
+  // Another console changed it: the colours have already flipped, so this is
+  // only here to stop the icon claiming otherwise.
+  useEffect(() => onThemeChange(setTheme), [])
   const [sudoOpen, setSudoOpen] = useState(false)
   const [sudoSet, setSudoSet] = useState(false)   // whether a sudo password is stored
   useEffect(() => {

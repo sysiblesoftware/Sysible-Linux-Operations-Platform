@@ -205,23 +205,30 @@
 
   if (!assetsAreCurrent()) warnStale();
 
-  // Theme toggle, persisted; default follows the OS until the user chooses.
-  var KEY = "slop-theme";
+  // The theme toggle. The setting itself is applied before first paint by the
+  // shared script in index.html, and written by window.sysibleTheme.set -- the
+  // ONE key every Sysible console reads.
+  //
+  // This used to keep its own "slop-theme" key. Every other console had moved
+  // to "sysible-theme", so the front door and the apps behind it disagreed:
+  // choosing dark here left the Controller light, and choosing dark there left
+  // the portal light. Writing storage directly from here is exactly how that
+  // happened, so it does not any more.
   var root = document.documentElement;
   var btn = document.getElementById("theme");
-  function apply(t) {
-    root.setAttribute("data-theme", t);
-    if (btn) btn.textContent = t === "light" ? "☾" : "☀";
+  function icon() {
+    if (btn) btn.textContent = root.getAttribute("data-theme") === "light" ? "\u263e" : "\u2600";
   }
-  var stored = null;
-  try { stored = localStorage.getItem(KEY); } catch (e) { /* private mode */ }
-  var initial = stored === "light" || stored === "dark"
-    ? stored
-    : (window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark");
-  apply(initial);
+  icon();
   if (btn) btn.addEventListener("click", function () {
-    var next = root.getAttribute("data-theme") === "light" ? "dark" : "light";
-    apply(next);
-    try { localStorage.setItem(KEY, next); } catch (e) { /* */ }
+    window.sysibleTheme.set(root.getAttribute("data-theme") === "light" ? "dark" : "light");
+    icon();
   });
+  // Changed in another tab: the shared script has already repainted <html>, so
+  // the icon is the only thing left to catch up.
+  try {
+    window.addEventListener("storage", function (e) {
+      if (e.key === "sysible-theme") icon();
+    });
+  } catch (e) { /* */ }
 })();

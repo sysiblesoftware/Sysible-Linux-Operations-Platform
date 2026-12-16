@@ -42,7 +42,27 @@ EMBEDS = (
     "baseline/backend/ui.py",
     "flashback/backend/ui.py",
     "visualizer/backend/ui.py",
+    # The front door. It kept its own "slop-theme" long after the rest of the
+    # suite had agreed, so the portal and every app behind it disagreed.
+    "portal/index.html",
+    # Connect kept a FOURTH key, "sysible-connect-theme", which was not even on
+    # the list of three this script migrates.
+    "apps/connect/webgui/frontend/index.html",
 )
+
+# A theme name that is a DOM attribute, an element id or a CSS class, not a
+# storage key.
+NOT_KEYS = frozenset({"data-theme", "theme", "theme-color", "theme-btn", KEY})
+
+# Where a key other than the shared one may still be named: it is being carried
+# FORWARD, once, so nobody loses the theme they had already picked. The three in
+# LEGACY are allowed wherever the canonical script itself appears.
+EXTRA_MIGRATIONS = {
+    "apps/connect/webgui/frontend/index.html": frozenset({"sysible-connect-theme"}),
+}
+
+THEME_LIKE = re.compile(
+    r"""['"]([A-Za-z0-9][A-Za-z0-9_.-]*[Tt]heme[A-Za-z0-9_.-]*)['"]""")
 
 # Files that may legitimately name a legacy key: only the script itself.
 def _scripts():
@@ -130,6 +150,40 @@ class TestWhatTheScriptActuallyDoes:
 
 class TestNothingBypassesIt:
     """A second place that reads or writes a theme key is how this started."""
+
+    def test_no_app_keeps_a_theme_key_of_its_own(self):
+        """Looks at the NAME, wherever it appears, not at the argument of a
+        localStorage call.
+
+        Both faults this catches shipped past the check below. The portal wrote
+        `var KEY = "slop-theme"` and then `localStorage.getItem(KEY)`, so the
+        key was never a literal argument and the regex never saw it. Connect
+        kept `sysible-connect-theme`, which was not on the list of names to
+        look for at all. Between them the front door and one app each had a
+        theme of their own, which is the whole fault this file exists to
+        prevent, reported again as "if I choose dark mode on one screen it's
+        different on another"."""
+        offenders = []
+        for p in REPO.rglob("*"):
+            if p.is_dir() or p.suffix not in (".py", ".js", ".jsx", ".html"):
+                continue
+            rel = p.relative_to(REPO).as_posix()
+            if any(seg in rel for seg in ("node_modules/", "/dist/", ".git/", "tests/")):
+                continue
+            text = p.read_text(errors="ignore")
+            if "localStorage" not in text:
+                continue
+            allowed = set(NOT_KEYS)
+            # The canonical script names the three keys it migrates.
+            if f"var K='{KEY}'" in text:
+                allowed |= set(LEGACY)
+            allowed |= set(EXTRA_MIGRATIONS.get(rel, ()))
+            for name in sorted(set(THEME_LIKE.findall(text))):
+                if name not in allowed:
+                    offenders.append(f"{rel}: {name}")
+        assert not offenders, (
+            "these name a theme key of their own, which is what lets the "
+            "consoles disagree: " + ", ".join(offenders))
 
     def test_no_app_code_touches_a_legacy_key(self):
         offenders = []
