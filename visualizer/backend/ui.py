@@ -765,19 +765,19 @@ const DIAG = '__diagrams__';   // a view key, like TOPO above
  * holds data is store-coloured.
  */
 const SHAPE_KINDS = {
-  server:     { label: 'Server',     w: 120, h: 108, tone: 'box',   icon: 'server' },
-  hypervisor: { label: 'Hypervisor', w: 120, h: 108, tone: 'box',   icon: 'hypervisor' },
-  vm:         { label: 'VM',         w: 120, h: 108, tone: 'box',   icon: 'vm' },
-  container:  { label: 'Container',  w: 120, h: 108, tone: 'box',   icon: 'container' },
-  service:    { label: 'Service',    w: 120, h: 108, tone: 'box',   icon: 'service' },
-  router:     { label: 'Router',     w: 120, h: 108, tone: 'net',   icon: 'router' },
-  switch:     { label: 'Switch',     w: 120, h: 108, tone: 'net',   icon: 'switch' },
-  firewall:   { label: 'Firewall',   w: 120, h: 108, tone: 'alert', icon: 'firewall' },
-  balancer:   { label: 'Load bal.',  w: 120, h: 108, tone: 'net',   icon: 'balancer' },
+  server:     { label: 'Server',     w: 120, h: 108, tone: 'server',   icon: 'server' },
+  hypervisor: { label: 'Hypervisor', w: 120, h: 108, tone: 'hypervisor',   icon: 'hypervisor' },
+  vm:         { label: 'VM',         w: 120, h: 108, tone: 'vm',   icon: 'vm' },
+  container:  { label: 'Container',  w: 120, h: 108, tone: 'container',   icon: 'container' },
+  service:    { label: 'Service',    w: 120, h: 108, tone: 'service',   icon: 'service' },
+  router:     { label: 'Router',     w: 120, h: 108, tone: 'router',   icon: 'router' },
+  switch:     { label: 'Switch',     w: 120, h: 108, tone: 'switch',   icon: 'switch' },
+  firewall:   { label: 'Firewall',   w: 120, h: 108, tone: 'firewall', icon: 'firewall' },
+  balancer:   { label: 'Load bal.',  w: 120, h: 108, tone: 'balancer',   icon: 'balancer' },
   store:      { label: 'Database',   w: 120, h: 108, tone: 'store', icon: '' },
-  storage:    { label: 'Storage',    w: 120, h: 108, tone: 'store', icon: 'storage' },
+  storage:    { label: 'Storage',    w: 120, h: 108, tone: 'storage', icon: 'storage' },
   cloud:      { label: 'Cloud',      w: 120, h: 108, tone: 'cloud', icon: '' },
-  user:       { label: 'People',     w: 120, h: 108, tone: 'cloud', icon: 'user' },
+  user:       { label: 'People',     w: 120, h: 108, tone: 'user', icon: 'user' },
   zone:       { label: 'Zone',       w: 320, h: 220, tone: 'zone', icon: '' },
   note:       { label: 'Note',       w: 190, h: 80, tone: 'note',  icon: '' },
   box:        { label: 'Box',        w: 170, h: 74, tone: 'box',   icon: '' },
@@ -954,29 +954,63 @@ function dWrap(text, width, max) {
  * same palette as the screen, so what somebody puts in a document matches what
  * they drew, and a light-theme export is light-on-white rather than a dark
  * rectangle in the middle of their slide. */
+/* ONE COLOUR PER KIND.
+ *
+ * Five kinds -- server, hypervisor, vm, container, service -- used to share a
+ * single blue "box" tone, so the commonest things on any diagram were all the
+ * same colour and the only thing telling them apart was a drawing a few pixels
+ * across. Reported as "why is every node blue? they should all be different
+ * colors".
+ *
+ * Hues are spread rather than grouped by function: grouping is what produced
+ * the wall of blue. The silhouette still says WHAT a thing is -- the colour is
+ * there so a diagram reads as several kinds of thing at a glance, before
+ * anybody looks closely at any one of them.
+ *
+ * Both themes carry every tone. A kind missing from one of these falls back to
+ * `box` and goes quietly grey in that theme only, which is the sort of thing
+ * nobody sees until they switch; tests/ pins that both are complete.
+ */
 const DINK_DARK = {
-  box:   { fill: '#1d2a3a', stroke: '#5b8bd0', text: '#e8eef6' },
-  zone:  { fill: '#141c27', stroke: '#3c536e', text: '#9fb3c8' },
-  store: { fill: '#1b2b26', stroke: '#4f9d80', text: '#e4f2ec' },
-  cloud: { fill: '#241f33', stroke: '#8a76c9', text: '#ece7f7' },
-  note:  { fill: '#2c2718', stroke: '#b99a3f', text: '#f4eeda' },
-  net:   { fill: '#17262b', stroke: '#4f94a6', text: '#dff0f4' },
-  alert: { fill: '#2e1d1d', stroke: '#c06565', text: '#f6e4e4' },
+  server:     { fill: '#1a2738', stroke: '#5b8bd0', text: '#e8eef6' },
+  hypervisor: { fill: '#241f36', stroke: '#9b83e0', text: '#ece8f8' },
+  vm:         { fill: '#15262f', stroke: '#5aacd0', text: '#e3f1f8' },
+  container:  { fill: '#1b1f38', stroke: '#7f8ae4', text: '#e8eafb' },
+  service:    { fill: '#2d1b2c', stroke: '#cc77c4', text: '#f8e8f6' },
+  router:     { fill: '#112a2d', stroke: '#46aeba', text: '#def2f5' },
+  switch:     { fill: '#122b28', stroke: '#4fb3a6', text: '#def3ef' },
+  balancer:   { fill: '#152b22', stroke: '#5cb98a', text: '#e2f4ea' },
+  store:      { fill: '#1e2a16', stroke: '#86b957', text: '#eaf5df' },
+  storage:    { fill: '#2c2415', stroke: '#cfa64a', text: '#f7eeda' },
+  firewall:   { fill: '#2e1b1a', stroke: '#d9726c', text: '#fae7e5' },
+  user:       { fill: '#2e1a22', stroke: '#dd7399', text: '#fbe7ee' },
+  cloud:      { fill: '#22202f', stroke: '#a99ddc', text: '#eeebf8' },
+  note:       { fill: '#2c2718', stroke: '#b99a3f', text: '#f4eeda' },
+  zone:       { fill: '#141c27', stroke: '#3c536e', text: '#9fb3c8' },
+  box:        { fill: '#1b222b', stroke: '#8798ab', text: '#e6ecf2' },
   paper: '#0b1016', line: '#7f93ab', lineOn: '#8ab4f8',
   chip: '#0f151d', chipText: '#c9d6e4',
 };
 const DINK_LIGHT = {
-  box:   { fill: '#eaf1fb', stroke: '#3b6fb5', text: '#16222f' },
-  zone:  { fill: '#f4f6fa', stroke: '#90a3ba', text: '#51657c' },
-  store: { fill: '#e6f5ee', stroke: '#2f8a68', text: '#16352a' },
-  cloud: { fill: '#f0ecfa', stroke: '#6a55b0', text: '#241d3a' },
-  note:  { fill: '#fdf5dd', stroke: '#a8801c', text: '#3b3115' },
-  net:   { fill: '#e6f3f7', stroke: '#2b7f96', text: '#122a31' },
-  alert: { fill: '#fdeaea', stroke: '#b44b4b', text: '#3a1717' },
+  server:     { fill: '#e8f0fc', stroke: '#2f6fd0', text: '#16222f' },
+  hypervisor: { fill: '#efeafb', stroke: '#7a4ec2', text: '#241b36' },
+  vm:         { fill: '#e4f3fa', stroke: '#1f85b0', text: '#102730' },
+  container:  { fill: '#eaecfc', stroke: '#5257cc', text: '#1a1d38' },
+  service:    { fill: '#fbeafa', stroke: '#a8409f', text: '#331030' },
+  router:     { fill: '#e0f4f6', stroke: '#0f8c98', text: '#0f2b2e' },
+  switch:     { fill: '#e2f4f1', stroke: '#16897c', text: '#0f2b27' },
+  balancer:   { fill: '#e5f4ec', stroke: '#2a9060', text: '#0f2c1e' },
+  store:      { fill: '#eef5e2', stroke: '#5a8f22', text: '#20300f' },
+  storage:    { fill: '#fbf0d8', stroke: '#a37615', text: '#352814' },
+  firewall:   { fill: '#fce9e8', stroke: '#c0453f', text: '#3a1716' },
+  user:       { fill: '#fce9ef', stroke: '#bf4070', text: '#3a1322' },
+  cloud:      { fill: '#f2effa', stroke: '#8b7fc0', text: '#262038' },
+  note:       { fill: '#fdf5dd', stroke: '#a8801c', text: '#3b3115' },
+  zone:       { fill: '#f4f6fa', stroke: '#90a3ba', text: '#51657c' },
+  box:        { fill: '#eef1f5', stroke: '#6b7a8c', text: '#1b232b' },
   paper: '#ffffff', line: '#5a6b7d', lineOn: '#1b61c4',
   chip: '#ffffff', chipText: '#36475a',
 };
-
 function dPal() {
   return document.documentElement.getAttribute('data-theme') === 'light'
     ? DINK_LIGHT : DINK_DARK;
@@ -1719,7 +1753,7 @@ async function dLoadList(selectId) {
     if (selectId) sel.value = String(selectId);
   }
   ['diag-new', 'diag-save', 'diag-rename', 'diag-delete', 'diag-connect',
-   'diag-seed', 'diag-add', 'diag-add-server', 'diag-add-zone',
+   'diag-seed', 'diag-add', 'diag-add-zone',
    'diag-add-note'].forEach(id => {
     const b = $('#' + id);
     if (b) b.disabled = !dCanWrite;
@@ -2313,11 +2347,20 @@ def page(user: str, role: str) -> str:
         # that would fit are the four or five somebody has to make do with --
         # which is what "there are a lot more icons that should be used" was
         # about. A picker plus one Add button scales to the seventeenth without
-        # the bar growing, and the three used constantly keep a button each.
+        # the bar growing.
+        #
+        # There was a Server button here too, and it did nothing Add did not:
+        # the picker is built from SHAPE_KINDS with `server` first, so Server is
+        # what is already selected and Add already adds it. Two buttons side by
+        # side doing the same thing -- "Why is there a server button when you
+        # can just select it".
+        #
+        # Zone and Note stay because they are not that. They add a kind WITHOUT
+        # disturbing the picker, so you can drop a boundary or a caption and go
+        # straight back to adding whatever you were adding.
         "<select id=diag-kind title='What to add'></select>"
         "<button id=diag-add>Add</button>"
         "<span class=seg id=diag-palette>"
-        "<button id=diag-add-server title='A physical or virtual machine'>Server</button>"
         "<button id=diag-add-zone title='A network, site or boundary to group things inside'>Zone</button>"
         "<button id=diag-add-note title='A label or caption'>Note</button>"
         "</span>"

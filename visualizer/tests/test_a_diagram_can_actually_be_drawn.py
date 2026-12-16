@@ -173,7 +173,8 @@ def test_a_shape_can_be_added(page):
     pg, errors, _ = page
     _open_diagrams(pg)
     before = len(_shapes(pg))
-    pg.click("#diag-add-server")
+    pg.select_option("#diag-kind", "server")
+    pg.click("#diag-add")
     assert len(_shapes(pg)) == before + 1, "clicking Box added nothing to the canvas"
     assert not errors, errors
 
@@ -489,7 +490,8 @@ def two(page):
     pg.click("#diag-new")
     pg.wait_for_function(
         "() => document.querySelector('#diag-pick').selectedOptions[0].text === 'Routes'")
-    pg.click("#diag-add-server")
+    pg.select_option("#diag-kind", "server")
+    pg.click("#diag-add")
     pg.select_option("#diag-kind", "router")
     pg.click("#diag-add")
     ids = _shapes(pg)
@@ -1122,3 +1124,88 @@ def test_the_icon_says_which_way_it_will_go(page):
         "#theme svg",
         "els => els.filter(e => getComputedStyle(e).display !== 'none').length")
     assert shown == 1, f"{shown} icons are showing on the theme button"
+
+
+# ------------------------------------------------------ one colour per kind
+
+def _kinds_and_palette(pg, theme):
+    return pg.evaluate("""t => {
+        const pal = t === 'light' ? DINK_LIGHT : DINK_DARK;
+        const out = {};
+        for (const [k, v] of Object.entries(SHAPE_KINDS)) out[k] = [v.tone, pal[v.tone] || null];
+        return out;
+    }""", theme)
+
+
+@pytest.mark.parametrize("theme", ["light", "dark"])
+def test_no_two_kinds_are_the_same_colour(page, theme):
+    """Five kinds -- server, hypervisor, vm, container, service -- shared one
+    blue tone, so the commonest things on a diagram were all the same colour
+    and only a small drawing told them apart. Reported as "why is every node
+    blue? they should all be different colors"."""
+    pg, errors, _ = page
+    _open_diagrams(pg)
+    seen = {}
+    for kind, (tone, ink) in sorted(_kinds_and_palette(pg, theme).items()):
+        assert ink, f"{kind} has no colour of its own in the {theme} palette"
+        assert ink["stroke"] not in seen, (
+            f"in {theme}, {kind} is drawn exactly the colour of {seen[ink['stroke']]}")
+        seen[ink["stroke"]] = kind
+    assert not errors, errors
+
+
+@pytest.mark.parametrize("theme", ["light", "dark"])
+def test_every_kind_has_a_colour_in_both_themes(page, theme):
+    """A kind missing from one palette falls back to `box` and goes quietly
+    grey in that theme only -- which nobody sees until they switch."""
+    pg, errors, _ = page
+    _open_diagrams(pg)
+    missing = [k for k, (tone, ink) in _kinds_and_palette(pg, theme).items() if not ink]
+    assert not missing, f"no {theme} colour for: {', '.join(sorted(missing))}"
+
+
+def test_the_colour_is_on_the_shape_not_just_in_the_palette(page):
+    """The palette could be perfect and the renderer still reach for one tone."""
+    pg, errors, _ = page
+    _open_diagrams(pg)
+    strokes = {}
+    for kind in ("server", "firewall", "store", "user"):
+        sid = _add(pg, kind)
+        strokes[kind] = pg.eval_on_selector(f'.dshape[data-id="{sid}"] .dbody',
+                                            "e => e.getAttribute('stroke')")
+    assert len(set(strokes.values())) == len(strokes), f"drawn the same colour: {strokes}"
+
+
+# ------------------------------------------------ the toolbar has no duplicates
+
+def test_no_shortcut_duplicates_what_add_already_does(page):
+    """Reported as "Why is there a server button when you can just select it".
+    The picker is built from SHAPE_KINDS and defaults to its first entry, and
+    Add adds whatever the picker says -- so a shortcut for THAT kind is a
+    second button doing the first button's job."""
+    pg, errors, _ = page
+    _open_diagrams(pg)
+    # options[0], not .value: earlier tests leave the picker on whatever they
+    # last added, and reading THAT asks "is there a shortcut for the kind I
+    # happen to have selected", which is a different and far weaker question.
+    # Written that way first, it passed with the Server button put back.
+    default = pg.eval_on_selector("#diag-kind", "e => e.options[0].value")
+    shortcuts = pg.eval_on_selector_all(
+        "#diag-palette button", "els => els.map(e => e.id.replace('diag-add-', ''))")
+    assert default not in shortcuts, (
+        f"there is a {default} button sitting next to an Add button that "
+        f"already adds a {default}: {shortcuts}")
+
+
+def test_a_shortcut_leaves_the_picker_alone(page):
+    """Which is the whole reason Zone and Note keep a button: drop a boundary
+    or a caption and carry straight on adding what you were adding."""
+    pg, errors, _ = page
+    _open_diagrams(pg)
+    pg.select_option("#diag-kind", "firewall")
+    pg.click("#diag-add-note")
+    assert pg.eval_on_selector("#diag-kind", "e => e.value") == "firewall", (
+        "the shortcut changed what the picker was set to")
+    sid = pg.evaluate("() => dSel && dSel.id")
+    assert pg.evaluate("id => dShape(id).kind", sid) == "note", (
+        "the Note button added something that is not a note")
