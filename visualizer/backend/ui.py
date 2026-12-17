@@ -934,64 +934,62 @@ function dWrap(text, width, max) {
  * same palette as the screen, so what somebody puts in a document matches what
  * they drew, and a light-theme export is light-on-white rather than a dark
  * rectangle in the middle of their slide. */
-/* ONE COLOUR PER KIND.
+/* ONE COLOUR PER KIND, OUT OF THE SYSIBLE PALETTE.
  *
- * Five kinds -- server, hypervisor, vm, container, service -- used to share a
- * single blue "box" tone, so the commonest things on any diagram were all the
- * same colour and the only thing telling them apart was a drawing a few pixels
- * across. Reported as "why is every node blue? they should all be different
- * colors".
+ * These were a fourteen-hue rainbow -- indigo, magenta, fuchsia, rose -- which
+ * told the kinds apart and looked like nothing else in the product. Every ink
+ * below now comes from portal/brand/tokens.json, the one palette
+ * tests/test_the_platform_is_one_palette.py pins across all five surfaces:
+ * the green accent #43a047, the secondary blue, the red, the amber and the
+ * greys, plus lighter and deeper mixes of those same hues.
  *
- * Hues are spread rather than grouped by function: grouping is what produced
- * the wall of blue. The silhouette still says WHAT a thing is -- the colour is
- * there so a diagram reads as several kinds of thing at a glance, before
- * anybody looks closely at any one of them.
- *
- * Both themes carry every tone. A kind missing from one of these falls back to
- * `box` and goes quietly grey in that theme only, which is the sort of thing
- * nobody sees until they switch; tests/ pins that both are complete.
+ * Grouped by what a thing IS, since the brand has four hues and the diagram
+ * has sixteen kinds: green computes, blue carries traffic, amber holds data,
+ * red is the security boundary, grey is outside the fleet. Within a family
+ * the kinds separate by weight, and the drawing says the rest.
  */
 const DINK_DARK = {
-  server:     { fill: '#1a2738', stroke: '#5b8bd0', text: '#e8eef6' },
-  hypervisor: { fill: '#241f36', stroke: '#9b83e0', text: '#ece8f8' },
-  vm:         { fill: '#15262f', stroke: '#5aacd0', text: '#e3f1f8' },
-  container:  { fill: '#1b1f38', stroke: '#7f8ae4', text: '#e8eafb' },
-  service:    { fill: '#2d1b2c', stroke: '#cc77c4', text: '#f8e8f6' },
-  router:     { fill: '#112a2d', stroke: '#46aeba', text: '#def2f5' },
-  switch:     { fill: '#122b28', stroke: '#4fb3a6', text: '#def3ef' },
-  balancer:   { fill: '#152b22', stroke: '#5cb98a', text: '#e2f4ea' },
-  store:      { fill: '#1e2a16', stroke: '#86b957', text: '#eaf5df' },
-  storage:    { fill: '#2c2415', stroke: '#cfa64a', text: '#f7eeda' },
-  firewall:   { fill: '#2e1b1a', stroke: '#d9726c', text: '#fae7e5' },
-  user:       { fill: '#2e1a22', stroke: '#dd7399', text: '#fbe7ee' },
-  cloud:      { fill: '#22202f', stroke: '#a99ddc', text: '#eeebf8' },
+  server:     { fill: '#15251a', stroke: '#43a047', text: '#e6edf5' },
+  hypervisor: { fill: '#16281b', stroke: '#63c869', text: '#e6edf5' },
+  vm:         { fill: '#142319', stroke: '#4caf5a', text: '#e6edf5' },
+  container:  { fill: '#122017', stroke: '#2f8a46', text: '#e6edf5' },
+  service:    { fill: '#1a2a16', stroke: '#7bbf5a', text: '#e6edf5' },
+  router:     { fill: '#141d33', stroke: '#5580ee', text: '#e6edf5' },
+  switch:     { fill: '#161f36', stroke: '#7f9df2', text: '#e6edf5' },
+  balancer:   { fill: '#121a2e', stroke: '#3f6ad6', text: '#e6edf5' },
+  store:      { fill: '#2a2314', stroke: '#e0a83b', text: '#e6edf5' },
+  storage:    { fill: '#241e12', stroke: '#c9922c', text: '#e6edf5' },
+  firewall:   { fill: '#2b1716', stroke: '#e5534b', text: '#e6edf5' },
+  cloud:      { fill: '#1a212d', stroke: '#93a1b5', text: '#e6edf5' },
+  user:       { fill: '#1d242f', stroke: '#b3c0d2', text: '#e6edf5' },
   note:       { fill: '#2c2718', stroke: '#b99a3f', text: '#f4eeda' },
-  zone:       { fill: '#141c27', stroke: '#3c536e', text: '#9fb3c8' },
-  box:        { fill: '#1b222b', stroke: '#8798ab', text: '#e6ecf2' },
-  paper: '#0b1016', line: '#7f93ab', lineOn: '#8ab4f8',
-  chip: '#0f151d', chipText: '#c9d6e4',
+  zone:       { fill: '#131923', stroke: '#6f7d92', text: '#93a1b5' },
+  box:        { fill: '#1a212d', stroke: '#7d8b9e', text: '#e6edf5' },
+  /* The ground the console actually paints behind the canvas, so an export is
+   * the picture that was on screen. It was #0b1016 here and var(--bg) there. */
+  paper: '#0d1117', line: '#93a1b5', lineOn: '#63c869',
+  chip: '#131923', chipText: '#e6edf5',
 };
 const DINK_LIGHT = {
-  server:     { fill: '#e8f0fc', stroke: '#2f6fd0', text: '#16222f' },
-  hypervisor: { fill: '#efeafb', stroke: '#7a4ec2', text: '#241b36' },
-  vm:         { fill: '#e4f3fa', stroke: '#1f85b0', text: '#102730' },
-  container:  { fill: '#eaecfc', stroke: '#5257cc', text: '#1a1d38' },
-  service:    { fill: '#fbeafa', stroke: '#a8409f', text: '#331030' },
-  router:     { fill: '#e0f4f6', stroke: '#0f8c98', text: '#0f2b2e' },
-  switch:     { fill: '#e2f4f1', stroke: '#16897c', text: '#0f2b27' },
-  balancer:   { fill: '#e5f4ec', stroke: '#2a9060', text: '#0f2c1e' },
-  store:      { fill: '#eef5e2', stroke: '#5a8f22', text: '#20300f' },
-  storage:    { fill: '#fbf0d8', stroke: '#a37615', text: '#352814' },
-  firewall:   { fill: '#fce9e8', stroke: '#c0453f', text: '#3a1716' },
-  user:       { fill: '#fce9ef', stroke: '#bf4070', text: '#3a1322' },
-  cloud:      { fill: '#f2effa', stroke: '#8b7fc0', text: '#262038' },
+  server:     { fill: '#e8f4e9', stroke: '#2f8a37', text: '#1b2431' },
+  hypervisor: { fill: '#e3f1e5', stroke: '#24702b', text: '#1b2431' },
+  vm:         { fill: '#eaf6ec', stroke: '#3a9a44', text: '#1b2431' },
+  container:  { fill: '#e0eee4', stroke: '#1f6b34', text: '#1b2431' },
+  service:    { fill: '#eef5e2', stroke: '#4e8f2a', text: '#1b2431' },
+  router:     { fill: '#e8eefc', stroke: '#2f6fe0', text: '#1b2431' },
+  switch:     { fill: '#e4ebfb', stroke: '#2256b8', text: '#1b2431' },
+  balancer:   { fill: '#e1e8fa', stroke: '#1a4aa0', text: '#1b2431' },
+  store:      { fill: '#fbf0d8', stroke: '#b5831c', text: '#1b2431' },
+  storage:    { fill: '#f7ead0', stroke: '#7a5a10', text: '#1b2431' },
+  firewall:   { fill: '#fce9e8', stroke: '#c0453f', text: '#1b2431' },
+  cloud:      { fill: '#eef1f6', stroke: '#5b6675', text: '#1b2431' },
+  user:       { fill: '#e9edf2', stroke: '#46525f', text: '#1b2431' },
   note:       { fill: '#fdf5dd', stroke: '#a8801c', text: '#3b3115' },
-  zone:       { fill: '#f4f6fa', stroke: '#90a3ba', text: '#51657c' },
-  box:        { fill: '#eef1f5', stroke: '#6b7a8c', text: '#1b232b' },
-  paper: '#ffffff', line: '#5a6b7d', lineOn: '#1b61c4',
-  chip: '#ffffff', chipText: '#36475a',
-};
-function dPal() {
+  zone:       { fill: '#f3f5f9', stroke: '#8794a4', text: '#5b6675' },
+  box:        { fill: '#eef1f5', stroke: '#6b7a8c', text: '#1b2431' },
+  paper: '#eef1f6', line: '#5b6675', lineOn: '#2f8a37',
+  chip: '#ffffff', chipText: '#1b2431',
+};function dPal() {
   return document.documentElement.getAttribute('data-theme') === 'light'
     ? DINK_LIGHT : DINK_DARK;
 }

@@ -397,7 +397,15 @@ def _set_theme(pg, theme):
     runs and asking for light changed nothing -- a wait for "different" then
     hung for the full timeout on a page that was perfectly correct.
     """
-    want = {"light": "rgb(255, 255, 255)", "dark": "rgb(11, 16, 22)"}[theme]
+    # Asked of the palette rather than written down here: these were the two
+    # paper colours spelled out as rgb() literals, and they rotted the moment
+    # the canvas was repainted in the Sysible brand colours. What the test is
+    # for is that the canvas FOLLOWS the theme, not what the shade is.
+    want = pg.evaluate("""(t) => {
+      const hex = (t === 'light' ? DINK_LIGHT : DINK_DARK).paper;
+      const n = parseInt(hex.slice(1), 16);
+      return 'rgb(' + (n >> 16 & 255) + ', ' + (n >> 8 & 255) + ', ' + (n & 255) + ')';
+    }""", theme)
     pg.evaluate("t => document.documentElement.setAttribute('data-theme', t)", theme)
     pg.wait_for_function(
         "w => { const s = document.querySelector('#diag-svg');"
@@ -431,17 +439,25 @@ def test_the_export_uses_the_theme_the_author_drew_in(page, tmp_path):
         pg.click("#diag-svg-btn")
     out = tmp_path / "light.svg"
     got.value.save_as(str(out))
-    text = out.read_text(encoding="utf-8")
-    assert '#ffffff' in text.lower(), (
-        "a light-theme export has no white paper in it:\n" + text[:200])
-    assert '#0b1016' not in text.lower(), "the dark paper leaked into a light export"
+    text = out.read_text(encoding="utf-8").lower()
+    # From the palette, not written down here. Spelled out as #ffffff and
+    # #0b1016, this failed the moment the canvas was repainted in the Sysible
+    # brand colours -- while the thing it is for, that an export carries the
+    # theme it was drawn in, was still perfectly true.
+    paper = pg.evaluate("() => ({light: DINK_LIGHT.paper.toLowerCase(),"
+                        " dark: DINK_DARK.paper.toLowerCase()})")
+    assert paper["light"] in text, (
+        f"a light-theme export has no {paper['light']} paper in it:\n" + text[:200])
+    assert paper["dark"] not in text, "the dark paper leaked into a light export"
 
     _set_theme(pg, "dark")
     with pg.expect_download() as got:
         pg.click("#diag-svg-btn")
     out2 = tmp_path / "dark.svg"
     got.value.save_as(str(out2))
-    assert '#0b1016' in out2.read_text(encoding="utf-8").lower()
+    dark = out2.read_text(encoding="utf-8").lower()
+    assert paper["dark"] in dark, f"a dark-theme export has no {paper['dark']} paper"
+    assert paper["light"] not in dark, "the light paper leaked into a dark export"
     assert not errors, errors
 
 
