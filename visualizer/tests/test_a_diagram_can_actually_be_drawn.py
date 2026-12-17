@@ -737,17 +737,43 @@ def test_the_handles_are_hidden_until_it_is_chosen(wired):
     assert shown == 0, "the handles are on show on a connector nobody chose"
 
 
+def _lane(pg):
+    """Where the lane sits, and which way it slides.
+
+    A route out of the side of a shape runs its lane VERTICALLY and a route
+    out of the top or bottom runs it horizontally, so a drag on the other axis
+    is a drag that correctly does nothing. Written without this, these tests
+    pushed a side-by-side pair's handle downwards and then complained that the
+    line had not moved."""
+    return pg.evaluate("""() => {
+      const e = dDoc.edges.find(x => x.id === 'wire');
+      const g = dEdgeGeom(e);
+      return {x: g.mid.x, y: g.mid.y, upright: g.upright};
+    }""")
+
+
 def test_dragging_the_middle_handle_bends_the_line(wired):
     pg, errors = wired
     _pick(pg)
+    lane = _lane(pg)
     mid = pg.evaluate("() => dStraightMid(dDoc.edges.find(e => e.id === 'wire'))")
-    to = _screen(pg, mid["x"], mid["y"] + 220)
+    want = (mid["x"], mid["y"] + 220) if lane["upright"] else (mid["x"] + 200, mid["y"])
+    to = _screen(pg, want[0], want[1])
     _pull(pg, '.dedge[data-id="wire"] .dbend', to["x"], to["y"])
     e = _edge(pg)
     assert e.get("bend"), "nothing was stored, so the bend is gone on reload"
-    assert "Q" in pg.eval_on_selector('.dedge[data-id="wire"] .dline',
-                                      "e => e.getAttribute('d')"), (
-        "the line is still drawn straight through the point it was bent at")
+    # NOT "is there a Q in the path": every route has rounded corners now, so
+    # that is true of a route nobody has touched. Ask whether the LANE moved.
+    # On the ROUTE, not on `mid`: mid is the point half way ALONG the path, and
+    # once the lane moves the two legs are different lengths, so it sits
+    # somewhere on the longer one rather than on the lane. Asserting on mid
+    # measured the wrong thing and read as "the lane did not move".
+    target = want[1] if lane["upright"] else want[0]
+    on_route = pg.evaluate("""(w) => {
+      const g = dEdgeGeom(dDoc.edges.find(x => x.id === 'wire'));
+      return g.pts.some(p => Math.abs((g.upright ? p.y : p.x) - w) < 12);
+    }""", target)
+    assert on_route, "no part of the route is where the handle was dragged to"
     assert not errors, errors
 
 
@@ -798,15 +824,30 @@ def test_dragging_the_middle_handle_back_straightens_it(wired):
     passed against a build where a bend could never be removed at all."""
     pg, errors = wired
     _pick(pg)
+    lane = _lane(pg)
     mid = pg.evaluate("() => dStraightMid(dDoc.edges.find(e => e.id === 'wire'))")
-    out = _screen(pg, mid["x"], mid["y"] + 220)
+    want = (mid["x"], mid["y"] + 220) if lane["upright"] else (mid["x"] + 200, mid["y"])
+    out = _screen(pg, want[0], want[1])
     _pull(pg, '.dedge[data-id="wire"] .dbend', out["x"], out["y"])
-    assert _edge(pg).get("bend"), "the line would not bend, so nothing is proven"
+    assert _edge(pg).get("bend"), "the line would not move, so nothing is proven"
+    # The handle has to have somewhere to travel FROM, or the drag back is
+    # shorter than DRAG_SLOP, moves nothing, and the test passes on a bend
+    # that was never touched.
     back = _screen(pg, mid["x"], mid["y"])
+    here = _grab(pg, '.dedge[data-id="wire"] .dbend')
+    gap = abs(here["x"] + here["width"] / 2 - back["x"]) + \
+          abs(here["y"] + here["height"] / 2 - back["y"])
+    assert gap > 20, (
+        f"the handle is already {gap:.0f}px from where it would be dragged, so "
+        "dragging it there proves nothing")
     _pull(pg, '.dedge[data-id="wire"] .dbend', back["x"], back["y"])
     assert not _edge(pg).get("bend"), "the bend survived being dragged back"
-    assert "Q" not in pg.eval_on_selector('.dedge[data-id="wire"] .dline',
-                                          "e => e.getAttribute('d')")
+    back = pg.evaluate("""() => {
+      const e = dDoc.edges.find(x => x.id === 'wire');
+      const g = dEdgeGeom(e), s = dStraightMid(e);
+      return Math.hypot(g.mid.x - s.x, g.mid.y - s.y);
+    }""")
+    assert back < 1, f"the lane is still {back:.0f} units off where it belongs"
 
 
 def test_dragging_an_end_moves_it_to_another_shape(wired):
@@ -834,6 +875,10 @@ def test_dropping_an_end_on_a_connection_point_pins_that_side(wired):
         "dropped on the top dot and the connector still floats to wherever")
     # In drawing units, against the shape's own stored box: a screen-pixel
     # comparison measures whatever zoom the canvas happens to be at.
+    # The TOP of the box, not of the drawing: the kind is written across the
+    # top of the box and the name across the bottom, so a line that meets the
+    # drawing there would run through the words. The sides are the other way
+    # round, and dSideAnchor says why.
     off = pg.evaluate("""() => {
       const g = dEdgeGeom(dDoc.edges.find(x => x.id === 'wire'));
       const s = dShape('three');
@@ -916,13 +961,26 @@ def test_the_name_sits_under_the_icon(page):
     pg, errors, _ = page
     _open_diagrams(pg)
     sid = _add(pg, "firewall")
+    # A shape arrives unnamed -- the kind above it is the only text until
+    # somebody types one, so without this the "name" measured here IS the
+    # caption and the test passes on the wrong element.
+    pg.evaluate("id => { dShape(id).label = 'edge-fw'; dRender(); }", sid)
+    # The FIRST text is the kind, above the icon; the name is the last one.
+    # Reading `querySelector('text')` now measures the caption and passes while
+    # the name sits anywhere at all.
     where = pg.eval_on_selector(f'.dshape[data-id="{sid}"]', """e => {
         const art = e.querySelector('.dbody').getBoundingClientRect();
-        const txt = e.querySelector('text').getBoundingClientRect();
-        return {artBottom: art.bottom, textTop: txt.top};
+        const t = [...e.querySelectorAll('text')];
+        return {artTop: art.top, artBottom: art.bottom,
+                kindBottom: t[0].getBoundingClientRect().bottom,
+                nameTop: t[t.length - 1].getBoundingClientRect().top,
+                kind: t[0].textContent, name: t[t.length - 1].textContent};
     }""")
-    assert where["textTop"] >= where["artBottom"] - 1, (
+    assert where["nameTop"] >= where["artBottom"] - 1, (
         f"the name is drawn over the icon, not under it: {where}")
+    assert where["kindBottom"] <= where["artTop"] + 1, (
+        f"the kind is not above the icon: {where}")
+    assert where["kind"] == "FIREWALL" and where["name"] == "edge-fw", where
 
 
 def test_a_zone_and_a_note_keep_their_outline(page):
@@ -1209,3 +1267,95 @@ def test_a_shortcut_leaves_the_picker_alone(page):
     sid = pg.evaluate("() => dSel && dSel.id")
     assert pg.evaluate("id => dShape(id).kind", sid) == "note", (
         "the Note button added something that is not a note")
+
+
+# ------------------------------------------------- the shape of a connection
+
+@pytest.fixture(scope="module")
+def stacked(page):
+    """Two shapes one above the other and two side by side, in a diagram of
+    their own: the two arrangements a route has to handle differently."""
+    pg, errors, _ = page
+    _open_diagrams(pg)
+    pg.once("dialog", lambda d: d.accept("Shapes of things"))
+    pg.click("#diag-new")
+    pg.wait_for_function(
+        "() => document.querySelector('#diag-pick').selectedOptions[0].text"
+        " === 'Shapes of things'")
+    pg.evaluate("""() => {
+      const S = (id, k, l, x, y) => {
+        const spec = SHAPE_KINDS[k];
+        return {id: id, kind: k, label: l, x: x, y: y, w: spec.w, h: spec.h};
+      };
+      dDoc.shapes = [S('top', 'router', 'Border router', 400, 100),
+                     S('bottom', 'firewall', 'Edge firewall', 400, 360),
+                     S('left', 'server', 'arch-1', 150, 640),
+                     S('right', 'store', 'Postgres', 700, 640)];
+      dDoc.edges = [{id: 'down', from: 'top', to: 'bottom', label: ''},
+                    {id: 'across', from: 'left', to: 'right', label: ''}];
+      dSel = null; dRender(); dFit();
+    }""")
+    return pg, errors
+
+
+@pytest.mark.parametrize("eid", ["down", "across"])
+def test_a_connector_runs_only_in_straight_lines(stacked, eid):
+    """Right angles, asked for in as many words. Every leg of a route is
+    horizontal or vertical -- a leg that is neither is a diagonal, which is
+    what this replaced."""
+    pg, errors = stacked
+    legs = pg.evaluate("""(id) => {
+      const g = dEdgeGeom(dDoc.edges.find(e => e.id === id));
+      const out = [];
+      for (let i = 1; i < g.pts.length; i++) {
+        out.push({dx: Math.abs(g.pts[i].x - g.pts[i-1].x),
+                  dy: Math.abs(g.pts[i].y - g.pts[i-1].y)});
+      }
+      return out;
+    }""", eid)
+    assert legs, f"{eid} has no route at all"
+    for i, leg in enumerate(legs):
+        assert leg["dx"] < 0.5 or leg["dy"] < 0.5, (
+            f"leg {i} of {eid} runs {leg['dx']:.0f} across and {leg['dy']:.0f} "
+            "down at once, which is a diagonal")
+    assert not errors, errors
+
+
+def test_a_connector_starts_clear_of_the_words(stacked):
+    """The kind is written across the top of a shape and the name across the
+    bottom. A line leaving the bottom of the DRAWING runs straight down
+    through the name -- the same complaint in a tidier direction."""
+    pg, errors = stacked
+    clear = pg.evaluate("""() => {
+      const g = dEdgeGeom(dDoc.edges.find(e => e.id === 'down'));
+      const a = dShape('top'), b = dShape('bottom');
+      return {leaves: g.p1.y - (a.y + a.h), arrives: b.y - g.p2.y,
+              startedBelowName: g.p1.y >= a.y + a.h - 0.5,
+              endedAboveKind: g.p2.y <= b.y + 0.5};
+    }""")
+    assert clear["startedBelowName"], (
+        f"the line starts inside the shape it is leaving: {clear}")
+    assert clear["endedAboveKind"], (
+        f"the line ends inside the shape it is entering: {clear}")
+
+
+def test_a_sideways_connector_leaves_the_drawing_itself(stacked):
+    """The sides of a shape have nothing written on them, so there the line
+    can come from the drawing and look attached to it rather than floating
+    away from a box nobody can see."""
+    pg, errors = stacked
+    at = pg.evaluate("""() => {
+      const g = dEdgeGeom(dDoc.edges.find(e => e.id === 'across'));
+      const r = dArtRect(dShape('left'));
+      return {dx: Math.abs(g.p1.x - (r.x + r.w)), dy: Math.abs(g.p1.y - (r.y + r.h / 2))};
+    }""")
+    assert at["dx"] < 1 and at["dy"] < 1, (
+        f"a sideways route does not start at the edge of the drawing: {at}")
+
+
+def test_the_corners_are_rounded(stacked):
+    """A right-angled route with square corners is a staircase; the rounding
+    is most of what makes it read as one line."""
+    pg, errors = stacked
+    d = pg.evaluate("""() => dEdgeGeom(dDoc.edges.find(e => e.id === 'across')).d""")
+    assert "Q" in d, f"no rounded corner in a route that turns: {d}"

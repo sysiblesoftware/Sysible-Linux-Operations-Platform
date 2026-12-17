@@ -862,26 +862,6 @@ function dMark(dirty) {
   if (b) { b.disabled = !dDirty || !dCanWrite; b.textContent = dDirty ? 'Save *' : 'Saved'; }
 }
 
-/* ----------------------------------------------------------------- geometry */
-function dAnchor(s, towards, side) {
-  /* Where an edge meets a shape. With a SIDE it is pinned there, because the
-   * author dropped that end on that connection point and meant it; without
-   * one it is the point on the border facing the other end, so a line never
-   * stops in mid-air or buries its arrowhead inside the box. */
-  if (side === 'N') return { x: s.x + s.w / 2, y: s.y };
-  if (side === 'S') return { x: s.x + s.w / 2, y: s.y + s.h };
-  if (side === 'W') return { x: s.x, y: s.y + s.h / 2 };
-  if (side === 'E') return { x: s.x + s.w, y: s.y + s.h / 2 };
-  const cx = s.x + s.w / 2, cy = s.y + s.h / 2;
-  const dx = towards.x - cx, dy = towards.y - cy;
-  if (!dx && !dy) return { x: cx, y: cy };
-  const sx = dx ? (s.w / 2) / Math.abs(dx) : Infinity;
-  const sy = dy ? (s.h / 2) / Math.abs(dy) : Infinity;
-  const t = Math.min(sx, sy);
-  return { x: cx + dx * t, y: cy + dy * t };
-}
-
-function dCentre(s) { return { x: s.x + s.w / 2, y: s.y + s.h / 2 }; }
 
 /* ONE place that works out where a connector runs, so the drawn line, its
  * click target, its label and its three handles cannot disagree about it.
@@ -895,26 +875,26 @@ function dCentre(s) { return { x: s.x + s.w / 2, y: s.y + s.h / 2 }; }
 function dEdgeGeom(e) {
   const a = dShape(e.from), b = dShape(e.to);
   if (!a || !b) return null;
-  const bend = (e.bend && typeof e.bend.x === 'number'
-                && typeof e.bend.y === 'number') ? e.bend : null;
-  const p1 = dAnchor(a, bend || dCentre(b), e.fromSide);
-  const p2 = dAnchor(b, bend || dCentre(a), e.toSide);
-  const mid = bend || { x: (p1.x + p2.x) / 2, y: (p1.y + p2.y) / 2 };
-  const d = bend
-    ? 'M' + p1.x + ' ' + p1.y + 'Q' + (2 * bend.x - (p1.x + p2.x) / 2) + ' '
-      + (2 * bend.y - (p1.y + p2.y) / 2) + ' ' + p2.x + ' ' + p2.y
-    : 'M' + p1.x + ' ' + p1.y + 'L' + p2.x + ' ' + p2.y;
-  return { p1: p1, p2: p2, mid: mid, d: d };
+  /* RIGHT ANGLES, from the edge of one drawing to the edge of the next.
+   *
+   * Straight centre-to-centre lines ran diagonally across whatever was
+   * between them -- including the name under the shape they had just left and
+   * the kind written above the one they were arriving at, which is exactly
+   * what "I want the connections to be cleaner" was looking at. A route that
+   * leaves vertically and arrives vertically never crosses either. */
+  const r = dRoutePoints(e, a, b);
+  return { p1: r.p1, p2: r.p2, mid: dLaneMid(r.pts), pts: r.pts,
+           upright: r.upright, d: dRoundPath(r.pts, 12) };
 }
 
-/* Where the connector would sit with no bend at all: dragging the bend handle
- * back to there is how a bend is taken out again. */
+/* Where the lane sits when nobody has moved it: dragging the middle handle
+ * back to there is how a moved lane is put back. */
 function dStraightMid(e) {
   const a = dShape(e.from), b = dShape(e.to);
   if (!a || !b) return null;
-  const q1 = dAnchor(a, dCentre(b), e.fromSide);
-  const q2 = dAnchor(b, dCentre(a), e.toSide);
-  return { x: (q1.x + q2.x) / 2, y: (q1.y + q2.y) / 2 };
+  const plain = { from: e.from, to: e.to, fromSide: e.fromSide, toSide: e.toSide };
+  const r = dRoutePoints(plain, a, b);
+  return dLaneMid(r.pts);
 }
 
 /* ------------------------------------------------------------------ drawing */
@@ -1016,6 +996,145 @@ function dPal() {
     ? DINK_LIGHT : DINK_DARK;
 }
 
+/* Whether a kind writes its name above the icon. The three framed kinds do
+ * not: a zone has its own title in the corner, a note IS words, and a box
+ * captioned BOX tells nobody anything. */
+function dKindCaption(kind) {
+  return kind !== 'zone' && kind !== 'note' && kind !== 'box';
+}
+
+/* WHERE THE DRAWING IS, inside the shape's box.
+ *
+ * The renderer worked this out inline and the connectors did not know about
+ * it at all, so lines ran to the edge of the whole box -- through the name
+ * underneath and the kind written above. One definition now, and both use it.
+ * For the three framed kinds the box IS the drawing. */
+function dArtRect(s) {
+  const spec = SHAPE_KINDS[s.kind] || SHAPE_KINDS.box;
+  if (!dKindCaption(s.kind)) return { x: s.x, y: s.y, w: s.w, h: s.h };
+  const fs = 14, lh = fs + 3, capH = 16;
+  const labelH = dWrap(s.label, s.w - 10, 2).length * lh;
+  const size = Math.max(14, Math.min(s.w - 10, s.h - labelH - capH - 6));
+  const wide = spec.icon ? size : (s.kind === 'cloud' ? size * 1.15 : size);
+  return { x: s.x + s.w / 2 - wide / 2,
+           y: s.y + capH + Math.max(1, (s.h - capH - labelH - size) / 2),
+           w: wide, h: size };
+}
+
+/* WHERE A LINE MEETS A SHAPE, per side.
+ *
+ * Top and bottom use the whole box; left and right use the drawing.
+ *
+ * That looks inconsistent and is the only arrangement that touches no text.
+ * The kind sits across the top of the box and the name across the bottom, so
+ * a line leaving the BOTTOM OF THE DRAWING goes straight down through the
+ * name -- which is the complaint this was meant to fix, in a tidier
+ * direction. Leaving the bottom of the BOX starts it below the words. The
+ * sides of the box have nothing written on them, so there a line can come
+ * from the drawing itself and look attached to it. */
+function dSideAnchor(s, side) {
+  const r = dArtRect(s);
+  if (side === 'N') return { x: s.x + s.w / 2, y: s.y };
+  if (side === 'S') return { x: s.x + s.w / 2, y: s.y + s.h };
+  if (side === 'W') return { x: r.x, y: r.y + r.h / 2 };
+  return { x: r.x + r.w, y: r.y + r.h / 2 };
+}
+
+/* A polyline with its corners rounded off. The radius shrinks on a short leg
+ * rather than overshooting it, which is what turns a tight route into a knot. */
+function dRoundPath(pts, r) {
+  if (!pts.length) return '';
+  let d = 'M' + pts[0].x + ' ' + pts[0].y;
+  for (let i = 1; i < pts.length - 1; i++) {
+    const p = pts[i], a = pts[i - 1], b = pts[i + 1];
+    const la = Math.hypot(p.x - a.x, p.y - a.y), lb = Math.hypot(b.x - p.x, b.y - p.y);
+    const rr = Math.min(r, la / 2, lb / 2);
+    if (rr < 0.5) { d += 'L' + p.x + ' ' + p.y; continue; }
+    const t1 = { x: p.x + (a.x - p.x) * (rr / la), y: p.y + (a.y - p.y) * (rr / la) };
+    const t2 = { x: p.x + (b.x - p.x) * (rr / lb), y: p.y + (b.y - p.y) * (rr / lb) };
+    d += 'L' + t1.x + ' ' + t1.y + 'Q' + p.x + ' ' + p.y + ' ' + t2.x + ' ' + t2.y;
+  }
+  const last = pts[pts.length - 1];
+  return d + 'L' + last.x + ' ' + last.y;
+}
+
+/* ON THE LANE, which is the piece of the route the middle handle moves.
+ *
+ * The handle sat at the point half way ALONG the path, and that is not the
+ * same place: move the lane and the two legs become different lengths, so the
+ * half-way point slides back towards the middle and the handle barely
+ * follows. Dragging it then did not feel like moving anything, and dragging
+ * it "back" to straighten was a two-pixel journey that changed nothing.
+ *
+ * A route with no lane -- a single corner -- has nothing to sit on, so it
+ * falls back to half way along. */
+function dLaneMid(pts) {
+  if (pts.length >= 4) {
+    return { x: (pts[1].x + pts[2].x) / 2, y: (pts[1].y + pts[2].y) / 2 };
+  }
+  return dPathMid(pts);
+}
+
+/* The point half way ALONG a route. */
+function dPathMid(pts) {
+  let total = 0;
+  for (let i = 1; i < pts.length; i++) total += Math.hypot(pts[i].x - pts[i - 1].x,
+                                                           pts[i].y - pts[i - 1].y);
+  let want = total / 2;
+  for (let i = 1; i < pts.length; i++) {
+    const seg = Math.hypot(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y);
+    if (want <= seg || i === pts.length - 1) {
+      const t = seg ? want / seg : 0;
+      return { x: pts[i - 1].x + (pts[i].x - pts[i - 1].x) * t,
+               y: pts[i - 1].y + (pts[i].y - pts[i - 1].y) * t };
+    }
+    want -= seg;
+  }
+  return pts[0];
+}
+
+/* The corners of a route, before they are rounded. Exported from dEdgeGeom's
+ * working so the lane can be reasoned about in one place. */
+function dRoutePoints(e, a, b) {
+  const ra = dArtRect(a), rb = dArtRect(b);
+  const ac = { x: ra.x + ra.w / 2, y: ra.y + ra.h / 2 };
+  const bc = { x: rb.x + rb.w / 2, y: rb.y + rb.h / 2 };
+  const dx = bc.x - ac.x, dy = bc.y - ac.y;
+  /* Which way it leaves and arrives. A pinned side wins; otherwise whichever
+   * axis the two shapes are further apart on, so a route takes the short way
+   * round instead of doubling back. */
+  const upright = Math.abs(dy) >= Math.abs(dx);
+  const sa = e.fromSide || (upright ? (dy > 0 ? 'S' : 'N') : (dx > 0 ? 'E' : 'W'));
+  const sb = e.toSide || (upright ? (dy > 0 ? 'N' : 'S') : (dx > 0 ? 'W' : 'E'));
+  const p1 = dSideAnchor(a, sa), p2 = dSideAnchor(b, sb);
+  const vert1 = sa === 'N' || sa === 'S', vert2 = sb === 'N' || sb === 'S';
+  const bend = (e.bend && typeof e.bend.x === 'number'
+                && typeof e.bend.y === 'number') ? e.bend : null;
+  let pts;
+  if (vert1 && vert2) {
+    /* Out of the bottom, along a lane, into the top. The lane is what the
+     * middle handle moves -- a bend is no longer a curve, it is where this
+     * horizontal run sits. */
+    const lane = bend ? bend.y : (p1.y + p2.y) / 2;
+    pts = [p1, { x: p1.x, y: lane }, { x: p2.x, y: lane }, p2];
+  } else if (!vert1 && !vert2) {
+    const lane = bend ? bend.x : (p1.x + p2.x) / 2;
+    pts = [p1, { x: lane, y: p1.y }, { x: lane, y: p2.y }, p2];
+  } else if (vert1) {
+    pts = [p1, { x: p1.x, y: p2.y }, p2];       // one corner
+  } else {
+    pts = [p1, { x: p2.x, y: p1.y }, p2];
+  }
+  /* Drop a corner that is not a corner, or the rounding tries to round a
+   * zero-length leg. */
+  const out = [pts[0]];
+  for (let i = 1; i < pts.length; i++) {
+    const q = pts[i], last = out[out.length - 1];
+    if (Math.abs(q.x - last.x) > 0.01 || Math.abs(q.y - last.y) > 0.01) out.push(q);
+  }
+  return { pts: out, p1: p1, p2: p2, upright: vert1 && vert2 };
+}
+
 function dShapeSvg(s, selected) {
   const pal = dPal();
   const spec = SHAPE_KINDS[s.kind] || SHAPE_KINDS.box;
@@ -1034,7 +1153,7 @@ function dShapeSvg(s, selected) {
    * on it, and a box is the deliberately plain one for anything with no kind.
    * They carry no mark -- a page glyph drawn inside a page is the same
    * mistake in miniature. */
-  const framed = s.kind === 'zone' || s.kind === 'note' || s.kind === 'box';
+  const framed = !dKindCaption(s.kind);
   const lines = dWrap(s.label, s.w - 10, framed ? 3 : 2);
   const fs = s.kind === 'zone' ? 13 : 14;
 
@@ -1068,14 +1187,23 @@ function dShapeSvg(s, selected) {
       + '" font-family="system-ui,-apple-system,Segoe UI,Roboto,sans-serif"'
       + (top ? '' : ' text-anchor="middle"') + '>' + dEsc(ln) + '</text>').join('');
   } else {
-    /* The art sits in whatever is left once the name has its lines, and stays
-     * square: a router stretched to 400px wide is still a router, and
-     * stretching the drawing with the box turns it into something else. */
+    /* WHAT IT IS, above; WHAT IT IS CALLED, below.
+     *
+     * The name was the only text on the shape, so naming a hypervisor
+     * "Sysible Virt" left nothing on the canvas saying it was a hypervisor --
+     * the drawing alone had to carry it. Asked for as "I should be able to
+     * add a name but also have hypervisor or server at the top of the icon".
+     *
+     * The kind is drawn in the shape's own ink, small and spaced out, so it
+     * reads as a type and not as a second name. */
     const lh = fs + 3;
     const labelH = lines.length * lh;
-    const size = Math.max(14, Math.min(s.w - 10, s.h - labelH - 8));
-    const ax = s.x + s.w / 2 - size / 2;
-    const ay = s.y + Math.max(2, (s.h - labelH - size) / 2);
+    const art = dArtRect(s);
+    const size = art.h, ax = s.x + s.w / 2 - size / 2, ay = art.y;
+    out += '<text x="' + (s.x + s.w / 2) + '" y="' + (s.y + 11) + '" fill="'
+      + ink.stroke + '" font-size="10" letter-spacing="0.7" opacity="0.9"'
+      + ' font-family="system-ui,-apple-system,Segoe UI,Roboto,sans-serif"'
+      + ' text-anchor="middle">' + dEsc(String(spec.label).toUpperCase()) + '</text>';
     const glyph = SHAPE_ICONS[spec.icon];
     if (glyph) {
       /* Scaled from the 16-unit grid every mark is drawn on. The stroke is
@@ -1132,8 +1260,13 @@ function dShapeSvg(s, selected) {
    * it, because a modal two-step hidden behind a toolbar button is not how
    * anyone expects to draw a line. Dragging from the edge of a shape to
    * another shape is. The button stays for anyone who has learnt it. */
-  const ports = ['N', s.x + s.w / 2, s.y, 'E', s.x + s.w, s.y + s.h / 2,
-                 'S', s.x + s.w / 2, s.y + s.h, 'W', s.x, s.y + s.h / 2];
+  /* On the anchors themselves, so the dot you drag from is the point the
+   * line comes out of rather than merely near it. */
+  const ports = [];
+  ['N', 'E', 'S', 'W'].forEach((side) => {
+    const at = dSideAnchor(s, side);
+    ports.push(side, at.x, at.y);
+  });
   if (s.kind !== 'zone' && dCanWrite) {
     for (let i = 0; i < ports.length; i += 3) {
       out += '<circle class="dport" data-port="' + s.id + '" data-side="'
@@ -1260,7 +1393,7 @@ function dHint() {
   st.textContent = dConnectFrom
     ? 'Now click the shape to connect it to. Esc cancels.'
     : (dSel && dSel.kind === 'edge'
-        ? 'Drag an end square to move it · the round one bends the line · '
+        ? 'Drag an end square to move it · the round one moves the line · '
           + 'Enter labels · Delete removes'
         : (dSel ? 'Enter renames · Delete removes · drag the corner to resize'
                 : (dDoc.shapes.length
@@ -1613,7 +1746,7 @@ function dAdd(kind) {
    * adding five shapes in a row does not stack them off the edge. */
   const cx = dPan.x + (DW / dZoom) / 2, cy = dPan.y + (DH / dZoom) / 2;
   const jitter = (dDoc.shapes.length % 6) * 18;
-  const s = { id: dNewId('s'), kind: kind, label: spec.label,
+  const s = { id: dNewId('s'), kind: kind, label: dKindCaption(kind) ? '' : spec.label,
               x: dSnap(cx - spec.w / 2 + jitter), y: dSnap(cy - spec.h / 2 + jitter),
               w: spec.w, h: spec.h };
   dDoc.shapes.push(s);
