@@ -824,11 +824,203 @@ def test_a_label_does_not_sit_on_the_bend_handle(wired):
     connector could not be bent at all."""
     pg, errors = wired
     pg.evaluate("() => { dDoc.edges[0].label = 'uplink'; dRender(); dSelect('edge','wire'); }")
-    chip = _grab(pg, '.dedge[data-id="wire"] rect')
+    chip = _grab(pg, '.dedge[data-id="wire"] .dnote')
     dot = _grab(pg, '.dedge[data-id="wire"] .dbend')
     gap = abs((chip["y"] + chip["height"] / 2) - (dot["y"] + dot["height"] / 2))
     assert gap > 8, f"the label sits {gap:.0f}px from the handle, on top of it"
     pg.evaluate("() => { dDoc.edges[0].label = ''; dRender(); dSelect('edge','wire'); }")
+
+
+# ---- a connection carries a NOTE, not a one-line name ----------------------
+#
+# It used to be prompt(), which holds one line, so the only thing that could be
+# said about a link was its name. What an operator wants to write down about a
+# connection -- what it carries, which bridge it crosses, when it was cut over
+# -- is three lines, and there was nowhere to put it but a free-floating note
+# shape that belongs to nothing and does not move when the drawing does.
+
+def _notelines(pg, eid="wire"):
+    """The note exactly as the canvas draws it: one string per tspan."""
+    return pg.evaluate("""(id) => Array.from(document.querySelectorAll(
+        '.dedge[data-id="' + id + '"] .dnotetext tspan')).map(t => t.textContent)""", eid)
+
+
+def _clearnote(pg):
+    pg.evaluate("() => { dDoc.edges[0].label = ''; dSelect(null); dRender(); }")
+
+
+def test_a_note_keeps_every_line_the_operator_typed(wired):
+    """Three facts about a link are three lines, and all three are on the
+    canvas. Collapsing them to one is what the old prompt() did."""
+    pg, errors = wired
+    pg.evaluate("(n) => { dDoc.edges[0].label = n; dRender(); }",
+                "bridged via br0\nVLAN 40\nmigrated 2026-11-14")
+    assert _notelines(pg) == ["bridged via br0", "VLAN 40", "migrated 2026-11-14"]
+    assert not errors, errors
+    _clearnote(pg)
+
+
+def test_a_run_on_line_is_folded_and_not_stretched_across_the_drawing(wired):
+    """One long sentence must not set the width of the block. Folded on word
+    boundaries -- which is wrapping, not truncating: every word typed is still
+    on the canvas, in order."""
+    pg, errors = wired
+    long = ("this connection carries replication traffic between the two racks "
+            "and is the one that matters")
+    pg.evaluate("(n) => { dDoc.edges[0].label = n; dRender(); }", long)
+    got = _notelines(pg)
+    assert len(got) > 3, f"it was not folded at all: {got}"
+    assert all(len(l) <= 26 for l in got), f"a line ran past the fold: {got}"
+    assert " ".join(got) == long, f"folding lost or reordered words: {got}"
+    w = float(pg.eval_on_selector('.dedge[data-id="wire"] .dnote',
+                                  'e => e.getAttribute("width")'))
+    assert w < 200, f"the block is {w:.0f} units wide — it was not folded"
+    assert not errors, errors
+    _clearnote(pg)
+
+
+def test_a_tall_note_still_clears_the_bend_handle(wired):
+    """The one-line chip was pushed off the midpoint by a fixed 15px because it
+    covered the handle. A six-line note is six times the problem, so the
+    clearance has to grow with the block instead."""
+    pg, errors = wired
+    pg.evaluate("() => { dDoc.edges[0].label = 'one\\ntwo\\nthree\\nfour\\nfive\\nsix';"
+                " dRender(); dSelect('edge','wire'); }")
+    assert len(_notelines(pg)) == 6
+    box = _grab(pg, '.dedge[data-id="wire"] .dnote')
+    dot = _grab(pg, '.dedge[data-id="wire"] .dbend')
+    assert box["y"] + box["height"] < dot["y"], (
+        "the six-line note reaches down over the bend handle")
+    assert not errors, errors
+    _clearnote(pg)
+
+
+def test_a_note_on_a_vertical_lane_moves_aside_not_along_it(wired):
+    """CAUGHT BY LOOKING, not by this suite -- every connector in it is a
+    straight horizontal one, and the first version of this took its
+    perpendicular from the two ENDPOINTS. These routes are orthogonal, so a
+    connector between two shapes side by side still spends its middle on a
+    vertical trunk; "this edge is horizontal, push the note up" then pushed it
+    straight ALONG that trunk, and the line ran through the note and struck the
+    text through."""
+    pg, errors = wired
+    # 'one' (120,120) to 'three' (620,460). Further apart across than down, so
+    # the route leaves east and arrives west -- and spends its middle on an
+    # UPRIGHT trunk. The two disagree, which is the whole point: a case where
+    # they agree cannot tell the two rules apart.
+    pg.evaluate("""() => {
+      dDoc.edges.push({id: 'diag', from: 'one', to: 'three', label: 'iSCSI'});
+      dSel = null; dRender();
+    }""")
+    seg = pg.evaluate("""() => {
+      const svg = document.querySelector('#diag-svg');
+      const g = dEdgeGeom(dDoc.edges.find(e => e.id === 'diag'));
+      const p = svg.createSVGPoint(); p.x = g.mid.x; p.y = g.mid.y;
+      const s = p.matrixTransform(svg.getScreenCTM());
+      return {x: s.x, y: s.y,
+              endpoints_upright: Math.abs(g.p2.y - g.p1.y) > Math.abs(g.p2.x - g.p1.x),
+              lane_upright: Math.abs(g.pts[1].y - g.pts[2].y)
+                              > Math.abs(g.pts[1].x - g.pts[2].x)};
+    }""")
+    assert seg["lane_upright"] and not seg["endpoints_upright"], (
+        f"this pair does not exercise the discrepancy: {seg}")
+    box = _grab(pg, '.dedge[data-id="diag"] .dnote')
+    assert box["x"] > seg["x"] + 2, (
+        "the note sits on the upright lane rather than beside it")
+    assert box["y"] < seg["y"] < box["y"] + box["height"], (
+        "the note was pushed along the lane instead of across it")
+    assert not errors, errors
+    pg.evaluate("() => { dDoc.edges = dDoc.edges.filter(e => e.id !== 'diag');"
+                " dSelect(null); dRender(); }")
+
+
+def test_clicking_the_note_selects_the_connection_it_names(wired):
+    """The block sits clear of the line, well outside the fat invisible hit
+    path, so if it did not take the click itself then clicking the thing that
+    names a connection would select nothing at all."""
+    pg, errors = wired
+    pg.evaluate("() => { dDoc.edges[0].label = 'uplink'; dSelect(null); dRender(); }")
+    box = _grab(pg, '.dedge[data-id="wire"] .dnote')
+    pg.mouse.click(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+    assert pg.evaluate("() => dSel && dSel.kind + ':' + dSel.id") == "edge:wire"
+    # THE PANEL ITSELF, not only its glyphs. Clicking the middle of the block
+    # lands on the text, which is inside the same group, so that click alone
+    # still passes with the panel set pointer-events:none -- and every click in
+    # the padding, which is most of a short note, would then fall through to
+    # the canvas and DESELECT. Mutation testing said so.
+    hit = pg.evaluate("""() => {
+      const r = document.querySelector('.dedge[data-id="wire"] .dnote')
+                        .getBoundingClientRect();
+      const el = document.elementFromPoint(r.x + r.width / 2, r.y + 2);
+      return el && el.getAttribute('class');
+    }""")
+    assert hit == "dnote", f"the panel does not take the pointer, {hit!r} does"
+    assert not errors, errors
+    _clearnote(pg)
+
+
+def test_the_note_button_is_dead_until_a_connection_is_picked(wired):
+    """It writes on a connection, so with a shape selected -- or nothing --
+    there is nothing for it to write on. Every other control on that bar turns
+    on whenever the diagram can be written to at all; this one cannot."""
+    pg, errors = wired
+    pg.evaluate("() => { dSelect(null); }")
+    assert pg.eval_on_selector("#diag-note-btn", "b => b.disabled") is True
+    pg.evaluate("() => { dSelect('shape','one'); }")
+    assert pg.eval_on_selector("#diag-note-btn", "b => b.disabled") is True
+    _pick(pg)
+    assert pg.eval_on_selector("#diag-note-btn", "b => b.disabled") is False
+    assert not errors, errors
+    _clearnote(pg)
+
+
+def test_the_editor_opens_on_the_canvas_and_saves_what_was_typed(wired):
+    """Through the button and the real textarea, not by assigning to .label:
+    the editor is the half of this that can be wired to nothing and still load
+    perfectly."""
+    pg, errors = wired
+    _pick(pg)
+    pg.click("#diag-note-btn")
+    pg.wait_for_selector("#diag-note-edit")
+    pg.fill("#diag-note-edit", "bridged via br0\nVLAN 40")
+    pg.keyboard.press("Control+Enter")
+    pg.wait_for_function("() => !document.querySelector('#diag-note-edit')")
+    assert _edge(pg)["label"] == "bridged via br0\nVLAN 40"
+    assert _notelines(pg) == ["bridged via br0", "VLAN 40"]
+    # The document is dirty, so the note is something Save will actually store
+    # rather than a drawing that disappears on reload.
+    assert pg.eval_on_selector("#diag-save", "b => b.textContent") == "Save *"
+    assert not errors, errors
+    _clearnote(pg)
+
+
+def test_escape_drops_the_edit_and_leaves_the_note_alone(wired):
+    """Esc is the way out that changes nothing. Without it the only way to
+    abandon a note half-typed is to retype the old one from memory."""
+    pg, errors = wired
+    pg.evaluate("() => { dDoc.edges[0].label = 'keep me'; dRender(); }")
+    _pick(pg)
+    pg.click("#diag-note-btn")
+    pg.wait_for_selector("#diag-note-edit")
+    pg.fill("#diag-note-edit", "thrown away")
+    pg.keyboard.press("Escape")
+    pg.wait_for_function("() => !document.querySelector('#diag-note-edit')")
+    assert _edge(pg)["label"] == "keep me"
+    assert _notelines(pg) == ["keep me"]
+    assert not errors, errors
+    _clearnote(pg)
+
+
+def test_a_note_reaches_the_exported_svg(wired):
+    """It is drawing content, not editing furniture. The handles and the fat
+    invisible hit lines are stripped from an export; the note must not be."""
+    pg, errors = wired
+    pg.evaluate("() => { dDoc.edges[0].label = 'VLAN 40\\nmigrated'; dRender(); }")
+    out = pg.evaluate("() => dSvgMarkup(true)")
+    assert "VLAN 40" in out and "migrated" in out, "the export lost the note"
+    assert 'class="dbend"' not in out, "the export kept the editing furniture"
+    assert not errors, errors
+    _clearnote(pg)
 
 
 def test_dragging_the_middle_handle_back_straightens_it(wired):

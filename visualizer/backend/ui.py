@@ -127,6 +127,7 @@ border-radius:8px;padding:.35em .7em;font:inherit;font-size:12.5px;cursor:pointe
 /* The drawing surface. touch-action:none so a drag on a tablet moves a shape
    instead of scrolling the page out from under it; user-select:none so a drag
    across a label does not leave the whole canvas highlighted in blue. */
+#diag{position:relative}
 .diag-card{background:var(--card);border:1px solid var(--line);border-radius:12px;
 overflow:hidden;margin-top:2px}
 .diag-card svg{display:block;width:100%;height:74vh;touch-action:none;
@@ -138,6 +139,14 @@ user-select:none;-webkit-user-select:none;cursor:default;background:var(--bg)}
    over it -- a canvas showing four dots on every box at all times is noise. */
 .diag-card .dport{opacity:0;cursor:crosshair;transition:opacity .08s}
 .diag-card .dshape:hover .dport{opacity:1}
+/* The note editor is a real textarea laid OVER the canvas, not inside it:
+   dRender() replaces #diag-canvas.innerHTML on every repaint, so a child of
+   the card would be destroyed mid-sentence by any drag elsewhere. */
+#diag-note-edit{position:absolute;z-index:5;width:190px;
+font:12px/15px system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+color:var(--text);background:var(--panel2);border:1px solid var(--accent);
+border-radius:4px;padding:5px 6px;resize:none;outline:none;
+box-shadow:0 4px 14px rgba(0,0,0,.35)}
 #bar-diag select{min-width:9rem}
 .topo-card svg.grabbing{cursor:grabbing}
 .topo-legend{display:flex;gap:1.1em;flex-wrap:wrap;align-items:center;padding:.55em .9em;
@@ -1276,6 +1285,95 @@ function dShapeSvg(s, selected) {
   return '<g class="dshape" data-id="' + s.id + '">' + out + '</g>';
 }
 
+/* A NOTE ON A CONNECTION is whatever the operator typed, wrapped. Their own
+ * newlines are kept -- someone writing three facts about a link wants three
+ * lines -- and any line longer than DNOTE_COLS is folded on a word boundary so
+ * one run-on sentence cannot stretch the block across the drawing. Nothing is
+ * truncated and nothing is capped: a note that is too long is visibly too
+ * long, which is the honest failure. Silently cutting it is the thing this
+ * replaces -- it used to be a prompt() holding one line. */
+const DNOTE_COLS = 26, DNOTE_FS = 12, DNOTE_LH = 15, DNOTE_PAD = 6;
+
+function dNoteLines(text) {
+  const out = [];
+  String(text == null ? '' : text).split('\n').forEach(raw => {
+    const words = raw.split(/\s+/).filter(w => w.length);
+    if (!words.length) { out.push(''); return; }
+    let line = '';
+    words.forEach(word => {
+      let w = word;
+      /* One unbreakable run -- a path, a UUID -- is hard-folded rather than
+       * allowed to set the width of the whole block on its own. */
+      while (w.length > DNOTE_COLS) {
+        if (line) { out.push(line); line = ''; }
+        out.push(w.slice(0, DNOTE_COLS));
+        w = w.slice(DNOTE_COLS);
+      }
+      if (!w.length) return;
+      if (!line) line = w;
+      else if ((line + ' ' + w).length <= DNOTE_COLS) line += ' ' + w;
+      else { out.push(line); line = w; }
+    });
+    out.push(line);
+  });
+  return out;
+}
+
+/* WHICH WAY THE LANE RUNS WHERE THE NOTE GOES -- the direction of the actual
+ * polyline segment the midpoint sits on, not of the straight line between the
+ * two shapes.
+ *
+ * These routes are orthogonal: a connector between two shapes side by side
+ * still spends its middle on a VERTICAL trunk. Taking the perpendicular from
+ * the endpoints said "this edge is horizontal, push the note up", and up from a
+ * point on a vertical trunk is straight along it -- so the line ran through the
+ * note and out the other side, striking the text through. The screen said so;
+ * the suite did not, because every edge in it is a straight horizontal one. */
+function dLaneDir(g) {
+  const pts = g.pts || [];
+  for (let i = 0; i + 1 < pts.length; i++) {
+    const a = pts[i], b = pts[i + 1];
+    const dx = b.x - a.x, dy = b.y - a.y;
+    const len = Math.hypot(dx, dy);
+    if (len < 0.01) continue;
+    const t = ((g.mid.x - a.x) * dx + (g.mid.y - a.y) * dy) / (len * len);
+    if (t < -0.01 || t > 1.01) continue;
+    if (Math.hypot(g.mid.x - (a.x + dx * t), g.mid.y - (a.y + dy * t)) < 1.5) {
+      return { x: dx / len, y: dy / len };
+    }
+  }
+  const vx = g.p2.x - g.p1.x, vy = g.p2.y - g.p1.y;
+  const l = Math.hypot(vx, vy) || 1;
+  return { x: vx / l, y: vy / l };
+}
+
+/* Where the note sits: ALONGSIDE the lane, never on it. On the midpoint the
+ * block covers the round bend handle, and a connector whose note cannot be
+ * moved out of the way is a connector that cannot be bent. That was a real
+ * fault once and it is pinned by tests/test_a_diagram_can_actually_be_drawn.py,
+ * which also pins the handle itself to the line -- so the block is the thing
+ * that moves, not the handle.
+ *
+ * The clearance is half the block plus a margin, measured across whichever way
+ * the lane runs, so a six-line note clears the line by the same gap a one-line
+ * one does. A note on a horizontal lane goes above it and one on a vertical
+ * lane goes to its right, which is a rule rather than a preference: a row of
+ * them has to line up instead of alternating sides. */
+function dNoteBox(e, g) {
+  const lines = dNoteLines(e.label);
+  if (!lines.some(l => l.length)) return null;
+  const cols = lines.reduce((m, l) => Math.max(m, l.length), 0);
+  const w = cols * 6.6 + DNOTE_PAD * 2;
+  const h = lines.length * DNOTE_LH + DNOTE_PAD * 2 - 3;
+  const dir = dLaneDir(g);
+  const upright = Math.abs(dir.y) > Math.abs(dir.x);   // the lane, not the edge
+  let nx = -dir.y, ny = dir.x;
+  if (upright ? nx < 0 : ny > 0) { nx = -nx; ny = -ny; }
+  const off = (upright ? w / 2 : h / 2) + 12;
+  const cx = g.mid.x + nx * off, cy = g.mid.y + ny * off;
+  return { lines: lines, w: w, h: h, cx: cx, cy: cy, x: cx - w / 2, y: cy - h / 2 };
+}
+
 function dEdgeSvg(e, selected) {
   const g = dEdgeGeom(e);
   if (!g) return '';
@@ -1292,23 +1390,23 @@ function dEdgeSvg(e, selected) {
      * pointer actually hits, so selecting an edge does not need a steady hand. */
     + '<path class="dhit" d="' + g.d + '" fill="none" stroke="transparent"'
     + ' stroke-width="14"/>';
-  if (e.label) {
-    /* OFF THE LINE, not on it. Centred on the midpoint, the chip covers the
-     * bend handle that lives there, so a labelled connector could not be bent
-     * -- and it hid the line it was labelling into the bargain. Pushed along
-     * the perpendicular, and always upwards, so a row of them stays level. */
-    const w = String(e.label).length * 6.6 + 12;
-    const vx = g.p2.x - g.p1.x, vy = g.p2.y - g.p1.y;
-    const len = Math.hypot(vx, vy) || 1;
-    let nx = -vy / len, ny = vx / len;
-    if (ny > 0) { nx = -nx; ny = -ny; }
-    const lx = g.mid.x + nx * 15, ly = g.mid.y + ny * 15;
-    out += '<rect x="' + (lx - w / 2) + '" y="' + (ly - 11) + '" width="' + w
-      + '" height="20" rx="4" fill="' + pal.chip + '" stroke="' + col + '" stroke-width="1"/>'
-      + '<text x="' + lx + '" y="' + (ly + 4) + '" fill="' + pal.chipText
-      + '" font-size="12"'
+  const note = dNoteBox(e, g);
+  if (note) {
+    /* The block is INSIDE the .dedge group and keeps its pointer events, so
+     * clicking the note picks the connection it belongs to. It sits clear of
+     * the line, well outside the fat invisible .dhit path, so without this a
+     * click on the thing that names a connection would select nothing. */
+    out += '<rect class="dnote" x="' + note.x + '" y="' + note.y + '" width="'
+      + note.w + '" height="' + note.h + '" rx="4" fill="' + pal.chip
+      + '" stroke="' + col + '" stroke-width="1"/>'
+      + '<text class="dnotetext" x="' + note.cx + '" y="'
+      + (note.y + DNOTE_PAD + DNOTE_FS - 1) + '" fill="' + pal.chipText
+      + '" font-size="' + DNOTE_FS + '"'
       + ' font-family="system-ui,-apple-system,Segoe UI,Roboto,sans-serif"'
-      + ' text-anchor="middle">' + dEsc(e.label) + '</text>';
+      + ' text-anchor="middle">'
+      + note.lines.map((l, i) => '<tspan x="' + note.cx + '"'
+          + (i ? ' dy="' + DNOTE_LH + '"' : '') + '>' + dEsc(l) + '</tspan>').join('')
+      + '</text>';
   }
   /* THREE HANDLES, so a connector can be rearranged after it is drawn: a
    * square at each end to move that end somewhere else, and a round one in
@@ -1375,6 +1473,10 @@ function dBounds(pad) {
 function dRender() {
   const host = $('#diag-canvas');
   if (!host) return;
+  /* Anything that repaints the canvas has moved the drawing under the note
+   * editor, so the editor stops being over the connection it belongs to. Keep
+   * what was typed rather than discarding it; dCloseNote guards the re-entry. */
+  dCloseNote(true);
   /* dPan is the WORLD point at the viewport's top-left, so panning is just
    * moving the viewBox. Screen coordinates are converted back with the SVG's
    * own matrix (dPoint) rather than arithmetic on this, because
@@ -1382,17 +1484,26 @@ function dRender() {
   const vb = [dPan.x, dPan.y, DW / dZoom, DH / dZoom].join(' ');
   host.innerHTML = '<svg id="diag-svg" viewBox="' + vb + '" preserveAspectRatio="xMidYMid meet"'
     + ' style="background:' + dPal().paper + '">' + dSvgMarkup(false) + '</svg>';
+  dBarForSelection();
   dHint();
 }
 
 function dHint() {
   const st = $('#diag-hint');
   if (!st) return;
+  /* While the editor is open the canvas shortcuts do not apply, so say what
+   * does: Enter is a newline in a note, which is not what it is anywhere else
+   * on this canvas. */
+  if (document.getElementById('diag-note-edit')) {
+    st.textContent = 'Writing a note · Enter adds a line · '
+      + 'Ctrl+Enter saves · Esc cancels';
+    return;
+  }
   st.textContent = dConnectFrom
     ? 'Now click the shape to connect it to. Esc cancels.'
     : (dSel && dSel.kind === 'edge'
         ? 'Drag an end square to move it · the round one moves the line · '
-          + 'Enter labels · Delete removes'
+          + 'Note writes on it · Delete removes'
         : (dSel ? 'Enter renames · Delete removes · drag the corner to resize'
                 : (dDoc.shapes.length
                     ? 'Drag from the edge of a shape to another to join them.'
@@ -1452,7 +1563,19 @@ function dPaintSelection() {
       h.setAttribute('pointer-events', shown ? 'all' : 'none');
     });
   });
+  dBarForSelection();
   dHint();
+}
+
+/* Note is the only control on that bar driven by WHAT IS SELECTED rather than
+ * by whether the diagram can be written to at all: a note belongs to a
+ * connection, so until one is picked there is nothing for it to write on.
+ * Called from both repaint paths -- dRender rebuilds the canvas without going
+ * through dPaintSelection, so setting it in one place leaves it stale in the
+ * other. */
+function dBarForSelection() {
+  const nb = $('#diag-note-btn');
+  if (nb) nb.disabled = !(dCanWrite && dSel && dSel.kind === 'edge');
 }
 
 function dSelect(kind, id) {
@@ -1755,15 +1878,88 @@ function dAdd(kind) {
 
 function dRenameSelected() {
   if (!dSel || !dCanWrite) return;
-  const it = dSel.kind === 'shape' ? dShape(dSel.id)
-    : dDoc.edges.find(e => e.id === dSel.id);
+  /* A CONNECTION GETS A NOTE, not a one-line name. prompt() holds one line,
+   * so the only thing you could say about a link was "uplink" -- not what it
+   * carries, which bridge it crosses, or when it was cut over. */
+  if (dSel.kind === 'edge') { dEditNote(dSel.id); return; }
+  const it = dShape(dSel.id);
   if (!it) return;
-  const next = prompt(dSel.kind === 'shape' ? 'Label for this shape'
-                                            : 'Label for this connection', it.label || '');
+  const next = prompt('Label for this shape', it.label || '');
   if (next === null) return;
   it.label = next.trim();
   dMark(true);
   dRender();
+}
+
+/* THE NOTE IS EDITED WHERE IT IS: a textarea laid over the canvas, at the
+ * block's own position, so the thing being typed into is the thing on the
+ * drawing. Enter is a newline here, which is the whole point, so Ctrl/Cmd+Enter
+ * and clicking away both commit, and Esc drops the edit. */
+function dEditNote(id) {
+  dCloseNote(true);                 // another one open: keep what was typed
+  const e = dDoc.edges.find(x => x.id === id);
+  const diag = $('#diag'), host = $('#diag-canvas'), svg = $('#diag-svg');
+  if (!e || !diag || !host || !svg) return;
+  const g = dEdgeGeom(e);
+  if (!g) return;
+  const box = dNoteBox(e, g);
+  /* An empty note has no block to sit on, so the editor opens where the block
+   * is about to appear rather than somewhere arbitrary. */
+  dSelect('edge', id);              // committing a previous note moved it
+  const at = box ? { x: box.cx, y: box.cy } : { x: g.mid.x, y: g.mid.y - 26 };
+  const m = svg.getScreenCTM();
+  const pt = svg.createSVGPoint(); pt.x = at.x; pt.y = at.y;
+  const scr = m ? pt.matrixTransform(m) : svg.getBoundingClientRect();
+  const r = diag.getBoundingClientRect();
+  const ta = document.createElement('textarea');
+  ta.id = 'diag-note-edit';
+  ta.value = e.label || '';
+  ta.rows = Math.max(2, Math.min(10, ta.value.split('\n').length + 1));
+  ta.dataset.edge = id;
+  ta.setAttribute('aria-label', 'Note on this connection');
+  /* Clamped to the panel: a connection near the right-hand edge must not open
+   * its editor off the side of it. */
+  ta.style.left = Math.round(Math.max(4, Math.min(r.width - 206, scr.x - r.left - 95))) + 'px';
+  ta.style.top = Math.round(Math.max(4, Math.min(r.height - 76, scr.y - r.top - 26))) + 'px';
+  diag.appendChild(ta);
+  ta.focus(); ta.select();
+  ta.addEventListener('keydown', ev => {
+    ev.stopPropagation();           // dKey must not see Delete or Escape here
+    if (ev.key === 'Escape') { ev.preventDefault(); dCloseNote(false); }
+    else if (ev.key === 'Enter' && (ev.ctrlKey || ev.metaKey)) {
+      ev.preventDefault(); dCloseNote(true);
+    }
+  });
+  ta.addEventListener('blur', () => dCloseNote(true));
+  dHint();
+}
+
+/* Commit or drop, then take the editor off the page. Re-entrant: committing
+ * repaints, the repaint closes the editor again, and without the flag that is
+ * an endless loop. */
+let dNoteClosing = false;
+function dCloseNote(commit) {
+  if (dNoteClosing) return;
+  const ta = document.getElementById('diag-note-edit');
+  if (!ta) return;
+  dNoteClosing = true;
+  try {
+    const id = ta.dataset.edge, next = ta.value;
+    ta.remove();
+    if (!commit) { dHint(); return; }
+    const e = dDoc.edges.find(x => x.id === id);
+    if (!e) return;
+    /* Trailing blank lines are an artefact of typing, not content. Leading
+     * ones are left alone -- somebody may want the block to hang lower. */
+    const clean = String(next).replace(/\s+$/, '');
+    if (clean === (e.label || '')) { dHint(); return; }
+    e.label = clean;
+    dMark(true);
+    dRender();
+    dSelect('edge', id);
+  } finally {
+    dNoteClosing = false;
+  }
 }
 
 function dDeleteSelected() {
@@ -2244,6 +2440,9 @@ function dWire() {
   $('#diag-new').onclick = dNew;
   $('#diag-save').onclick = dSave;
   $('#diag-rename').onclick = dRenameDiagram;
+  $('#diag-note-btn').onclick = () => {
+    if (dSel && dSel.kind === 'edge') dEditNote(dSel.id);
+  };
   $('#diag-delete').onclick = dDelete;
   $('#diag-fit').onclick = dFit;
   $('#diag-in').onclick = () => dZoomBy(1.25);
@@ -2516,6 +2715,8 @@ def page(user: str, role: str) -> str:
         "<select id=diag-pick title='Which diagram'></select>"
         "<button id=diag-new>New</button>"
         "<button id=diag-rename>Rename</button>"
+        "<button id=diag-note-btn disabled title='Write a note on the selected "
+        "connection \u2014 click a line first'>Note</button>"
         "<button id=diag-save disabled>Saved</button>"
         "<button id=diag-delete class=danger>Delete</button>"
         "<span class=seg>"
