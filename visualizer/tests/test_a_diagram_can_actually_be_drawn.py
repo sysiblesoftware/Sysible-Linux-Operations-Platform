@@ -849,6 +849,116 @@ def _clearnote(pg):
     pg.evaluate("() => { dDoc.edges[0].label = ''; dSelect(null); dRender(); }")
 
 
+# ---- Save must never sit there doing nothing -------------------------------
+#
+# REPORTED: "the save function doesn't seem to be working". No error, no
+# message, nothing -- the button read "Save *" and pressing it changed nothing
+# at all. With no diagram open every drawing tool is still live, so a whole
+# estate can be laid out on a canvas that was never going to be storable, and
+# `if (!dCur) return` threw the press away in silence.
+
+def _nothing_open(pg):
+    """The state before a diagram is picked, reached the way the app reaches
+    it: dOpen(null) is what runs when the picker has no selection.
+
+    Returns a snapshot for _restore. The `wired` fixture below is module-scoped
+    and keeps its scene in memory rather than in the store, so a test that
+    empties the canvas leaves every test after it drawing on a blank page --
+    the coupling these tests exist to be free of, not to add."""
+    snap = pg.evaluate("() => JSON.stringify({cur: dCur, doc: dDoc})")
+    pg.evaluate("async () => { await dOpen(null); }")
+    pg.wait_for_function("() => dCur === null && dDoc.shapes.length === 0")
+    return snap
+
+
+def _restore(pg, snap):
+    pg.evaluate("""(s) => {
+      const o = JSON.parse(s);
+      dCur = o.cur; dDoc = o.doc; dSel = null; dMark(false); dRender();
+    }""", snap)
+
+
+def test_pressing_save_with_nothing_open_stores_the_drawing(page):
+    """The reported bug. Draw, press Save, and the work is in the store -- not
+    thrown away, and not left on a canvas with no way off it."""
+    pg, errors, _ = page
+    _open_diagrams(pg)
+    snap = _nothing_open(pg)
+    try:
+        pg.click("#diag-add")
+        pg.wait_for_function("() => dDoc.shapes.length === 1")
+        assert pg.eval_on_selector("#diag-save", "b => b.disabled") is False
+        pg.once("dialog", lambda d: d.accept("Rescued drawing"))
+        pg.click("#diag-save")
+        pg.wait_for_function("() => dCur && dCur.name === 'Rescued drawing'",
+                             timeout=8000)
+        # Off this page and back, so it is the STORE answering, not the canvas.
+        shapes = pg.evaluate("""async () => {
+          const id = dCur.id;
+          await dOpen(null);
+          await dOpen(id);
+          return dDoc.shapes.length;
+        }""")
+        assert shapes == 1, "the drawing was not stored"
+        assert not errors, errors
+    finally:
+        _restore(pg, snap)
+
+
+def test_save_says_something_even_when_there_is_nothing_to_save(page):
+    """The rule the bug broke: this button never does nothing. An empty canvas
+    with nothing open must not quietly create an empty diagram either."""
+    pg, errors, _ = page
+    _open_diagrams(pg)
+    snap = _nothing_open(pg)
+    try:
+        # THE STATE ON ARRIVAL, reached the app's way. Whether Save is clickable
+        # is decided in two places that disagree: dMark() goes by whether the
+        # drawing is dirty, and the bar sync inside dLoadList() goes by write
+        # permission alone. So it is live the moment the view opens, over an
+        # empty canvas with nothing selected -- which is exactly the press this
+        # test is about, and is not reachable by leaving dMark(false) standing.
+        pg.evaluate("async () => { await dLoadList(); }")
+        pg.wait_for_function("() => !document.querySelector('#diag-save').disabled")
+        before = pg.evaluate("() => dList.length")
+        # Clear the strip first. dNote replaces its contents, so a message left
+        # by an earlier test satisfies "a message appeared" the instant we look
+        # and this reads THAT one -- green when run alone, wrong in the file.
+        pg.evaluate("() => { const m = document.querySelector('#msgs');"
+                    " if (m) m.innerHTML = ''; }")
+        pg.click("#diag-save")
+        pg.wait_for_function(
+            "() => document.querySelectorAll('#msgs .msg').length > 0", timeout=5000)
+        said = pg.evaluate("() => document.querySelector('#msgs .msg').textContent")
+        assert "nothing on the canvas" in said, said
+        assert pg.evaluate("() => dList.length") == before, (
+            "it made an empty diagram instead of saying there was nothing to save")
+        assert not errors, errors
+    finally:
+        _restore(pg, snap)
+
+
+def test_declining_to_name_it_keeps_the_drawing_on_the_canvas(page):
+    """Dismissing the name prompt is a change of mind, not a reason to lose an
+    afternoon's work."""
+    pg, errors, _ = page
+    _open_diagrams(pg)
+    snap = _nothing_open(pg)
+    try:
+        pg.click("#diag-add")
+        pg.wait_for_function("() => dDoc.shapes.length === 1")
+        before = pg.evaluate("() => dList.length")
+        pg.once("dialog", lambda d: d.dismiss())
+        pg.click("#diag-save")
+        pg.wait_for_timeout(500)
+        assert pg.evaluate("() => dDoc.shapes.length") == 1, "the drawing was lost"
+        assert pg.evaluate("() => document.querySelectorAll('.dshape').length") == 1
+        assert pg.evaluate("() => dList.length") == before, "it saved anyway"
+        assert not errors, errors
+    finally:
+        _restore(pg, snap)
+
+
 def test_a_note_keeps_every_line_the_operator_typed(wired):
     """Three facts about a link are three lines, and all three are on the
     canvas. Collapsing them to one is what the old prompt() did."""

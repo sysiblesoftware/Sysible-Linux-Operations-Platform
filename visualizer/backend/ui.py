@@ -2115,7 +2115,26 @@ async function dOpen(id) {
 }
 
 async function dSave() {
-  if (!dCur || !dCanWrite) return;
+  /* NEVER LEAVE THIS FUNCTION WITHOUT SAYING SOMETHING.
+   *
+   * A Save button that reads "Save *", is enabled, and does nothing at all
+   * when pressed is the worst thing this editor can do, and it did exactly
+   * that. With no diagram open -- which is the state you land in before
+   * picking one, and the state dOpen(null) puts you back in -- every drawing
+   * tool stays live: you can place shapes, join them, write notes on the
+   * connections, and watch the button light up. Then `if (!dCur) return` threw
+   * the press away in silence. No message, no request, no change. A whole
+   * estate could be laid out on a canvas that was never going to be storable.
+   *
+   * Reported as "the save function doesn't seem to be working", which is
+   * precisely what it looked like from the outside. */
+  if (!dCanWrite) {
+    dNote('You can look at these and export them, but not change them. '
+          + 'Changing one needs an operator grant on Visualizer, in SLOP '
+          + 'Administration \u2192 Access.', 'err');
+    return;
+  }
+  if (!dCur) { await dSaveAsNew(); return; }
   dDoc.view = { zoom: dZoom, panX: dPan.x, panY: dPan.y };
   try {
     const d = await dSend('PUT', '/api/diagrams/' + dCur.id,
@@ -2130,6 +2149,32 @@ async function dSave() {
     dNote(e.status === 409
       ? e.message + ' Your drawing is still on screen — export it before reloading if you need it.'
       : 'Could not save: ' + e.message, 'err');
+  }
+}
+
+/* Something drawn and nothing open: the drawing BECOMES a diagram. Telling
+ * the operator to press New instead would be worse than useless -- New opens
+ * an empty diagram over the top, so the advice would destroy the very work it
+ * was given to rescue. The only honest thing Save can do here is save. */
+async function dSaveAsNew() {
+  if (!dDoc.shapes.length && !dDoc.edges.length) {
+    dNote('There is nothing on the canvas to save yet. Add a shape, or pick a '
+          + 'diagram from the list to open one.', 'note');
+    return;
+  }
+  const name = prompt('Name for this diagram', 'Architecture');
+  if (name === null) return;          // they chose not to; the drawing stays put
+  dDoc.view = { zoom: dZoom, panX: dPan.x, panY: dPan.y };
+  try {
+    const d = await dSend('POST', '/api/diagrams', { name: name, doc: dDoc });
+    dCur = d.diagram;
+    /* The list first, then dMark: dLoadList re-syncs the bar and would
+     * otherwise leave Save reading "Save *" over work that is already stored. */
+    await dLoadList(dCur.id);
+    dMark(false);
+    dNote('Saved as \u201c' + dCur.name + '\u201d.', 'note');
+  } catch (e) {
+    dNote('Could not save: ' + e.message, 'err');
   }
 }
 
