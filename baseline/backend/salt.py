@@ -188,7 +188,21 @@ def parse_return(text: str) -> dict:
     out = {"ok": False, "states": [], "changed": 0, "failed": 0, "error": None}
     raw = (text or "").strip()
     if not raw:
-        out["error"] = "salt-call produced no output"
+        # Still possible -- salt-call really can be silent -- but say what that
+        # means rather than naming the program, because the commonest way to
+        # arrive here was never salt's fault at all.
+        out["error"] = ("nothing came back from the host: the command produced "
+                        "no output on either stream")
+        return out
+
+    # THE CONTROLLER COULD NOT RUN IT. It dispatches the command and, when the
+    # agent never answered or the channel refused, it has the only copy of the
+    # reason -- empty streams and an error beside them. It passes that reason
+    # in-band rather than letting an empty string be read as a silent salt-call:
+    # "could not run / salt-call produced no output" sent an operator to look at
+    # Salt on nine hosts, when the agent had not run anything on any of them.
+    if raw.startswith("[controller]"):
+        out["error"] = raw[len("[controller]"):].strip() or "the controller could not run it"
         return out
 
     # BEFORE the JSON hunt. This is not a malformed return, it is a host that
