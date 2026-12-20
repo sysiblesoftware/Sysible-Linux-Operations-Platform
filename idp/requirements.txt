@@ -3,3 +3,9 @@
 fastapi==0.115.6
 uvicorn[standard]==0.34.0
 python-multipart==0.0.20
+# The ONE exception to stdlib-only, and only for drawing. TOTP itself is in
+# idp/totp.py against the RFC's own test vectors; segno turns the enrolment URI
+# into a QR. Writing a QR encoder by hand means Reed-Solomon, and with no
+# decoder to check the output against, an unscannable symbol would look exactly
+# like a working one. Pure Python, no C extension, seven modules.
+segno==1.6.6

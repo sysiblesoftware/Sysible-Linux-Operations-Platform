@@ -64,6 +64,15 @@ PAYLOADS = {
     ("POST", "/logout"): {},
     ("POST", "/account/password"): {"current": ADMIN_PW, "new1": "PWNEDpassword1",
                                     "new2": "PWNEDpassword1"},
+    # The second factor. A forged request here would be worth having: turning
+    # it ON for somebody with a secret the attacker holds, or OFF so the
+    # account is back to one password. Both payloads are the real shape -- an
+    # enable needs a secret AND a code, a disable needs the password.
+    ("POST", "/login/mfa"): {"code": "000000", "mode": ""},
+    ("POST", "/account/mfa/enable"): {"secret": "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
+                                      "code": "000000"},
+    ("POST", "/account/mfa/disable"): {"password": ADMIN_PW},
+    ("POST", "/account/mfa/recovery"): {},
     # NOTE: the role must be one of ROLES ("superuser", "operator", "auditor").
     # An invalid role is refused by validation BEFORE the guard runs, which
     # silently masked a neutered _admin_guard when this said "admin".

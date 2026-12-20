@@ -46,6 +46,7 @@ from fastapi import FastAPI, Form, Request, Response
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 
 import tlsconfig
+import totp
 import updates
 
 # ---------------------------------------------------------------------------
@@ -65,6 +66,9 @@ COOKIE = "sysible_sso"
 # JS-free flow (the server echoes it into a hidden field); a state-changing POST
 # must return the same value in that field.
 CSRF_COOKIE = "sysible_csrf"
+# The ticket a password buys when the account has a second factor. Short-lived,
+# role-less, and never accepted as a session.
+MFA_COOKIE = "sysible_mfa"
 
 # Secure cookie by default (the gateway always terminates TLS). A deliberate
 # plain-HTTP dev run opts out so the cookie rides http:// during local testing.
@@ -200,6 +204,38 @@ def _init_db() -> None:
         # Administering SLOP itself (creating organizations, granting roles) is
         # deliberately NOT the same thing as being an administrator of every app.
         _add_column(c, "users", "platform_admin", "INTEGER NOT NULL DEFAULT 0")
+        # ---- second factor ----------------------------------------------
+        # The secret is the credential: anyone holding it can mint codes for
+        # ever. It is stored because TOTP is symmetric and there is nowhere
+        # else to put it, which is the argument for keeping the IdP's volume as
+        # guarded as the password hashes already in this table.
+        _add_column(c, "users", "totp_secret", "TEXT NOT NULL DEFAULT ''")
+        _add_column(c, "users", "totp_enrolled_at", "INTEGER NOT NULL DEFAULT 0")
+        # Recovery codes are HASHED, like passwords and session tokens. They are
+        # shown once at enrolment and never again -- a list that can be re-read
+        # from the console is a second password, not a recovery path.
+        c.execute(
+            """CREATE TABLE IF NOT EXISTS recovery_codes (
+                   username   TEXT NOT NULL,
+                   code_hash  TEXT NOT NULL,
+                   created_at INTEGER NOT NULL,
+                   used_at    INTEGER NOT NULL DEFAULT 0,
+                   PRIMARY KEY (username, code_hash)
+               )"""
+        )
+        # A password that has been accepted but not yet seconded. NOT a session:
+        # it carries no role, /auth/verify will not look at it, and it dies in
+        # five minutes. Separate table so there is no possibility of one being
+        # mistaken for the other.
+        c.execute(
+            """CREATE TABLE IF NOT EXISTS mfa_pending (
+                   token_hash TEXT PRIMARY KEY,
+                   username   TEXT NOT NULL,
+                   next_url   TEXT NOT NULL DEFAULT '/',
+                   created_at INTEGER NOT NULL,
+                   expires_at INTEGER NOT NULL
+               )"""
+        )
 
 
 def _add_column(c: sqlite3.Connection, table: str, column: str, decl: str) -> None:
@@ -676,6 +712,152 @@ def _sha(s: str) -> str:
     return hashlib.sha256(s.encode("utf-8")).hexdigest()
 
 
+# ------------------------------------------------------- the second factor --
+#
+# A password is one secret, and the whole of SLOP is behind it: Controller,
+# Engineering Platform, Connect, Flashback, Baseline, the Visualizer. TOTP adds
+# a second that lives on a device the password does not reach.
+#
+# idp/totp.py is the arithmetic, checked against RFC 4226 and RFC 6238's own
+# tables. Everything here is the plumbing around it.
+MFA_PENDING_TTL = 300        # seconds a half-finished sign-in stays usable
+RECOVERY_CODES = 10
+_RECOVERY_ALPHABET = "abcdefghjkmnpqrstuvwxyz23456789"   # no l/1, no o/0
+
+
+def _mfa_enrolled(user) -> bool:
+    return bool(user and (user["totp_secret"] or ""))
+
+
+def mfa_policy() -> str:
+    """Who has to have a second factor: 'off', 'admins' or 'all'.
+
+    Stored, not an environment variable, so it can be changed from the console
+    without a restart -- and so the answer is the same for every worker."""
+    v = (_setting("mfa_required", "off") or "off").strip().lower()
+    return v if v in ("off", "admins", "all") else "off"
+
+
+def _mfa_required_for(user) -> bool:
+    if not user:
+        return False
+    policy = mfa_policy()
+    if policy == "all":
+        return True
+    if policy == "admins":
+        return bool(user["platform_admin"]) or (user["role"] or "") == "superuser"
+    return False
+
+
+def _set_totp(username: str, secret: str) -> None:
+    with _db() as c:
+        c.execute("UPDATE users SET totp_secret=?, totp_enrolled_at=?, updated_at=? "
+                  "WHERE username=?",
+                  (secret, int(time.time()), int(time.time()), username))
+
+
+def _clear_totp(username: str) -> None:
+    """Turning it off takes the recovery codes with it. Leaving them behind
+    would keep a set of one-time passwords alive for an account that no longer
+    has a second factor at all."""
+    with _db() as c:
+        c.execute("UPDATE users SET totp_secret='', totp_enrolled_at=0, updated_at=? "
+                  "WHERE username=?", (int(time.time()), username))
+        c.execute("DELETE FROM recovery_codes WHERE username=?", (username,))
+
+
+def _new_recovery_codes(username: str) -> list:
+    """Ten fresh codes, REPLACING any that existed. Returned in the clear once,
+    for the operator to write down, and stored only as hashes."""
+    codes = []
+    for _ in range(RECOVERY_CODES):
+        raw = "".join(secrets.choice(_RECOVERY_ALPHABET) for _ in range(10))
+        codes.append(raw[:5] + "-" + raw[5:])
+    now = int(time.time())
+    with _db() as c:
+        c.execute("DELETE FROM recovery_codes WHERE username=?", (username,))
+        c.executemany(
+            "INSERT INTO recovery_codes(username, code_hash, created_at) VALUES(?,?,?)",
+            [(username, _sha(_norm_recovery(x)), now) for x in codes])
+    return codes
+
+
+def _norm_recovery(code: str) -> str:
+    """Typed back in from paper: case and separators are noise."""
+    return re.sub(r"[^a-z0-9]", "", (code or "").strip().lower())
+
+
+def _use_recovery_code(username: str, code: str) -> bool:
+    """Spend one. SINGLE USE -- marked spent in the same statement that checks
+    it, so two requests racing with the same code cannot both win."""
+    norm = _norm_recovery(code)
+    if not norm:
+        return False
+    now = int(time.time())
+    with _db() as c:
+        cur = c.execute(
+            "UPDATE recovery_codes SET used_at=? "
+            " WHERE username=? AND code_hash=? AND used_at=0",
+            (now, username, _sha(norm)))
+        return cur.rowcount == 1
+
+
+def recovery_codes_left(username: str) -> int:
+    with _db() as c:
+        r = c.execute("SELECT COUNT(*) n FROM recovery_codes "
+                      " WHERE username=? AND used_at=0", (username,)).fetchone()
+    return int(r["n"]) if r else 0
+
+
+def _new_pending_mfa(username: str, next_url: str) -> str:
+    """A password accepted but not yet seconded. This is NOT a session: it has
+    no role on it, /auth/verify never looks at this table, and it expires in
+    five minutes."""
+    token = secrets.token_urlsafe(32)
+    now = int(time.time())
+    with _db() as c:
+        c.execute("DELETE FROM mfa_pending WHERE expires_at < ? OR username = ?",
+                  (now, username))
+        c.execute("INSERT INTO mfa_pending(token_hash, username, next_url, "
+                  "created_at, expires_at) VALUES(?,?,?,?,?)",
+                  (_sha(token), username, next_url, now, now + MFA_PENDING_TTL))
+    return token
+
+
+def _resolve_pending_mfa(token: str | None):
+    if not token:
+        return None
+    with _db() as c:
+        row = c.execute("SELECT * FROM mfa_pending WHERE token_hash=?",
+                        (_sha(token),)).fetchone()
+        if not row:
+            return None
+        if row["expires_at"] < int(time.time()):
+            c.execute("DELETE FROM mfa_pending WHERE token_hash=?", (_sha(token),))
+            return None
+        return row
+
+
+def _drop_pending_mfa(token: str | None) -> None:
+    if token:
+        with _db() as c:
+            c.execute("DELETE FROM mfa_pending WHERE token_hash=?", (_sha(token),))
+
+
+def _qr_svg(uri: str) -> str:
+    """The enrolment URI as an inline SVG. Inline because it is a secret: a QR
+    served from its own URL is a secret with a URL, cacheable by anything in
+    between. If segno is somehow absent the page still works -- the secret is
+    printed for typing in by hand regardless."""
+    try:
+        import segno
+        return segno.make(uri, error="m").svg_inline(scale=5, dark="#0d1117",
+                                                     light="#ffffff")
+    except Exception:
+        return ""
+
+
+
 # ---------------------------------------------------------------------------
 # First-run bootstrap: guarantee exactly one way in on a fresh install.
 # ---------------------------------------------------------------------------
@@ -822,6 +1004,26 @@ def _set_session_cookie(resp: Response, token: str) -> None:
 
 def _clear_session_cookie(resp: Response) -> None:
     resp.delete_cookie(COOKIE, domain=_cookie_domain(), path="/")
+
+
+# A DIFFERENT COOKIE from the session one, deliberately. Giving the half-done
+# sign-in the session cookie's name would mean every place that reads a session
+# had to learn the difference between "signed in" and "typed a password", and
+# one of them would eventually forget.
+def _set_mfa_cookie(resp: Response, token: str) -> None:
+    resp.set_cookie(
+        MFA_COOKIE, token,
+        max_age=MFA_PENDING_TTL,
+        httponly=True,
+        secure=not _ALLOW_INSECURE,
+        samesite="lax",
+        domain=_cookie_domain(),
+        path="/",
+    )
+
+
+def _clear_mfa_cookie(resp: Response) -> None:
+    resp.delete_cookie(MFA_COOKIE, domain=_cookie_domain(), path="/")
 
 
 def _csrf_token(request: Request) -> str:
@@ -2029,9 +2231,23 @@ def login_post(
         return _csrf_html(_login_form(nxt, "Invalid username or password.", tok), tok, 401)
     _clear_fails(ip, uname)
     _clear_initial_password()
+    # THE PASSWORD ALONE DOES NOT MAKE A SESSION when the account has a second
+    # factor. It buys a five-minute ticket whose only privilege is the right to
+    # present a code.
+    if _mfa_enrolled(user):
+        pending = _new_pending_mfa(user["username"], nxt)
+        resp = RedirectResponse("/login/mfa", status_code=302)
+        _set_mfa_cookie(resp, pending)
+        _set_csrf_cookie(resp, tok)
+        return resp
     token = _new_session(user["username"], user["role"])
     # A forced password change (fresh account / admin reset) routes to /account first.
     dest = "/account?first=1" if user["must_change"] else nxt
+    # ENFORCEMENT NEVER LOCKS ANYONE OUT. Turning the policy on for people who
+    # have not enrolled yet sends them to enrol -- it does not refuse the
+    # sign-in and leave an estate with nobody able to reach it.
+    if not user["must_change"] and _mfa_required_for(user):
+        dest = "/account/mfa?required=1"
     resp = RedirectResponse(dest, status_code=302)
     _set_session_cookie(resp, token)
     _set_csrf_cookie(resp, tok)
@@ -2088,6 +2304,235 @@ def _account_page(sess: sqlite3.Row, first: bool, msg: str = "", kind: str = "er
         "<button class=sec type=submit>Sign out</button></form>"
     )
     return _page("Account · SLOP", body)
+
+
+# ----------------------------------------------- second factor: signing in --
+
+def _mfa_form(msg: str = "", csrf: str = "", recovery: bool = False) -> str:
+    if recovery:
+        inner = (
+            "<label>Recovery code</label>"
+            "<input name=code autocomplete=one-time-code autofocus required "
+            "placeholder='abcde-fghij' inputmode=text>"
+            "<p class=sub>Each code works once. Dashes and capitals do not matter.</p>"
+            "<input type=hidden name=mode value=recovery>"
+            "<button type=submit>Sign in</button></form>"
+            "<p class=sub><a href='/login/mfa'>Use a code from your "
+            "authenticator instead</a></p>")
+    else:
+        inner = (
+            "<label>Authentication code</label>"
+            # inputmode=numeric so a phone shows a number pad, and
+            # one-time-code so the OS offers the code it just saw.
+            "<input name=code autocomplete=one-time-code autofocus required "
+            "inputmode=numeric pattern='[0-9]*' maxlength=6 placeholder='000000'>"
+            "<p class=sub>From your authenticator app.</p>"
+            "<button type=submit>Sign in</button></form>"
+            "<p class=sub><a href='/login/mfa?recovery=1'>Lost your phone? Use a "
+            "recovery code</a></p>")
+    body = ("<h1>One more step</h1>"
+            "<p class=sub>This account has a second factor.</p>"
+            f"{_msg(msg)}"
+            "<form method=post action='/login/mfa'>"
+            f"{_hidden_csrf(csrf)}" + inner)
+    return _page("Verify \u00b7 SLOP", body)
+
+
+@app.get("/login/mfa", response_class=HTMLResponse)
+def login_mfa_get(request: Request, recovery: int = 0):
+    if not _resolve_pending_mfa(request.cookies.get(MFA_COOKIE)):
+        # Expired, or somebody arrived here without a password. Either way the
+        # answer is the same and says nothing about which.
+        return RedirectResponse("/login", status_code=302)
+    tok = _csrf_token(request)
+    return _csrf_html(_mfa_form("", tok, recovery=bool(recovery)), tok)
+
+
+@app.post("/login/mfa")
+def login_mfa_post(request: Request, code: str = Form(""), mode: str = Form(""),
+                   csrf: str = Form("")):
+    tok = _csrf_token(request)
+    recovery = mode == "recovery"
+    if not _origin_ok(request):
+        return _csrf_html(_mfa_form("Request blocked (bad origin).", tok, recovery), tok, 403)
+    if not _csrf_ok(request, csrf):
+        return _csrf_html(_mfa_form("Request blocked (bad or missing token).", tok, recovery), tok, 403)
+    pending_token = request.cookies.get(MFA_COOKIE)
+    pending = _resolve_pending_mfa(pending_token)
+    if not pending:
+        return RedirectResponse("/login", status_code=302)
+    uname = pending["username"]
+    ip = _client_ip(request)
+    # THROTTLED LIKE A PASSWORD. Six digits is a million guesses, and without
+    # this the second factor would be the weakest part of the sign-in rather
+    # than the strongest.
+    wait = _throttled(ip, uname)
+    if wait:
+        return _csrf_html(
+            _mfa_form(f"Too many attempts. Try again in {max(wait, 1)}s.", tok, recovery),
+            tok, 429)
+    user = _get_user(uname)
+    if not user:
+        _drop_pending_mfa(pending_token)
+        return RedirectResponse("/login", status_code=302)
+    if recovery:
+        ok = _use_recovery_code(uname, code)
+    else:
+        ok = totp.verify(user["totp_secret"], code)
+    if not ok:
+        _record_fail(ip, uname)
+        return _csrf_html(_mfa_form("That code is not right.", tok, recovery), tok, 401)
+    _clear_fails(ip, uname)
+    # SPENT. The ticket is one sign-in, not five minutes of them.
+    _drop_pending_mfa(pending_token)
+    session = _new_session(user["username"], user["role"])
+    dest = "/account?first=1" if user["must_change"] else _safe_next(pending["next_url"])
+    resp = RedirectResponse(dest, status_code=302)
+    _set_session_cookie(resp, session)
+    _clear_mfa_cookie(resp)
+    _set_csrf_cookie(resp, tok)
+    return resp
+
+
+# ------------------------------------------------ second factor: enrolling --
+
+def _mfa_page(user, csrf: str, msg: str = "", secret: str = "",
+              codes: list = None, required: bool = False) -> str:
+    name = user["username"]
+    if codes:
+        # SHOWN ONCE. They are hashed at rest, so this page is the only time
+        # they exist in readable form -- say so where it cannot be missed.
+        items = "".join(f"<li><code>{escape(c)}</code></li>" for c in codes)
+        body = ("<h1>Recovery codes</h1>"
+                "<p class=sub>Write these down now. Each works once, and this is "
+                "the only time they can be shown \u2014 they are stored hashed, so "
+                "nobody, including an administrator, can read them back.</p>"
+                f"<ul class=codes>{items}</ul>"
+                "<p class=sub>Lost your phone and your codes? An administrator can "
+                "turn the second factor off for your account.</p>"
+                "<p><a class=btn href='/account'>Done</a></p>")
+        return _page("Recovery codes \u00b7 SLOP", body)
+    if _mfa_enrolled(user):
+        left = recovery_codes_left(name)
+        body = ("<h1>Two-step sign-in</h1>"
+                f"{_msg(msg)}"
+                "<p class=sub>On for this account. You are asked for a code from "
+                "your authenticator after your password.</p>"
+                f"<p class=sub>{left} unused recovery code"
+                f"{'' if left == 1 else 's'} left.</p>"
+                "<form method=post action='/account/mfa/recovery'>"
+                f"{_hidden_csrf(csrf)}"
+                "<button type=submit>Generate new recovery codes</button></form>"
+                "<form method=post action='/account/mfa/disable'>"
+                f"{_hidden_csrf(csrf)}"
+                "<label>Confirm your password to turn it off</label>"
+                "<input type=password name=password autocomplete=current-password required>"
+                "<button class=danger type=submit>Turn off two-step sign-in</button></form>")
+        return _page("Two-step sign-in \u00b7 SLOP", body)
+    uri = totp.provisioning_uri(secret, name)
+    qr = _qr_svg(uri)
+    note = ("<p class=warn>Your administrator requires a second factor on this "
+            "account. Set it up to carry on.</p>" if required else "")
+    body = ("<h1>Set up two-step sign-in</h1>"
+            f"{note}{_msg(msg)}"
+            "<p class=sub>Scan this with an authenticator app \u2014 Google "
+            "Authenticator, 1Password, Aegis, whichever you use.</p>"
+            f"<div class=qr>{qr}</div>"
+            f"<p class=sub>On the phone you are reading this on, "
+            f"<a href='{escape(uri)}'>tap here</a> to open it directly. No camera "
+            f"and no app link? Type this in instead:</p>"
+            f"<p><code class=secret>{escape(totp.grouped(secret))}</code></p>"
+            "<form method=post action='/account/mfa/enable'>"
+            f"{_hidden_csrf(csrf)}"
+            f"<input type=hidden name=secret value='{escape(secret)}'>"
+            "<label>Enter the six-digit code it shows</label>"
+            "<input name=code autocomplete=one-time-code required inputmode=numeric "
+            "pattern='[0-9]*' maxlength=6 placeholder='000000'>"
+            "<button type=submit>Turn on two-step sign-in</button></form>")
+    return _page("Set up two-step sign-in \u00b7 SLOP", body)
+
+
+@app.get("/account/mfa", response_class=HTMLResponse)
+def account_mfa_get(request: Request, required: int = 0):
+    sess = _resolve_session(request.cookies.get(COOKIE))
+    if not sess:
+        return RedirectResponse("/login?next=/account/mfa", status_code=302)
+    user = _get_user(sess["username"])
+    if not user:
+        return RedirectResponse("/login", status_code=302)
+    tok = _csrf_token(request)
+    # A CANDIDATE secret, not an active one. Nothing is stored until a code
+    # proves the app actually has it -- otherwise a half-finished enrolment
+    # locks the account behind a secret nobody holds.
+    secret = "" if _mfa_enrolled(user) else totp.new_secret()
+    return _csrf_html(_mfa_page(user, tok, secret=secret, required=bool(required)), tok)
+
+
+@app.post("/account/mfa/enable")
+def account_mfa_enable(request: Request, secret: str = Form(""),
+                       code: str = Form(""), csrf: str = Form("")):
+    sess = _resolve_session(request.cookies.get(COOKIE))
+    if not sess:
+        return RedirectResponse("/login", status_code=302)
+    tok = _csrf_token(request)
+    user = _get_user(sess["username"])
+    if not _origin_ok(request) or not _csrf_ok(request, csrf):
+        return _csrf_html(_mfa_page(user, tok, "Request blocked.", secret), tok, 403)
+    if _mfa_enrolled(user):
+        return RedirectResponse("/account/mfa", status_code=302)
+    secret = re.sub(r"\s", "", secret or "")
+    if not secret or not totp.verify(secret, code):
+        return _csrf_html(
+            _mfa_page(user, tok, "That code is not right \u2014 nothing was turned on.",
+                      secret or totp.new_secret()), tok, 400)
+    _set_totp(user["username"], secret)
+    codes = _new_recovery_codes(user["username"])
+    # EVERY OTHER SESSION GOES. Adding a factor is a credential change, and a
+    # session opened before it would otherwise outlive the decision.
+    _drop_user_sessions(user["username"])
+    token = _new_session(user["username"], user["role"])
+    resp = _csrf_html(_mfa_page(user, tok, codes=codes), tok)
+    _set_session_cookie(resp, token)
+    return resp
+
+
+@app.post("/account/mfa/disable")
+def account_mfa_disable(request: Request, password: str = Form(""),
+                        csrf: str = Form("")):
+    sess = _resolve_session(request.cookies.get(COOKIE))
+    if not sess:
+        return RedirectResponse("/login", status_code=302)
+    tok = _csrf_token(request)
+    user = _get_user(sess["username"])
+    if not _origin_ok(request) or not _csrf_ok(request, csrf):
+        return _csrf_html(_mfa_page(user, tok, "Request blocked."), tok, 403)
+    # THE PASSWORD, AGAIN. Otherwise a borrowed open session can take the
+    # second factor off and the account is back to one secret.
+    if not _verify_password(password, user["pw_hash"]):
+        return _csrf_html(_mfa_page(user, tok, "That password is not right."), tok, 401)
+    if _mfa_required_for(user):
+        return _csrf_html(
+            _mfa_page(user, tok, "Your administrator requires a second factor on "
+                                 "this account, so it cannot be turned off."), tok, 403)
+    _clear_totp(user["username"])
+    return RedirectResponse("/account/mfa", status_code=302)
+
+
+@app.post("/account/mfa/recovery")
+def account_mfa_recovery(request: Request, csrf: str = Form("")):
+    sess = _resolve_session(request.cookies.get(COOKIE))
+    if not sess:
+        return RedirectResponse("/login", status_code=302)
+    tok = _csrf_token(request)
+    user = _get_user(sess["username"])
+    if not _origin_ok(request) or not _csrf_ok(request, csrf):
+        return _csrf_html(_mfa_page(user, tok, "Request blocked."), tok, 403)
+    if not _mfa_enrolled(user):
+        return RedirectResponse("/account/mfa", status_code=302)
+    # New codes REPLACE the old ones, so a list written down and lost stops
+    # working the moment a new one is printed.
+    codes = _new_recovery_codes(user["username"])
+    return _csrf_html(_mfa_page(user, tok, codes=codes), tok)
 
 
 @app.get("/account", response_class=HTMLResponse)
