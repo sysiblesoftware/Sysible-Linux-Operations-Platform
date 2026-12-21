@@ -45,6 +45,7 @@ from urllib.parse import quote, urlencode, urlsplit
 from fastapi import FastAPI, Form, Request, Response
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 
+import security
 import tlsconfig
 import totp
 import updates
@@ -223,6 +224,68 @@ def _init_db() -> None:
                    PRIMARY KEY (username, code_hash)
                )"""
         )
+        # ---- account lockout --------------------------------------------
+        # The in-memory throttle further down is a RATE LIMIT: it slows a burst,
+        # forgets everything on restart and is invisible to an administrator. A
+        # lock is a different control — persistent, per-account, and something
+        # that can be seen and lifted. -1 means "until an administrator lifts
+        # it", which is distinct from 0 (not locked) precisely because an
+        # indefinite lock is the setting that can leave nobody able to sign in.
+        _add_column(c, "users", "locked_until", "INTEGER NOT NULL DEFAULT 0")
+        _add_column(c, "users", "lock_reason", "TEXT NOT NULL DEFAULT ''")
+        # When the password was last set, for expiry. Seeded from updated_at for
+        # existing accounts rather than from now: a migration that pretended every
+        # password was fresh today would postpone the first rotation by its whole
+        # period, which is the one thing an expiry policy exists to prevent.
+        _add_column(c, "users", "pw_changed_at", "INTEGER NOT NULL DEFAULT 0")
+        c.execute("UPDATE users SET pw_changed_at = updated_at WHERE pw_changed_at = 0")
+        c.execute(
+            """CREATE TABLE IF NOT EXISTS login_failures (
+                   username   TEXT NOT NULL,
+                   at         INTEGER NOT NULL,
+                   ip         TEXT NOT NULL DEFAULT ''
+               )"""
+        )
+        c.execute("CREATE INDEX IF NOT EXISTS idx_login_failures ON login_failures (username, at)")
+        # ---- password history -------------------------------------------
+        # HASHES, with their scrypt parameters, exactly as users.pw_hash holds
+        # them: a history of recoverable passwords would be a worse thing to keep
+        # than no history at all.
+        c.execute(
+            """CREATE TABLE IF NOT EXISTS password_history (
+                   username   TEXT NOT NULL,
+                   pw_hash    TEXT NOT NULL,
+                   created_at INTEGER NOT NULL
+               )"""
+        )
+        c.execute("CREATE INDEX IF NOT EXISTS idx_pw_history ON password_history (username, created_at)")
+        # ---- sessions: whose, from where, and when last used --------------
+        # user_agent is the BROWSER'S OWN CLAIM and is labelled as such wherever
+        # it is shown. last_seen is what makes an idle timeout possible and what
+        # lets a person recognise which row in the list is the laptop in front
+        # of them.
+        _add_column(c, "sessions", "ip", "TEXT NOT NULL DEFAULT ''")
+        _add_column(c, "sessions", "user_agent", "TEXT NOT NULL DEFAULT ''")
+        _add_column(c, "sessions", "last_seen", "INTEGER NOT NULL DEFAULT 0")
+        c.execute("UPDATE sessions SET last_seen = created_at WHERE last_seen = 0")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions (username, created_at)")
+        # ---- the security audit trail -------------------------------------
+        # Separate from any app's activity log: this records what happened to
+        # IDENTITY — who signed in, who was locked out, whose role changed — and
+        # it is the record an estate is asked for when something goes wrong.
+        c.execute(
+            """CREATE TABLE IF NOT EXISTS security_audit (
+                   id      INTEGER PRIMARY KEY AUTOINCREMENT,
+                   at      INTEGER NOT NULL,
+                   event   TEXT NOT NULL,
+                   actor   TEXT NOT NULL DEFAULT '',
+                   subject TEXT NOT NULL DEFAULT '',
+                   detail  TEXT NOT NULL DEFAULT '',
+                   ip      TEXT NOT NULL DEFAULT ''
+               )"""
+        )
+        c.execute("CREATE INDEX IF NOT EXISTS idx_audit_at ON security_audit (at)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_audit_event ON security_audit (event, at)")
         # A password that has been accepted but not yet seconded. NOT a session:
         # it carries no role, /auth/verify will not look at it, and it dies in
         # five minutes. Separate table so there is no possibility of one being
@@ -637,42 +700,129 @@ def _clear_initial_password() -> None:
 
 def _upsert_user(username: str, password: str, role: str, must_change: bool) -> None:
     now = int(time.time())
+    pw_hash = _hash_password(password)
     with _db() as c:
         c.execute(
-            """INSERT INTO users(username, pw_hash, role, must_change, created_at, updated_at)
-               VALUES(?,?,?,?,?,?)
+            """INSERT INTO users(username, pw_hash, role, must_change, created_at,
+                                 updated_at, pw_changed_at)
+               VALUES(?,?,?,?,?,?,?)
                ON CONFLICT(username) DO UPDATE SET
                    pw_hash=excluded.pw_hash, role=excluded.role,
-                   must_change=excluded.must_change, updated_at=excluded.updated_at""",
-            (username, _hash_password(password), role, int(must_change), now, now),
+                   must_change=excluded.must_change, updated_at=excluded.updated_at,
+                   pw_changed_at=excluded.pw_changed_at""",
+            (username, pw_hash, role, int(must_change), now, now, now),
         )
+    # pw_changed_at is what the expiry policy reads, and it is set HERE rather
+    # than reusing updated_at, because updated_at also moves on a role change —
+    # which would silently reset every account's rotation clock.
+    _remember_password(username, pw_hash)
 
 
-def _new_session(username: str, role: str) -> str:
+def _new_session(username: str, role: str, ip: str = "", user_agent: str = "") -> str:
     _sweep_expired_sessions()  # opportunistic, self-throttled bulk cleanup on login
     token = secrets.token_urlsafe(32)
     now = int(time.time())
     with _db() as c:
         c.execute(
-            "INSERT INTO sessions(token_hash, username, role, created_at, expires_at) VALUES(?,?,?,?,?)",
-            (_sha(token), username, role, now, now + SESSION_TTL),
+            "INSERT INTO sessions(token_hash, username, role, created_at, expires_at, "
+            "ip, user_agent, last_seen) VALUES(?,?,?,?,?,?,?,?)",
+            (_sha(token), username, role, now, now + SESSION_TTL,
+             (ip or "")[:64], (user_agent or "")[:300], now),
         )
+    _enforce_session_cap(username)
     return token
+
+
+def _enforce_session_cap(username: str) -> None:
+    """Hold the account to its maximum concurrent sessions by dropping the
+    OLDEST, never by refusing the newest.
+
+    Refusing the new sign-in is the obvious reading of a cap and the wrong one:
+    it locks a person out of their own account from a new device, and the device
+    they would have to use to fix it is the one they no longer have. Dropping the
+    oldest signs out a session they are not sitting at.
+    """
+    cap = sess_policy()["max_per_user"]
+    if not cap:
+        return
+    with _db() as c:
+        rows = c.execute("SELECT token_hash FROM sessions WHERE username=? "
+                         "ORDER BY created_at DESC, rowid DESC", (username,)).fetchall()
+        extra = [r["token_hash"] for r in rows[cap:]]
+        for th in extra:
+            c.execute("DELETE FROM sessions WHERE token_hash=?", (th,))
+    if extra:
+        audit("session.evicted", actor="", subject=username,
+              detail=f"{len(extra)} older session(s) signed out — the account is "
+                     f"limited to {cap} at once")
+
+
+# Touching last_seen on EVERY request would be a write per page view, and
+# /auth/verify is called by every app on every request behind the gateway. One
+# write a minute per session is enough for an idle timeout measured in minutes
+# and for a list that says "last used" to the minute.
+_SESSION_TOUCH_INTERVAL = 60
 
 
 def _resolve_session(token: str | None) -> sqlite3.Row | None:
     if not token:
         return None
+    now = int(time.time())
     with _db() as c:
         row = c.execute(
             "SELECT * FROM sessions WHERE token_hash=?", (_sha(token),)
         ).fetchone()
         if not row:
             return None
-        if row["expires_at"] < int(time.time()):
+        if row["expires_at"] < now:
             c.execute("DELETE FROM sessions WHERE token_hash=?", (_sha(token),))
             return None
+        # IDLE TIMEOUT. Separate from the absolute TTL: a 12-hour session left
+        # open on an unattended machine is the thing this setting exists for, and
+        # the absolute expiry cannot see the difference between that and a
+        # session in active use.
+        last = row["last_seen"] if "last_seen" in row.keys() else 0
+        if security.session_idle_expired(last, sess_policy(), now):
+            c.execute("DELETE FROM sessions WHERE token_hash=?", (_sha(token),))
+            return None
+        if not last or now - last >= _SESSION_TOUCH_INTERVAL:
+            c.execute("UPDATE sessions SET last_seen=? WHERE token_hash=?",
+                      (now, _sha(token)))
         return row
+
+
+def sessions_for(username: str, current_token: str = "") -> list:
+    """This account's live sessions, newest first, each marked if it is the one
+    making the request.
+
+    `device` is a READING of the browser's own User-Agent claim, not a device
+    inventory — the page says so, because a list that looks authoritative about
+    hardware invites exactly the wrong conclusion from an unfamiliar row.
+    """
+    cur = _sha(current_token) if current_token else ""
+    now = int(time.time())
+    with _db() as c:
+        rows = c.execute("SELECT * FROM sessions WHERE username=? AND expires_at >= ? "
+                         "ORDER BY created_at DESC", (username, now)).fetchall()
+    return [{"token_hash": r["token_hash"],
+             "current": r["token_hash"] == cur,
+             "created_at": r["created_at"],
+             "expires_at": r["expires_at"],
+             "last_seen": (r["last_seen"] if "last_seen" in r.keys() else 0) or r["created_at"],
+             "ip": (r["ip"] if "ip" in r.keys() else "") or "",
+             "device": security.describe_agent(
+                 r["user_agent"] if "user_agent" in r.keys() else "")}
+            for r in rows]
+
+
+def revoke_session_hash(username: str, token_hash: str) -> bool:
+    """Drop one session of this user, by its hash. Scoped to the username so a
+    guessed or copied hash from another account cannot be used to sign that
+    account out."""
+    with _db() as c:
+        cur = c.execute("DELETE FROM sessions WHERE username=? AND token_hash=?",
+                        (username, token_hash))
+        return cur.rowcount == 1
 
 
 def _drop_session(token: str | None) -> None:
@@ -710,6 +860,242 @@ def _sweep_expired_sessions(force: bool = False) -> None:
 
 def _sha(s: str) -> str:
     return hashlib.sha256(s.encode("utf-8")).hexdigest()
+
+
+# ---------------------------------------------------------- security controls
+# Policy lives in platform_settings so an administrator can see and change it;
+# the rules themselves are in security.py, which takes values and returns
+# answers so they can be tested without a database, a clock or a request.
+def pw_policy() -> dict:
+    return security.password_policy(_setting)
+
+
+def lock_policy() -> dict:
+    return security.lockout_policy(_setting)
+
+
+def sess_policy() -> dict:
+    return security.session_policy(_setting)
+
+
+def audit_retention() -> dict:
+    return security.audit_policy(_setting)
+
+
+def audit(event: str, actor: str = "", subject: str = "", detail: str = "",
+          ip: str = "") -> None:
+    """Record one identity event.
+
+    NEVER raises. This is called from the middle of a sign-in, a password change
+    and a role grant, and an audit write that could fail the action it records
+    would make the trail the most dangerous component in the IdP. A write that
+    does fail is lost, which is the lesser harm and the reason the event list is
+    pinned by a test instead.
+    """
+    try:
+        with _db() as c:
+            c.execute(
+                "INSERT INTO security_audit(at, event, actor, subject, detail, ip) "
+                "VALUES(?,?,?,?,?,?)",
+                (int(time.time()), str(event)[:64], str(actor or "")[:64],
+                 str(subject or "")[:64], str(detail or "")[:500], str(ip or "")[:64]),
+            )
+    except Exception:                      # noqa: BLE001 - see above
+        return
+    _prune_audit()
+
+
+_last_audit_prune = 0.0
+_AUDIT_PRUNE_INTERVAL = 3600
+
+
+def _prune_audit(force: bool = False) -> None:
+    """Apply the retention policy. Opportunistic and self-throttled, like the
+    session sweep: a prune on every write would be a table scan per sign-in.
+
+    Trimming the OLDEST rows under a policy an administrator set is authorized
+    retention, not tampering. The default keeps everything, because an upgrade
+    must never start deleting an audit trail on its own."""
+    global _last_audit_prune
+    now = time.time()
+    if not force and now - _last_audit_prune < _AUDIT_PRUNE_INTERVAL:
+        return
+    _last_audit_prune = now
+    pol = audit_retention()
+    try:
+        with _db() as c:
+            if pol["retention_days"]:
+                c.execute("DELETE FROM security_audit WHERE at < ?",
+                          (int(now) - pol["retention_days"] * 86400,))
+            if pol["max_rows"]:
+                c.execute(
+                    "DELETE FROM security_audit WHERE id <= "
+                    "(SELECT MAX(id) - ? FROM security_audit)", (pol["max_rows"],))
+    except Exception:                      # noqa: BLE001
+        return
+
+
+def audit_rows(limit: int = 200, event: str = "", subject: str = "",
+               before_id: int = 0) -> list:
+    """Newest-first audit rows, narrowed in SQL. `event` may be one event or a
+    prefix with a trailing dot ("signin." for every sign-in event), because the
+    question an operator asks is "what happened at sign-in", not "which of these
+    six event names"."""
+    where, args = [], []
+    if event:
+        if event.endswith("."):
+            where.append("event LIKE ?")
+            args.append(event + "%")
+        else:
+            where.append("event = ?")
+            args.append(event)
+    if subject:
+        where.append("(subject = ? OR actor = ?)")
+        args += [subject, subject]
+    if before_id:
+        where.append("id < ?")
+        args.append(int(before_id))
+    sql = "SELECT * FROM security_audit"
+    if where:
+        sql += " WHERE " + " AND ".join(where)
+    sql += " ORDER BY id DESC LIMIT ?"
+    args.append(max(1, min(int(limit or 200), 5000)))
+    with _db() as c:
+        return [dict(r) for r in c.execute(sql, args)]
+
+
+def audit_counts() -> dict:
+    """How many rows the retained trail holds, per event. The console shows
+    these, so a count is of the table and not of the page on screen."""
+    out = {"total": 0, "events": {}, "oldest": None, "newest": None}
+    with _db() as c:
+        for r in c.execute("SELECT event, COUNT(*) n FROM security_audit GROUP BY event"):
+            out["events"][r["event"]] = r["n"]
+            out["total"] += r["n"]
+        r = c.execute("SELECT MIN(at) a, MAX(at) b FROM security_audit").fetchone()
+        if r and r["b"]:
+            out["oldest"], out["newest"] = r["a"], r["b"]
+    return out
+
+
+# ---- lockout --------------------------------------------------------------
+def account_lock_state(user) -> tuple:
+    """(locked, seconds_left) for a user row. A lock whose time has passed is
+    cleared here rather than left to look like a lock that is still in force."""
+    if user is None:
+        return False, 0
+    until = user["locked_until"] if "locked_until" in user.keys() else 0
+    locked, left = security.lock_state(until)
+    if until and not locked:
+        _unlock_account(user["username"], by="", reason="expired", quiet=True)
+    return locked, left
+
+
+def _record_login_failure(username: str, ip: str) -> tuple:
+    """Record one failed sign-in and lock the account if that crossed the line.
+
+    Returns (locked, seconds_left). Counting in the DATABASE and not in the
+    in-memory bucket is the whole point: a restart must not hand an attacker a
+    fresh allowance, and an administrator must be able to see that it happened.
+    """
+    pol = lock_policy()
+    now = int(time.time())
+    with _db() as c:
+        c.execute("INSERT INTO login_failures(username, at, ip) VALUES(?,?,?)",
+                  (username, now, ip or ""))
+        # Keep the table from growing without bound on a sprayed username.
+        c.execute("DELETE FROM login_failures WHERE username=? AND at < ?",
+                  (username, now - max(pol["window_minutes"], 60) * 60))
+        if not pol["threshold"]:
+            return False, 0
+        recent = c.execute(
+            "SELECT COUNT(*) n FROM login_failures WHERE username=? AND at >= ?",
+            (username, now - pol["window_minutes"] * 60)).fetchone()["n"]
+        if recent < pol["threshold"]:
+            return False, 0
+        until = security.lock_until(pol, now) or -1
+        c.execute("UPDATE users SET locked_until=?, lock_reason=? WHERE username=?",
+                  (until, f"{recent} failed sign-ins", username))
+    audit("account.locked", actor="", subject=username, ip=ip,
+          detail=(f"{recent} failed sign-ins in {pol['window_minutes']}m; "
+                  + ("locked until an administrator unlocks it" if until < 0
+                     else f"locked for {pol['duration_minutes']}m")))
+    locked, left = security.lock_state(until, now)
+    return locked, left
+
+
+def _clear_login_failures(username: str) -> None:
+    with _db() as c:
+        c.execute("DELETE FROM login_failures WHERE username=?", (username,))
+
+
+def _unlock_account(username: str, by: str = "", reason: str = "",
+                    quiet: bool = False) -> None:
+    with _db() as c:
+        c.execute("UPDATE users SET locked_until=0, lock_reason='' WHERE username=?",
+                  (username,))
+        c.execute("DELETE FROM login_failures WHERE username=?", (username,))
+    if not quiet:
+        audit("account.unlocked", actor=by, subject=username, detail=reason)
+
+
+def locked_accounts() -> list:
+    """Every account currently locked, with how long is left. The screen an
+    administrator needs when somebody says "I cannot get in"."""
+    out = []
+    with _db() as c:
+        rows = c.execute("SELECT username, locked_until, lock_reason FROM users "
+                         "WHERE locked_until <> 0 ORDER BY username").fetchall()
+    for r in rows:
+        locked, left = security.lock_state(r["locked_until"])
+        if locked:
+            out.append({"username": r["username"], "seconds_left": left,
+                        "indefinite": left == 0, "reason": r["lock_reason"]})
+    return out
+
+
+def recent_failures(username: str, minutes: int = 0) -> int:
+    pol = lock_policy()
+    window = (minutes or pol["window_minutes"]) * 60
+    with _db() as c:
+        return c.execute("SELECT COUNT(*) n FROM login_failures WHERE username=? AND at >= ?",
+                         (username, int(time.time()) - window)).fetchone()["n"]
+
+
+# ---- password history -----------------------------------------------------
+def _remember_password(username: str, pw_hash: str) -> None:
+    """Keep this hash in the history and trim to the policy's depth + 1.
+
+    Unconditionally, even when the policy keeps nothing: a policy turned ON
+    tomorrow with an empty history would accept the password it was turned on to
+    forbid, and nobody would know why.
+    """
+    keep = max(pw_policy()["history"], 1) + 1
+    with _db() as c:
+        c.execute("INSERT INTO password_history(username, pw_hash, created_at) VALUES(?,?,?)",
+                  (username, pw_hash, int(time.time())))
+        c.execute(
+            "DELETE FROM password_history WHERE rowid IN ("
+            "  SELECT rowid FROM password_history WHERE username=? "
+            "  ORDER BY created_at DESC, rowid DESC LIMIT -1 OFFSET ?)",
+            (username, keep))
+
+
+def password_reused(username: str, password: str) -> bool:
+    """Whether this password is one of the last `history` the account used.
+
+    Verifies against each stored hash, which costs one scrypt per entry — the
+    reason `history` is capped, and the reason this runs only after the cheap
+    policy checks have passed.
+    """
+    depth = pw_policy()["history"]
+    if depth <= 0:
+        return False
+    with _db() as c:
+        rows = c.execute("SELECT pw_hash FROM password_history WHERE username=? "
+                         "ORDER BY created_at DESC, rowid DESC LIMIT ?",
+                         (username, depth)).fetchall()
+    return any(_verify_password(password, r["pw_hash"]) for r in rows)
 
 
 # ------------------------------------------------------- the second factor --
@@ -1785,6 +2171,9 @@ _ADMIN_SECTIONS = (
     ("accounts", "/admin", "Accounts"),
     ("access", "/admin/access", "Access"),
     ("apps", "/admin/apps", "Apps"),
+    # Next to Access, because they are the two halves of one question: Access is
+    # who may do what, Security is how hard it is to become them.
+    ("security", "/admin/security", "Security"),
     ("settings", "/admin/settings", "Configuration"),
     ("tls", "/admin/tls", "TLS"),
     ("updates", "/admin/updates", "Software &amp; services"),
@@ -2221,6 +2610,21 @@ def login_post(
             _login_form(nxt, f"Too many attempts. Try again in {max(wait, 1)}s.", tok), tok, 429
         )
     user = _get_user(uname)
+    # THE LOCK IS CHECKED BEFORE THE PASSWORD, and says so. A locked account that
+    # answered "invalid username or password" to the right password would send
+    # the person to reset a password that is not the problem — and tell an
+    # attacker nothing either way, which is the only argument for the vaguer
+    # message. The account holder needs to know they are locked; the lock itself
+    # is what denies the attacker, not the wording.
+    if user is not None:
+        locked, left = account_lock_state(user)
+        if locked:
+            audit("signin.locked", subject=uname, ip=ip,
+                  detail=(user["lock_reason"] or "locked"))
+            when = (f" Try again in {max(left // 60, 1)} minute(s)." if left
+                    else " An administrator has to unlock it.")
+            return _csrf_html(
+                _login_form(nxt, f"This account is locked.{when}", tok), tok, 423)
     # Always run a scrypt verification — against a fixed dummy hash when the user
     # doesn't exist — so both branches cost the same and the response latency can't
     # be used to enumerate valid usernames (timing side channel).
@@ -2228,8 +2632,21 @@ def login_post(
     ok = _verify_password(password, pw_hash)
     if not user or not ok:
         _record_fail(ip, uname)
+        # The persistent, per-account count — see _record_login_failure. Only for
+        # an account that EXISTS: counting failures against names that do not
+        # would let anyone fill the table, and there is nothing to lock.
+        if user is not None:
+            locked, left = _record_login_failure(uname, ip)
+            if locked:
+                when = (f" Try again in {max(left // 60, 1)} minute(s)." if left
+                        else " An administrator has to unlock it.")
+                return _csrf_html(
+                    _login_form(nxt, f"This account is now locked.{when}", tok), tok, 423)
+        audit("signin.failed", subject=uname, ip=ip,
+              detail="no such account" if user is None else "wrong password")
         return _csrf_html(_login_form(nxt, "Invalid username or password.", tok), tok, 401)
     _clear_fails(ip, uname)
+    _clear_login_failures(uname)
     _clear_initial_password()
     # THE PASSWORD ALONE DOES NOT MAKE A SESSION when the account has a second
     # factor. It buys a five-minute ticket whose only privilege is the right to
@@ -2240,13 +2657,27 @@ def login_post(
         _set_mfa_cookie(resp, pending)
         _set_csrf_cookie(resp, tok)
         return resp
-    token = _new_session(user["username"], user["role"])
+    token = _new_session(user["username"], user["role"], ip=ip,
+                         user_agent=request.headers.get("user-agent", ""))
+    audit("signin.ok", actor=user["username"], subject=user["username"], ip=ip,
+          detail=security.describe_agent(request.headers.get("user-agent", "")))
+    # PASSWORD EXPIRY FORCES A CHANGE, IT DOES NOT REFUSE THE SIGN-IN. An expiry
+    # that locked people out would be an outage with a security rationale, and
+    # the account that would have to fix it is one of the locked ones.
+    must_change = bool(user["must_change"])
+    if not must_change and security.password_expired(
+            user["pw_changed_at"] if "pw_changed_at" in user.keys() else 0, pw_policy()):
+        with _db() as c:
+            c.execute("UPDATE users SET must_change=1 WHERE username=?", (user["username"],))
+        audit("password.expired", subject=user["username"], ip=ip,
+              detail=f"older than {pw_policy()['max_age_days']} days")
+        must_change = True
     # A forced password change (fresh account / admin reset) routes to /account first.
-    dest = "/account?first=1" if user["must_change"] else nxt
+    dest = "/account?first=1" if must_change else nxt
     # ENFORCEMENT NEVER LOCKS ANYONE OUT. Turning the policy on for people who
     # have not enrolled yet sends them to enrol -- it does not refuse the
     # sign-in and leave an estate with nobody able to reach it.
-    if not user["must_change"] and _mfa_required_for(user):
+    if not must_change and _mfa_required_for(user):
         dest = "/account/mfa?required=1"
     resp = RedirectResponse(dest, status_code=302)
     _set_session_cookie(resp, token)
@@ -2269,7 +2700,11 @@ def logout_post(request: Request, csrf: str = Form("")):
         return RedirectResponse("/", status_code=302)
     if csrf and not _csrf_ok(request, csrf):
         return RedirectResponse("/", status_code=302)
+    who = _resolve_session(request.cookies.get(COOKIE))
     _drop_session(request.cookies.get(COOKIE))
+    if who is not None:
+        audit("signout", actor=who["username"], subject=who["username"],
+              ip=_client_ip(request))
     resp = RedirectResponse("/login", status_code=302)
     _clear_session_cookie(resp)
     return resp
@@ -2284,11 +2719,30 @@ def _account_page(sess: sqlite3.Row, first: bool, msg: str = "", kind: str = "er
         if must else ""
     )
     admin_link = "<a href='/admin'>Manage accounts →</a> · " if sess["role"] == "superuser" else ""
+    # THE SECOND FACTOR AND THE SESSION LIST WERE REACHABLE ONLY BY TYPING THE
+    # URL. /account/mfa shipped with no link from anywhere, which is the same
+    # fault as the quickstart that "in practice did not exist for anyone using
+    # the console" — a security control nobody can find is not a control. Both
+    # are stated here with their current state, so the page answers "is my
+    # account protected" without being clicked through.
+    _u = _get_user(sess["username"])
+    _on = _mfa_enrolled(_u) if _u else False
+    _left = recovery_codes_left(sess["username"]) if _on else 0
+    security_links = (
+        "<p class=sub>"
+        f"<a href='/account/mfa'>Two-step sign-in \u2192</a> "
+        + ("on" if _on else "<b>off</b>")
+        + (f" \u00b7 {_left} recovery code(s) left" if _on else "")
+        + " \u00b7 "
+        f"<a href='/account/sessions'>Your sessions \u2192</a>"
+        "</p>"
+    )
     body = (
         "<a class=back href='/'>&larr; Portal</a>"
         f"<div class=top><h1>Your account</h1><span class=pill>{escape(sess['username'])} "
         f"· {escape(sess['role'])}</span></div>"
         f"<p class=sub>{admin_link}<a href='/'>Open portal →</a></p>"
+        f"{security_links}"
         f"{intro}{_msg(msg, kind)}"
         "<form method=post action='/account/password'>"
         f"{_hidden_csrf(csrf)}"
@@ -2381,11 +2835,34 @@ def login_mfa_post(request: Request, code: str = Form(""), mode: str = Form(""),
         ok = totp.verify(user["totp_secret"], code)
     if not ok:
         _record_fail(ip, uname)
+        # A WRONG SECOND FACTOR COUNTS TOWARDS THE LOCK. The password is already
+        # known to whoever is here — if only the first factor were counted, an
+        # attacker holding a stolen password could sit on the code form for ever.
+        locked, left = _record_login_failure(uname, ip)
+        audit("signin.mfa_failed", subject=uname, ip=ip,
+              detail="recovery code" if recovery else "authenticator code")
+        if locked:
+            when = (f" Try again in {max(left // 60, 1)} minute(s)." if left
+                    else " An administrator has to unlock it.")
+            return _csrf_html(
+                _mfa_form(f"This account is now locked.{when}", tok, recovery), tok, 423)
         return _csrf_html(_mfa_form("That code is not right.", tok, recovery), tok, 401)
     _clear_fails(ip, uname)
+    _clear_login_failures(uname)
+    # Written as two calls, not one with a conditional event name, so every name
+    # in security.AUDIT_EVENTS appears literally in this file — a test asserts
+    # that, because a vocabulary with a name nothing emits is the most
+    # convincing kind of empty log.
+    if recovery:
+        audit("signin.recovery_used", actor=uname, subject=uname, ip=ip,
+              detail=f"{recovery_codes_left(uname)} recovery code(s) left")
+    else:
+        audit("signin.mfa_ok", actor=uname, subject=uname, ip=ip,
+              detail=security.describe_agent(request.headers.get("user-agent", "")))
     # SPENT. The ticket is one sign-in, not five minutes of them.
     _drop_pending_mfa(pending_token)
-    session = _new_session(user["username"], user["role"])
+    session = _new_session(user["username"], user["role"], ip=ip,
+                          user_agent=request.headers.get("user-agent", ""))
     dest = "/account?first=1" if user["must_change"] else _safe_next(pending["next_url"])
     resp = RedirectResponse(dest, status_code=302)
     _set_session_cookie(resp, session)
@@ -2487,6 +2964,8 @@ def account_mfa_enable(request: Request, secret: str = Form(""),
                       secret or totp.new_secret()), tok, 400)
     _set_totp(user["username"], secret)
     codes = _new_recovery_codes(user["username"])
+    audit("mfa.enabled", actor=user["username"], subject=user["username"],
+          ip=_client_ip(request), detail=f"{len(codes)} recovery codes issued")
     # EVERY OTHER SESSION GOES. Adding a factor is a credential change, and a
     # session opened before it would otherwise outlive the decision.
     _drop_user_sessions(user["username"])
@@ -2515,6 +2994,8 @@ def account_mfa_disable(request: Request, password: str = Form(""),
             _mfa_page(user, tok, "Your administrator requires a second factor on "
                                  "this account, so it cannot be turned off."), tok, 403)
     _clear_totp(user["username"])
+    audit("mfa.disabled", actor=user["username"], subject=user["username"],
+          ip=_client_ip(request))
     return RedirectResponse("/account/mfa", status_code=302)
 
 
@@ -2532,6 +3013,9 @@ def account_mfa_recovery(request: Request, csrf: str = Form("")):
     # New codes REPLACE the old ones, so a list written down and lost stops
     # working the moment a new one is printed.
     codes = _new_recovery_codes(user["username"])
+    audit("mfa.recovery_regenerated", actor=user["username"],
+          subject=user["username"], ip=_client_ip(request),
+          detail=f"{len(codes)} codes; any previous list stopped working")
     return _csrf_html(_mfa_page(user, tok, codes=codes), tok)
 
 
@@ -2568,11 +3052,27 @@ def account_password(
         return _csrf_html(_account_page(sess, False, "Current password is incorrect.", csrf=tok), tok, 401)
     if new1 != new2:
         return _csrf_html(_account_page(sess, False, "The new passwords don't match.", csrf=tok), tok, 400)
-    if len(new1) < _MIN_PW:
-        return _csrf_html(_account_page(sess, False, f"Use at least {_MIN_PW} characters.", csrf=tok), tok, 400)
+    problems = security.password_problems(new1, pw_policy(), user["username"])
+    if problems:
+        # EVERY reason at once. Being told "too short", fixing it, and then being
+        # told "needs a digit" is three round trips for one form.
+        return _csrf_html(_account_page(sess, False, " ".join(problems), csrf=tok), tok, 400)
     if _verify_password(new1, user["pw_hash"]):
         return _csrf_html(_account_page(sess, False, "Choose a password you haven't used here.", csrf=tok), tok, 400)
+    # One scrypt verification per remembered password, so it runs only after the
+    # cheap checks have passed.
+    if password_reused(user["username"], new1):
+        # NOTE THE `False`: _account_page's second parameter is the
+        # first-sign-in flag, not the message. Passing the message positionally
+        # made it the flag and showed the operator a 400 with NO REASON on it —
+        # which is the exact failure this whole day has been about.
+        return _csrf_html(_account_page(
+            sess, False,
+            f"That is one of your last {pw_policy()['history']} passwords \u2014 "
+            f"choose a different one.", csrf=tok), tok, 400)
     _upsert_user(user["username"], new1, user["role"], must_change=False)
+    audit("password.changed", actor=user["username"], subject=user["username"],
+          ip=_client_ip(request), detail="all other sessions ended")
     # Belt to the sign-in braces: login_post already clears the bootstrap password
     # file, and reaching here requires a session, so this is defence in depth
     # rather than a live gap. It is here because the two components disagreed —
@@ -2720,11 +3220,18 @@ def admin_add(request: Request, username: str = Form(...), role: str = Form(...)
         return _csrf_html(_admin_page(
             sess, "Username must be 1–64 chars: letters, digits, dot, dash or underscore.",
             "err", csrf=tok), tok, 400)
-    if len(password) < _MIN_PW:
-        return _csrf_html(_admin_page(sess, f"Temporary password needs {_MIN_PW}+ characters.", "err", csrf=tok), tok, 400)
+    # The policy applies to a TEMPORARY password as much as a permanent one: it
+    # is a working credential for the whole platform until the person changes it,
+    # and "it is only temporary" is how a weak one ends up in a chat message.
+    problems = security.password_problems(password, pw_policy(), username)
+    if problems:
+        return _csrf_html(_admin_page(
+            sess, "Temporary password: " + " ".join(problems), "err", csrf=tok), tok, 400)
     if _get_user(username):
         return _csrf_html(_admin_page(sess, f"User '{username}' already exists.", "err", csrf=tok), tok, 409)
     _upsert_user(username, password, role, must_change=True)
+    audit("user.created", actor=sess["username"], subject=username,
+          ip=_client_ip(request), detail=f"role {role}")
     return _csrf_html(_admin_page(sess, f"Created '{username}'.", "ok", csrf=tok), tok)
 
 
@@ -2747,6 +3254,12 @@ def admin_reset(request: Request, username: str, csrf: str = Form("")):
     # somebody already is in. Keeping it past that point serves nobody.
     _clear_initial_password()
     _drop_user_sessions(username)  # force re-login with the new password
+    # A reset is also the way back in for somebody who locked themselves out, so
+    # it lifts the lock: leaving it in place would hand them a working password
+    # the account still refuses.
+    _unlock_account(username, by=sess["username"], reason="password reset")
+    audit("password.reset", actor=sess["username"], subject=username,
+          ip=_client_ip(request), detail="temporary password issued; all sessions ended")
     return _csrf_html(
         _admin_page(sess, f"Temporary password for '{username}': {temp}  (they must change it at next login)", "ok", csrf=tok), tok
     )
@@ -2781,6 +3294,8 @@ def admin_role(request: Request, username: str, role: str = Form(...), csrf: str
     if not changed:
         return _csrf_html(_admin_page(sess, "Can't demote the only superuser.", "err", csrf=tok), tok, 400)
     _drop_user_sessions(username)  # role change takes effect immediately
+    audit("user.role_changed", actor=sess["username"], subject=username,
+          ip=_client_ip(request), detail=f"{u['role']} \u2192 {role}")
     return _csrf_html(_admin_page(sess, f"Set {username}'s role to {role}.", "ok", csrf=tok), tok)
 
 
@@ -2813,6 +3328,8 @@ def admin_delete(request: Request, username: str, csrf: str = Form("")):
     if not deleted:
         return _csrf_html(_admin_page(sess, "Can't delete the only superuser.", "err", csrf=tok), tok, 400)
     _drop_user_sessions(username)
+    audit("user.deleted", actor=sess["username"], subject=username,
+          ip=_client_ip(request), detail=f"role {u['role']}")
     return _csrf_html(_admin_page(sess, f"Deleted '{username}'.", "ok", csrf=tok), tok)
 
 
@@ -3526,6 +4043,9 @@ def admin_access_grant(request: Request, subject: str = Form(...),
     except (ValueError, TypeError) as e:
         return _csrf_html(_access_page(sess, str(e), "err", csrf=tok), tok, 400)
     where = _and_list(["every app" if a == ANY_APP else _app_label(a) for a in apps])
+    audit("grant.set", actor=sess["username"], subject=name, ip=_client_ip(request),
+          detail=f"{kind} {name}: {role} on {where}"
+                 + (f" (org {org})" if org else ""))
     return _csrf_html(_access_page(
         sess, f"{name} is now {ROLE_LABELS.get(role, role)} on {where}.",
         "ok", csrf=tok), tok)
@@ -3536,7 +4056,15 @@ def admin_access_revoke(request: Request, grant_id: int, csrf: str = Form("")):
     sess, tok, err = _access_guard(request, csrf)
     if err:
         return err
+    # Read it before it is gone: "grant 14 revoked" is not a record of anything
+    # an auditor can act on six months later.
+    with _db() as c:
+        g = c.execute("SELECT * FROM grants WHERE id=?", (grant_id,)).fetchone()
     revoke_grant(grant_id)
+    audit("grant.revoked", actor=sess["username"],
+          subject=(g["subject"] if g else ""), ip=_client_ip(request),
+          detail=(f"{g['subject_kind']} {g['subject']}: {g['role']} on {g['app']}"
+                  if g else f"grant {grant_id}"))
     return _csrf_html(_access_page(sess, "Grant revoked.", "ok", csrf=tok), tok)
 
 
@@ -5379,6 +5907,432 @@ def admin_tls_remove(request: Request, csrf: str = Form("")):
     if not ok:
         return _csrf_html(_tls_page(sess, message, "err", csrf=tok), tok, 400)
     return _csrf_html(_tls_page(sess, message + _tls_restart(sess), "ok", csrf=tok), tok)
+
+
+# ---- Security: password policy, lockout, sessions, audit ------------------
+#
+# Asked for as "Sysible controller enterprise edition had mfa and bunch of other
+# security controls. Add those to slop". The second factor shipped first; this is
+# the rest of it on one screen, because a posture spread over four pages is a
+# posture nobody can read.
+#
+# Every default is what the IdP already did, so an estate that never opens this
+# page keeps exactly the rules it had — and each control that CAN lock people out
+# says, next to the field, what happens when it fires.
+def _ago(ts) -> str:
+    """How long ago, in the roughest unit that is still true."""
+    if not ts:
+        return "never"
+    secs = max(0, int(time.time()) - int(ts))
+    for n, unit in ((86400, "day"), (3600, "hour"), (60, "minute")):
+        if secs >= n:
+            v = secs // n
+            return f"{v} {unit}{'s' if v != 1 else ''} ago"
+    return "just now"
+
+
+def _when(ts) -> str:
+    if not ts:
+        return "\u2014"
+    return time.strftime("%Y-%m-%d %H:%M", time.gmtime(int(ts))) + " UTC"
+
+
+def _chk(name: str, label: str, on: bool, note: str = "") -> str:
+    checked = " checked" if on else ""
+    extra = f" <span class=sub>{note}</span>" if note else ""
+    return (f"<label class=row><input type=checkbox name={name} value=1{checked}> "
+            f"<span>{label}{extra}</span></label>")
+
+
+def _num(name: str, label: str, value, note: str = "", lo: int = 0, hi: int = 100000) -> str:
+    extra = f"<div class=sub>{note}</div>" if note else ""
+    return (f"<label>{label}</label>"
+            f"<input type=number name={name} value='{int(value)}' min={lo} max={hi}>{extra}")
+
+
+def _security_page(sess, msg: str = "", kind: str = "ok", csrf: str = "",
+                   event: str = "", subject: str = "") -> str:
+    pw, lk, sp, au = pw_policy(), lock_policy(), sess_policy(), audit_retention()
+    locked = locked_accounts()
+    counts = audit_counts()
+    rows = audit_rows(limit=200, event=event, subject=subject)
+    hidden = f"<input type=hidden name=csrf value='{escape(csrf)}'>"
+
+    locked_html = "<p class=sub>No account is locked.</p>"
+    if locked:
+        items = "".join(
+            "<tr><td>" + escape(r["username"]) + "</td><td>"
+            + escape(r["reason"] or "") + "</td><td>"
+            + ("until an administrator unlocks it" if r["indefinite"]
+               else f"{max(r['seconds_left'] // 60, 1)} minute(s) left")
+            + "</td><td><form method=post action='/admin/security/unlock/"
+            + quote(r["username"], safe="") + "'>" + hidden
+            + "<button type=submit>Unlock</button></form></td></tr>"
+            for r in locked)
+        locked_html = ("<table><thead><tr><th>Account</th><th>Why</th><th>Lock</th>"
+                       "<th></th></tr></thead><tbody>" + items + "</tbody></table>")
+
+    # The audit trail. The filter is applied in SQL, and the counts are of the
+    # whole retained table — a count of the page on screen answers a different
+    # question from the one it appears to answer.
+    opts = ["<option value=''>Every event</option>"]
+    for group in ("signin.", "account.", "password.", "mfa.", "user.", "session.",
+                  "policy.", "grant."):
+        sel = " selected" if event == group else ""
+        opts.append(f"<option value='{group}'{sel}>{group[:-1]} (all)</option>")
+    for ev in security.AUDIT_EVENTS:
+        sel = " selected" if event == ev else ""
+        n = counts["events"].get(ev, 0)
+        opts.append(f"<option value='{ev}'{sel}>{ev} ({n})</option>")
+    trail = "".join(
+        "<tr><td class=mono>" + _when(r["at"]) + "</td><td class=mono>"
+        + escape(r["event"]) + "</td><td>" + escape(r["actor"] or "\u2014")
+        + "</td><td>" + escape(r["subject"] or "\u2014") + "</td><td>"
+        + escape(r["ip"] or "") + "</td><td>" + escape(r["detail"] or "") + "</td></tr>"
+        for r in rows)
+    if not trail:
+        trail = ("<tr><td colspan=6 class=sub>Nothing recorded"
+                 + (" for this filter." if (event or subject) else " yet.") + "</td></tr>")
+
+    body = (
+        f"<h1>Security</h1><p class=sub>Who may do what is on "
+        f"<a href='/admin/access'>Access</a>. This is how hard it is to become them."
+        f"</p>{_admin_nav('security')}{_msg(msg, kind)}"
+
+        "<form method=post action='/admin/security/password'>" + hidden
+        + "<fieldset><legend>Password policy</legend>"
+        + "<p class=sub>Applies to every password on the platform, including the "
+          "temporary one an administrator issues &mdash; it is a working "
+          "credential until the person changes it.</p>"
+        + _num("min_length", "Minimum length", pw["min_length"], "", 1, 256)
+        + _chk("require_upper", "Require an upper-case letter", pw["require_upper"])
+        + _chk("require_lower", "Require a lower-case letter", pw["require_lower"])
+        + _chk("require_digit", "Require a digit", pw["require_digit"])
+        + _chk("require_symbol", "Require a symbol", pw["require_symbol"])
+        + _chk("reject_common", "Refuse the obvious ones", pw["reject_common"],
+               "&mdash; Password123! passes a complexity rule and is the first thing tried")
+        + _num("history", "Previous passwords to refuse", pw["history"],
+               "0 refuses only the current one. Each remembered password costs one "
+               "hash check when somebody changes theirs.", 0, 24)
+        + _num("max_age_days", "Days before a password must be changed",
+               pw["max_age_days"],
+               "0 never expires. An expired password forces a change at the next "
+               "sign-in &mdash; it does not refuse the sign-in.", 0, 3650)
+        + "<button type=submit>Save password policy</button></fieldset></form>"
+
+        "<form method=post action='/admin/security/lockout'>" + hidden
+        + "<fieldset><legend>Account lockout</legend>"
+        + "<p class=sub>Counted in the database, per account, so a restart does not "
+          "hand an attacker a fresh allowance. A wrong second factor counts too: the "
+          "password is already known to whoever is at the form.</p>"
+        + _num("threshold", "Failed sign-ins before the account locks", lk["threshold"],
+               "0 turns lockout off, which is the default.", 0, 100)
+        + _num("window_minutes", "Counted over this many minutes", lk["window_minutes"],
+               "", 1, 1440)
+        + _num("duration_minutes", "Lock lasts this many minutes",
+               lk["duration_minutes"],
+               "0 means until an administrator unlocks it. Resetting somebody's "
+               "password also lifts their lock, so there is always a way back that "
+               "does not need the locked-out person.", 0, 10080)
+        + "<button type=submit>Save lockout policy</button></fieldset></form>"
+
+        + "<fieldset><legend>Locked accounts</legend>" + locked_html + "</fieldset>"
+
+        "<form method=post action='/admin/security/sessions'>" + hidden
+        + "<fieldset><legend>Sessions and devices</legend>"
+        + f"<p class=sub>A session lasts at most {SESSION_TTL // 3600} hours "
+          "(SLOP_SESSION_TTL). Everyone can see and end their own sessions on "
+          "<a href='/account/sessions'>their account</a>.</p>"
+        + _num("idle_minutes", "Sign out after this many minutes idle",
+               sp["idle_minutes"],
+               "0 leaves the maximum age as the only limit. This is the setting for a "
+               "session left open on an unattended machine, which the maximum age "
+               "cannot tell from one in active use.", 0, 10080)
+        + _num("max_per_user", "Most sessions at once, per account", sp["max_per_user"],
+               "0 is unlimited. Over the limit the OLDEST session is signed out, never "
+               "the new one &mdash; refusing the new sign-in would lock somebody out of "
+               "their own account from a new device.", 0, 100)
+        + "<button type=submit>Save session policy</button></fieldset></form>"
+
+        "<form method=post action='/admin/security/audit'>" + hidden
+        + "<fieldset><legend>Audit retention</legend>"
+        + f"<p class=sub>The trail holds {counts['total']} entries"
+        + (f", from {_when(counts['oldest'])}." if counts["oldest"] else ".")
+        + "</p>"
+        + _num("retention_days", "Days of history to keep", au["retention_days"],
+               "0 keeps everything. An upgrade never starts deleting an audit trail "
+               "on its own.", 0, 3650)
+        + _num("max_rows", "Hard ceiling on entries", au["max_rows"],
+               "The oldest are removed first once the trail is over this. A ceiling "
+               "stops an unattended estate filling its volume with sign-in records.",
+               0, 5000000)
+        + "<button type=submit>Save retention</button></fieldset></form>"
+
+        + "<fieldset><legend>Audit trail</legend>"
+        + "<form method=get action='/admin/security' class=row>"
+        + "<select name=event>" + "".join(opts) + "</select>"
+        + f"<input type=text name=subject value='{escape(subject)}' "
+          "placeholder='account' size=16>"
+        + "<button type=submit>Filter</button>"
+        + f" <a href='/admin/security/audit.csv?{urlencode({'event': event, 'subject': subject})}'>"
+          "Download CSV</a></form>"
+        + "<table><thead><tr><th>When</th><th>Event</th><th>Actor</th>"
+          "<th>Account</th><th>From</th><th>Detail</th></tr></thead><tbody>"
+        + trail + "</tbody></table>"
+        + f"<p class=sub>Newest 200 of {counts['total']} shown.</p>"
+        + "</fieldset>"
+    )
+    return _page("Security \u00b7 SLOP", body, xl=True)
+
+
+def _security_guard(request: Request, csrf: str):
+    sess, err = _require_super(request)
+    if err:
+        return None, "", err
+    tok = _csrf_token(request)
+    if not _origin_ok(request):
+        return None, tok, _csrf_html(
+            _security_page(sess, "Request blocked (bad origin).", "err", csrf=tok), tok, 403)
+    if not _csrf_ok(request, csrf):
+        return None, tok, _csrf_html(
+            _security_page(sess, "Request blocked (bad or missing token).", "err",
+                           csrf=tok), tok, 403)
+    return sess, tok, None
+
+
+def _save_policy(sess, prefix: str, fields: dict, request: Request) -> str:
+    """Write a group of settings and record WHAT CHANGED.
+
+    The before/after is the point: "policy.changed" with no values is a note that
+    something happened, which is the least useful thing an audit trail can hold.
+    """
+    changed = []
+    for key, value in fields.items():
+        before = _setting(prefix + key, "")
+        after = "1" if value is True else ("0" if value is False else str(value))
+        if before != after:
+            changed.append(f"{key}: {before or 'default'} \u2192 {after}")
+        _set_setting(prefix + key, after)
+    if changed:
+        audit("policy.changed", actor=sess["username"], ip=_client_ip(request),
+              detail=prefix.rstrip("_") + " \u2014 " + "; ".join(changed))
+    return "Saved." if changed else "Nothing changed."
+
+
+@app.get("/admin/security", response_class=HTMLResponse)
+def admin_security(request: Request, event: str = "", subject: str = ""):
+    sess, err = _require_super(request)
+    if err:
+        return err
+    tok = _csrf_token(request)
+    return _csrf_html(_security_page(sess, csrf=tok, event=event.strip(),
+                                     subject=subject.strip()), tok)
+
+
+@app.post("/admin/security/password")
+def admin_security_password(request: Request, csrf: str = Form(""),
+                            min_length: int = Form(10),
+                            require_upper: str = Form(""),
+                            require_lower: str = Form(""),
+                            require_digit: str = Form(""),
+                            require_symbol: str = Form(""),
+                            reject_common: str = Form(""),
+                            history: int = Form(0),
+                            max_age_days: int = Form(0)):
+    sess, tok, err = _security_guard(request, csrf)
+    if err:
+        return err
+    msg = _save_policy(sess, "pw_", {
+        "min_length": max(1, min(int(min_length), 256)),
+        "require_upper": bool(require_upper), "require_lower": bool(require_lower),
+        "require_digit": bool(require_digit), "require_symbol": bool(require_symbol),
+        "reject_common": bool(reject_common),
+        "history": max(0, min(int(history), 24)),
+        "max_age_days": max(0, min(int(max_age_days), 3650)),
+    }, request)
+    return _csrf_html(_security_page(sess, msg, "ok", csrf=tok), tok)
+
+
+@app.post("/admin/security/lockout")
+def admin_security_lockout(request: Request, csrf: str = Form(""),
+                           threshold: int = Form(0), window_minutes: int = Form(15),
+                           duration_minutes: int = Form(15)):
+    sess, tok, err = _security_guard(request, csrf)
+    if err:
+        return err
+    msg = _save_policy(sess, "lock_", {
+        "threshold": max(0, min(int(threshold), 100)),
+        "window_minutes": max(1, min(int(window_minutes), 1440)),
+        "duration_minutes": max(0, min(int(duration_minutes), 10080)),
+    }, request)
+    if threshold and not duration_minutes:
+        msg += (" Locks now last until an administrator lifts them. Resetting a "
+                "password also lifts the lock.")
+    return _csrf_html(_security_page(sess, msg, "ok", csrf=tok), tok)
+
+
+@app.post("/admin/security/sessions")
+def admin_security_sessions(request: Request, csrf: str = Form(""),
+                            idle_minutes: int = Form(0), max_per_user: int = Form(0)):
+    sess, tok, err = _security_guard(request, csrf)
+    if err:
+        return err
+    msg = _save_policy(sess, "sess_", {
+        "idle_minutes": max(0, min(int(idle_minutes), 10080)),
+        "max_per_user": max(0, min(int(max_per_user), 100)),
+    }, request)
+    return _csrf_html(_security_page(sess, msg, "ok", csrf=tok), tok)
+
+
+@app.post("/admin/security/audit")
+def admin_security_audit(request: Request, csrf: str = Form(""),
+                         retention_days: int = Form(0), max_rows: int = Form(200000)):
+    sess, tok, err = _security_guard(request, csrf)
+    if err:
+        return err
+    msg = _save_policy(sess, "audit_", {
+        "retention_days": max(0, min(int(retention_days), 3650)),
+        "max_rows": max(0, min(int(max_rows), 5000000)),
+    }, request)
+    # Apply it now rather than at the next hourly sweep: an administrator who has
+    # just shortened retention expects the trail to be shorter when the page
+    # comes back, not in fifty minutes.
+    _prune_audit(force=True)
+    return _csrf_html(_security_page(sess, msg, "ok", csrf=tok), tok)
+
+
+@app.post("/admin/security/unlock/{username}")
+def admin_security_unlock(request: Request, username: str, csrf: str = Form("")):
+    sess, tok, err = _security_guard(request, csrf)
+    if err:
+        return err
+    if not _get_user(username):
+        return _csrf_html(_security_page(sess, "No such account.", "err", csrf=tok), tok, 404)
+    _unlock_account(username, by=sess["username"], reason="unlocked by an administrator")
+    return _csrf_html(_security_page(
+        sess, f"Unlocked '{username}'. Their failed-attempt count is cleared too.",
+        "ok", csrf=tok), tok)
+
+
+@app.get("/admin/security/audit.csv")
+def admin_security_audit_csv(request: Request, event: str = "", subject: str = ""):
+    """The trail as a file. An audit record that can only be read 200 rows at a
+    time in a browser is not evidence anybody can hand to anybody."""
+    sess, err = _require_super(request)
+    if err:
+        return err
+    import csv as _csv
+    import io as _io
+    buf = _io.StringIO()
+    w = _csv.writer(buf, lineterminator="\n")
+    w.writerow(["at_utc", "epoch", "event", "actor", "account", "ip", "detail"])
+    for r in audit_rows(limit=5000, event=event.strip(), subject=subject.strip()):
+        w.writerow([_when(r["at"]), r["at"], r["event"], r["actor"], r["subject"],
+                    r["ip"], r["detail"]])
+    stamp = time.strftime("%Y%m%d", time.gmtime())
+    return Response(
+        content=buf.getvalue(), media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition":
+                 f'attachment; filename="slop-security-audit-{stamp}.csv"'})
+
+
+# ---- everyone: my own sessions --------------------------------------------
+def _sessions_page(sess, token: str, msg: str = "", kind: str = "ok",
+                   csrf: str = "") -> str:
+    rows = sessions_for(sess["username"], token)
+    sp = sess_policy()
+    hidden = f"<input type=hidden name=csrf value='{escape(csrf)}'>"
+    items = "".join(
+        "<tr><td>" + ("<b>this browser</b>" if r["current"] else escape(r["device"]))
+        + ("<div class=sub>" + escape(r["device"]) + "</div>" if r["current"] else "")
+        + "</td><td class=mono>" + escape(r["ip"] or "\u2014")
+        + "</td><td>" + _ago(r["last_seen"])
+        + "</td><td>" + _when(r["expires_at"])
+        + "</td><td>"
+        + ("<span class=sub>in use</span>" if r["current"] else
+           "<form method=post action='/account/sessions/revoke'>" + hidden
+           + f"<input type=hidden name=token_hash value='{escape(r['token_hash'])}'>"
+           + "<button type=submit>Sign out</button></form>")
+        + "</td></tr>"
+        for r in rows)
+    body = (
+        "<h1>Your sessions</h1>"
+        "<p class=sub>Every browser signed in as "
+        + escape(sess["username"]) + ". <b>Device</b> is what the browser says it "
+        "is &mdash; a claim, not something SLOP can verify, so an unfamiliar row is "
+        "worth ending even if the name looks ordinary.</p>"
+        + _msg(msg, kind)
+        + "<fieldset><legend>Signed in</legend>"
+        + "<table><thead><tr><th>Device</th><th>From</th><th>Last used</th>"
+          "<th>Expires</th><th></th></tr></thead><tbody>" + items + "</tbody></table>"
+        + ("<form method=post action='/account/sessions/revoke-others'>" + hidden
+           + "<button type=submit>Sign out everywhere else</button></form>"
+           if len(rows) > 1 else "")
+        + "</fieldset>"
+        + "<p class=sub>"
+        + (f"Sessions end after {sp['idle_minutes']} minutes idle, and " if sp["idle_minutes"]
+           else "Sessions end ")
+        + f"at most {SESSION_TTL // 3600} hours after signing in."
+        + (f" This account keeps at most {sp['max_per_user']} at once." if sp["max_per_user"] else "")
+        + " <a href='/account'>Your account \u2192</a></p>"
+    )
+    return _page("Your sessions \u00b7 SLOP", body, wide=True)
+
+
+@app.get("/account/sessions", response_class=HTMLResponse)
+def account_sessions(request: Request):
+    sess = _current(request)
+    if not sess:
+        return RedirectResponse("/login?" + urlencode({"next": "/account/sessions"}),
+                                status_code=302)
+    tok = _csrf_token(request)
+    return _csrf_html(
+        _sessions_page(sess, request.cookies.get(COOKIE) or "", csrf=tok), tok)
+
+
+@app.post("/account/sessions/revoke")
+def account_sessions_revoke(request: Request, token_hash: str = Form(""),
+                            csrf: str = Form("")):
+    sess = _current(request)
+    if not sess:
+        return RedirectResponse("/login", status_code=302)
+    tok = _csrf_token(request)
+    mine = request.cookies.get(COOKIE) or ""
+    if not _origin_ok(request) or not _csrf_ok(request, csrf):
+        return _csrf_html(_sessions_page(sess, mine, "Request blocked.", "err", csrf=tok),
+                          tok, 403)
+    # Scoped to this account: a copied or guessed hash must not be usable to sign
+    # somebody else out.
+    if not revoke_session_hash(sess["username"], token_hash.strip()):
+        return _csrf_html(_sessions_page(
+            sess, "That session has already ended.", "err", csrf=tok), tok, 404)
+    audit("session.revoked", actor=sess["username"], subject=sess["username"],
+          ip=_client_ip(request), detail="one session signed out from the account page")
+    return _csrf_html(_sessions_page(sess, mine, "Signed that session out.", "ok",
+                                     csrf=tok), tok)
+
+
+@app.post("/account/sessions/revoke-others")
+def account_sessions_revoke_others(request: Request, csrf: str = Form("")):
+    """Sign out everywhere else. The one control that matters when somebody
+    thinks their password has been seen: it ends every other browser without
+    ending the one they are using to do it."""
+    sess = _current(request)
+    if not sess:
+        return RedirectResponse("/login", status_code=302)
+    tok = _csrf_token(request)
+    mine = request.cookies.get(COOKIE) or ""
+    if not _origin_ok(request) or not _csrf_ok(request, csrf):
+        return _csrf_html(_sessions_page(sess, mine, "Request blocked.", "err", csrf=tok),
+                          tok, 403)
+    with _db() as c:
+        cur = c.execute("DELETE FROM sessions WHERE username=? AND token_hash<>?",
+                        (sess["username"], _sha(mine)))
+        gone = cur.rowcount
+    audit("session.revoked_all", actor=sess["username"], subject=sess["username"],
+          ip=_client_ip(request), detail=f"{gone} other session(s) signed out")
+    return _csrf_html(_sessions_page(
+        sess, f"Signed out {gone} other session(s).", "ok", csrf=tok), tok)
 
 
 @app.get("/admin/settings", response_class=HTMLResponse)

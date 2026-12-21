@@ -47,6 +47,20 @@ GUARDS = {
     "_session_or_401", "_require_super", "_require_platform_admin", "_current",
     "current", "identity", "_identity", "_as_admin", "_as_superuser",
     "_require_login", "_access_guard", "validate_session",
+    # The IdP's session cookie, resolved to a row: expiry, idle timeout and the
+    # last-seen touch all live in here, so a route that calls it has an
+    # authenticated user or None. Named deliberately -- the security-controls
+    # work added nine routes that use it and the two helpers below.
+    "_resolve_session",
+    # ...the superuser-only Security settings. Wraps _require_super (above) and
+    # adds the origin and CSRF checks, so it is strictly stronger than the name
+    # it delegates to.
+    "_security_guard",
+    # ...and the second factor during sign-in. The pending-MFA cookie is issued
+    # ONLY after a correct password, so resolving it establishes which account
+    # is half-way through signing in. That is who is asking, and /login/mfa is
+    # throttled per IP and per username on top.
+    "_resolve_pending_mfa",
     # api / agent / machine credentials
     "require_api_key", "require_api_key_or_gateway", "verify_agent",
     "_verify_agent", "require_agent", "verify_agent_secret", "_require_agent",

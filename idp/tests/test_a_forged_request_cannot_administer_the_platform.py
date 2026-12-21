@@ -98,6 +98,23 @@ PAYLOADS = {
     ("POST", "/admin/tls/install"): {"cert": "-----BEGIN CERTIFICATE-----\nx\n",
                                      "key": "-----BEGIN PRIVATE KEY-----\nx\n"},
     ("POST", "/admin/tls/remove"): {},
+    # The security posture. A forged request to any of these is worth having:
+    # a one-character minimum, lockout turned off, idle timeout removed, or an
+    # audit retention of one day — each of them weakens the platform quietly and
+    # looks, afterwards, like a decision somebody made.
+    ("POST", "/admin/security/password"): {"min_length": "1", "history": "0",
+                                           "max_age_days": "0"},
+    ("POST", "/admin/security/lockout"): {"threshold": "0", "window_minutes": "15",
+                                          "duration_minutes": "0"},
+    ("POST", "/admin/security/sessions"): {"idle_minutes": "0", "max_per_user": "0"},
+    ("POST", "/admin/security/audit"): {"retention_days": "1", "max_rows": "1"},
+    # Unlocking an account an attacker has just locked out is how they get a
+    # brute-force attempt back.
+    ("POST", "/admin/security/unlock/{username}"): {},
+    # Signing somebody out is a denial of service they would notice; signing
+    # EVERY other session out is how an attacker keeps a stolen one alone.
+    ("POST", "/account/sessions/revoke"): {"token_hash": "0" * 64},
+    ("POST", "/account/sessions/revoke-others"): {},
 }
 # Stand-ins for path parameters. The targets are the victim account and the
 # org/group/grant created in the fixture, so a hit would be visible.

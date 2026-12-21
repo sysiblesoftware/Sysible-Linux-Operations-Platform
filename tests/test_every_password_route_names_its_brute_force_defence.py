@@ -49,6 +49,12 @@ VERBS = {"post", "put", "patch"}
 _GUARDED = re.compile(
     r"Depends\(|require_\w+|_require_\w+|current_user|_current\(|session_user|"
     r"_admin_guard|_access_guard|gateway_identity|_authed|require_session|"
+    # The IdP's own session-cookie resolver. /account/mfa/disable asks for the
+    # password AGAIN on top of a live session -- so that a borrowed open browser
+    # cannot take the second factor off -- which made it look to this detector
+    # like an unauthenticated password route. It redirects to /login without a
+    # session; the brute-force question does not apply to it.
+    r"_resolve_session|"
     r"_session_user|verify_token|_need_auth")
 
 # The inventory. Key: (file, route). Value: the defence an attacker cannot route
