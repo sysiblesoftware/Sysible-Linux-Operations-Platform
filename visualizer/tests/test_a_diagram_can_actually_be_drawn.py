@@ -1787,3 +1787,154 @@ def test_the_corners_are_rounded(stacked):
     pg, errors = stacked
     d = pg.evaluate("""() => dEdgeGeom(dDoc.edges.find(e => e.id === 'across')).d""")
     assert "Q" in d, f"no rounded corner in a route that turns: {d}"
+
+
+# ---------------------------------------------------------------------------
+# Connect, pressed first
+# ---------------------------------------------------------------------------
+#
+#     "This says choose a shape but I don't see any shapes."
+#
+# Sent with a screenshot of this canvas holding three VMs, one of them visibly
+# selected, showing TWO instructions at once: an amber "Select the shape to
+# connect FROM first." above a toolbar reading "Now click the shape to connect
+# it to."
+#
+# Two faults, and the second is why the first was ever seen. Pressing Connect
+# without a selection was a REFUSAL rather than an action, so the button's own
+# invitation was a dead end unless you already knew the order. And a notice,
+# once shown, was never taken down — so the refusal from that first press sat
+# there while the toolbar, after a second press, said the opposite.
+#
+# The word is the third: nothing this console draws is called a shape. The
+# picker offers Server, VM, Router, Zone, Note.
+
+def _hint(pg):
+    return pg.eval_on_selector("#diag-hint", "e => e.textContent")
+
+
+def _notices(pg):
+    return pg.eval_on_selector("#msgs", "e => e.textContent.trim()")
+
+
+def test_connect_can_be_pressed_before_anything_is_chosen(page):
+    """The reported dead end. Pressing it with nothing selected used to refuse
+    and do nothing; it arms, and the hint says what to click."""
+    pg, errors, _ = page
+    _open_diagrams(pg)
+    pg.keyboard.press("Escape")                  # nothing selected
+    pg.click("#diag-connect")
+    assert pg.get_attribute("#diag-connect", "aria-pressed") == "true", \
+        "Connect did not arm when pressed with nothing selected"
+    assert "where the line starts" in _hint(pg), _hint(pg)
+    assert "FROM first" not in _notices(pg), _notices(pg)
+    pg.keyboard.press("Escape")
+    assert not errors, errors
+
+
+def test_the_two_ends_are_clicked_in_order(page):
+    """Press, click where it starts, click where it ends. No prior selection,
+    which is the order the button invites and the one that used to fail."""
+    pg, errors, _ = page
+    _open_diagrams(pg)
+    pg.select_option("#diag-kind", "router")
+    pg.click("#diag-add")
+    pg.select_option("#diag-kind", "firewall")
+    pg.click("#diag-add")
+    ids = _shapes(pg)
+    before = pg.eval_on_selector_all("#diag-svg .dedge", "e => e.length")
+
+    # Pull them apart first. dAdd jitters each new shape by (n % 6) * 18px
+    # against a 120px box, so two added in a row overlap almost completely and
+    # a click at the centre of the lower one lands on the upper one -- which
+    # would make this test pass or fail on stacking order rather than on the
+    # thing it is about.
+    top = _box(pg, ids[-1])
+    pg.mouse.move(top["x"] + top["width"] / 2, top["y"] + top["height"] / 2)
+    pg.mouse.down()
+    pg.mouse.move(top["x"] + top["width"] / 2 + 260,
+                  top["y"] + top["height"] / 2 + 150, steps=10)
+    pg.mouse.up()
+
+    pg.keyboard.press("Escape")
+    pg.click("#diag-connect")
+    a = _box(pg, ids[-2])
+    pg.mouse.click(a["x"] + a["width"] / 2, a["y"] + a["height"] / 2)
+    # Still armed, and now asking for the other end rather than for the same
+    # thing again.
+    assert pg.get_attribute("#diag-connect", "aria-pressed") == "true"
+    assert "where the line ends" in _hint(pg), _hint(pg)
+
+    b = _box(pg, ids[-1])
+    pg.mouse.click(b["x"] + b["width"] / 2, b["y"] + b["height"] / 2)
+    after = pg.eval_on_selector_all("#diag-svg .dedge", "e => e.length")
+    assert after == before + 1, f"no line was drawn: {before} -> {after}"
+    assert pg.get_attribute("#diag-connect", "aria-pressed") == "false", \
+        "the button is still lit after the line was drawn"
+    assert not errors, errors
+
+
+def test_the_old_order_still_works(page):
+    """Selecting first and then pressing Connect skips a click, and people who
+    learned it that way must not have it taken away."""
+    pg, errors, _ = page
+    _open_diagrams(pg)
+    ids = _shapes(pg)
+    before = pg.eval_on_selector_all("#diag-svg .dedge", "e => e.length")
+    a = _box(pg, ids[0])
+    pg.mouse.click(a["x"] + a["width"] / 2, a["y"] + a["height"] / 2)
+    pg.click("#diag-connect")
+    assert "where the line ends" in _hint(pg), (
+        "a selected shape was not taken as the start")
+    b = _box(pg, ids[1])
+    pg.mouse.click(b["x"] + b["width"] / 2, b["y"] + b["height"] / 2)
+    assert pg.eval_on_selector_all("#diag-svg .dedge", "e => e.length") == before + 1
+    assert not errors, errors
+
+
+def test_escape_leaves_connect_mode(page):
+    pg, errors, _ = page
+    _open_diagrams(pg)
+    pg.click("#diag-connect")
+    assert pg.get_attribute("#diag-connect", "aria-pressed") == "true"
+    pg.keyboard.press("Escape")
+    assert pg.get_attribute("#diag-connect", "aria-pressed") == "false"
+    assert "where the line" not in _hint(pg), _hint(pg)
+    assert not errors, errors
+
+
+def test_pressing_connect_takes_down_a_stale_notice(page):
+    """THE CONTRADICTION IN THE SCREENSHOT. A notice is about one action and
+    nothing ever removed it, so a refusal stayed on screen under a toolbar that
+    had moved on."""
+    pg, errors, _ = page
+    _open_diagrams(pg)
+    pg.evaluate("() => { const b = document.querySelector('#msgs');"
+                " b.innerHTML = '<div class=msg>something from a minute ago</div>'; }")
+    assert "minute ago" in _notices(pg)
+    pg.click("#diag-connect")
+    assert "minute ago" not in _notices(pg), (
+        "a notice from an earlier action survived into this one")
+    pg.keyboard.press("Escape")
+    assert not errors, errors
+
+
+def test_the_console_never_tells_an_operator_to_click_a_shape():
+    """Nothing on this canvas is labelled one. Being told to pick a shape in
+    front of three VMs is what produced "I don't see any shapes"."""
+    import pathlib
+    import re as _re
+    src = pathlib.Path(HERE, "backend", "ui.py").read_text(encoding="utf-8")
+    # COMMENTS ARE NOT WHAT THE OPERATOR READS, and this file's own comments
+    # quote the wording being retired in order to explain why. Strip the block
+    # and line comments and the Python ones; what is left is strings, which is
+    # what reaches the screen.
+    visible = _re.sub(r"/\*.*?\*/", "", src, flags=_re.S)
+    visible = _re.sub(r"(?m)^\s*(//|#).*$", "", visible)
+    for phrase in ("the shape to connect", "Add a shape", "click the shape",
+                   "Select a shape", "Label for this shape"):
+        assert phrase not in visible, \
+            f"the console still says {phrase!r} to the operator"
+    # ...and the internal vocabulary is untouched: these are shapes in the
+    # document, and renaming the data model was never the point.
+    assert "dDoc.shapes" in src and "SHAPE_KINDS" in src

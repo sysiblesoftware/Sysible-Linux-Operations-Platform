@@ -267,7 +267,7 @@ function showHome(){
     +'posture as a second lens. Click a host to open it in the Controller.',
     '', ()=>select(TOPO)));
   g.appendChild(card(ICON_DIAG,'Architecture diagrams',
-    'Draw how this estate is put together \u2014 shapes, zones and labelled '
+    'Draw how this estate is put together \u2014 hosts, zones and labelled '
     +'connections \u2014 and export it as SVG or PNG. Saved here, so the next '
     +'person opens the same picture.',
     '', ()=>showDiagrams()));
@@ -1005,6 +1005,19 @@ let dList = [], dCur = null, dDoc = { shapes: [], edges: [], view: {} };
 let dSel = null, dDirty = false, dCanWrite = false;
 let dPan = { x: 0, y: 0 }, dZoom = 1;
 let dDrag = null, dConnectFrom = null;
+/* CONNECT IS A MODE, and dConnectFrom is only how far through it you are.
+ *
+ * It used to be one variable: pressing Connect with nothing selected was a
+ * REFUSAL -- "Select the shape to connect FROM first." -- so the button's own
+ * invitation was a dead end, and the only way to use it was to know the order
+ * in advance. Reported, with a screenshot of that refusal still on screen
+ * underneath "Now click the shape to connect it to", as "This says choose a
+ * shape but I don't see any shapes".
+ *
+ * Armed, the first click on the canvas picks the start and the second picks
+ * the end, which is what every drawing tool does. Selecting first and then
+ * pressing Connect still works and skips a click. */
+let dConnectOn = false;
 let dSeq = 0;
 
 function dNewId(p) { dSeq += 1; return p + Date.now().toString(36) + '-' + dSeq; }
@@ -1653,15 +1666,23 @@ function dHint() {
       + 'Ctrl+Enter saves · Esc cancels';
     return;
   }
-  st.textContent = dConnectFrom
-    ? 'Now click the shape to connect it to. Esc cancels.'
+  /* NOT "shape". Nothing this console draws is labelled one: the picker offers
+   * Server, VM, Router, Zone, Note; the canvas shows those with their names
+   * under them. Being told to click a shape when there are none on screen with
+   * that name is how "I don't see any shapes" happened, in front of a canvas
+   * holding three. The gesture is described instead of the object named. */
+  st.textContent = dConnectOn
+    ? (dConnectFrom
+        ? 'Connect · now click where the line ends · Esc cancels'
+        : 'Connect · click where the line starts · Esc cancels')
     : (dSel && dSel.kind === 'edge'
         ? 'Drag an end square to move it · the round one moves the line · '
           + 'Note writes on it · Delete removes'
         : (dSel ? 'Enter renames · Delete removes · drag the corner to resize'
                 : (dDoc.shapes.length
-                    ? 'Drag from the edge of a shape to another to join them.'
-                    : 'Add a shape to start.')));
+                    ? 'Drag from the edge of one icon to another to join them · '
+                      + 'or press Connect'
+                    : 'Pick something from the list on the left and press Add.')));
 }
 
 /* --------------------------------------------------------------- the mouse */
@@ -1730,6 +1751,16 @@ function dPaintSelection() {
 function dBarForSelection() {
   const nb = $('#diag-note-btn');
   if (nb) nb.disabled = !(dCanWrite && dSel && dSel.kind === 'edge');
+}
+
+/* Leaving connect mode, from anywhere: the button, Esc, a finished line.
+ * Three copies of these four lines is how aria-pressed came to disagree with
+ * what the canvas was doing. */
+function dConnectOff() {
+  dConnectOn = false;
+  dConnectFrom = null;
+  const b = $('#diag-connect');
+  if (b) b.setAttribute('aria-pressed', 'false');
 }
 
 function dSelect(kind, id) {
@@ -1840,13 +1871,19 @@ function dOnDown(evt) {
   }
   if (shape) {
     const id = shape.getAttribute('data-id');
-    if (dConnectFrom) {
+    if (dConnectOn) {
+      if (!dConnectFrom) {
+        // First click: where the line starts. It stays in connect mode and the
+        // hint changes, so the next click finishes the job.
+        dConnectFrom = id;
+        dRender();
+        return;
+      }
       if (dConnectFrom !== id) {
         dDoc.edges.push({ id: dNewId('e'), from: dConnectFrom, to: id, label: '' });
         dMark(true);
       }
-      dConnectFrom = null;
-      $('#diag-connect').setAttribute('aria-pressed', 'false');
+      dConnectOff();
       dRender();                 // a new line is a new element
       dSelect('shape', id);
       return;
@@ -2038,7 +2075,7 @@ function dRenameSelected() {
   if (dSel.kind === 'edge') { dEditNote(dSel.id); return; }
   const it = dShape(dSel.id);
   if (!it) return;
-  const next = prompt('Label for this shape', it.label || '');
+  const next = prompt('Name for this', it.label || '');
   if (next === null) return;
   it.label = next.trim();
   dMark(true);
@@ -2136,8 +2173,7 @@ function dKey(evt) {
   const t = evt.target.tagName;
   if (t === 'INPUT' || t === 'TEXTAREA' || t === 'SELECT') return;
   if (evt.key === 'Escape') {
-    dConnectFrom = null;
-    const b = $('#diag-connect'); if (b) b.setAttribute('aria-pressed', 'false');
+    dConnectOff();
     dSelect(null);
   } else if (evt.key === 'Delete' || evt.key === 'Backspace') {
     if (dSel) { evt.preventDefault(); dDeleteSelected(); }
@@ -2308,6 +2344,15 @@ function dNote(text, kind) {
   box.appendChild(el('div', 'msg ' + (kind === 'err' ? 'err' : 'note'), text));
 }
 
+/* A notice is about ONE action, and nothing ever took it down again. A refusal
+ * from a minute ago therefore sat above the toolbar while the toolbar said
+ * something else entirely -- the console telling you to pick one first,
+ * directly over its own instruction to click the one to join it to. */
+function dNoteClear() {
+  const box = $('#msgs');
+  if (box) box.innerHTML = '';
+}
+
 async function dSend(method, path, body) {
   const r = await fetch(U(path), {
     method: method,
@@ -2353,6 +2398,7 @@ async function dOpen(id) {
   const doc = dCur.doc || {};
   dDoc = { shapes: doc.shapes || [], edges: doc.edges || [], view: doc.view || {} };
   dSel = null;
+  dConnectOn = false;
   dConnectFrom = null;
   if (dCur.damaged) {
     dNote('This diagram’s stored drawing could not be read, so it has opened '
@@ -2414,7 +2460,7 @@ async function dSave() {
  * was given to rescue. The only honest thing Save can do here is save. */
 async function dSaveAsNew() {
   if (!dDoc.shapes.length && !dDoc.edges.length) {
-    dNote('There is nothing on the canvas to save yet. Add a shape, or pick a '
+    dNote('There is nothing on the canvas to save yet. Add something, or pick a '
           + 'diagram from the list to open one.', 'note');
     return;
   }
@@ -2753,10 +2799,18 @@ function dWire() {
   $('#diag-png-btn').onclick = dExportPng;
   $('#diag-connect').onclick = () => {
     if (!dCanWrite) return;
-    if (dConnectFrom) { dConnectFrom = null; }
-    else if (dSel && dSel.kind === 'shape') { dConnectFrom = dSel.id; }
-    else { dNote('Select the shape to connect FROM first.', 'note'); return; }
-    $('#diag-connect').setAttribute('aria-pressed', dConnectFrom ? 'true' : 'false');
+    if (dConnectOn) { dConnectOff(); }
+    else {
+      dConnectOn = true;
+      // Already picked something? Then that is the start, and this is one
+      // click shorter. Otherwise the canvas asks for both ends.
+      dConnectFrom = (dSel && dSel.kind === 'shape') ? dSel.id : null;
+      // A refusal left on screen from some earlier action is not about this
+      // one, and the pair of them is how the console came to say "select one
+      // first" directly above "now click the one to join it to".
+      dNoteClear();
+      $('#diag-connect').setAttribute('aria-pressed', 'true');
+    }
     dRender();
   };
 
@@ -3008,7 +3062,11 @@ def page(user: str, role: str) -> str:
         "<button id=diag-add-note title='A label or caption'>Note</button>"
         "</span>"
         "<button id=diag-connect aria-pressed=false "
-        "title='Select a shape, press Connect, then click the shape to join it to'>"
+        # The order used to be load-bearing -- "Select a shape, press Connect,
+        # then click the shape to join it to" -- and getting it wrong was a
+        # refusal rather than a prompt. Either order works now.
+        "title='Draw a line: press this, then click where it starts and where "
+        "it ends'>"
         "Connect</button>"
         "<button id=diag-seed title='Draw the fleet the Controller knows about \u2014 "
         "hosts grouped by environment or network, guests under their hypervisor. "
