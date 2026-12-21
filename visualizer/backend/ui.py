@@ -13,13 +13,22 @@ from html import escape
 from . import build_info
 
 _CSS = """
+/* The platform palette, written down once in portal/brand/tokens.json and
+   pinned by test. This console was not in that file: the guard that catches a
+   new surface looks at the built consoles' stylesheets and at the portal's,
+   and this one inlines its sheet in Python the way the IdP does — so nothing
+   held it and it drifted. --muted was #93a1b5 against #9aa7bd, --faint
+   #6f7d92 against #7d8ca3, --ok #4caf5a against #63c869, and there was no
+   --on-accent at all, so a label on a coloured fill was white at 3.30:1. */
 :root{--bg:#0d1117;--panel:#131923;--panel2:#1a212d;--line:#26303f;
---text:#e6edf5;--muted:#93a1b5;--faint:#6f7d92;--accent:#43a047;--accent2:#5580ee;
---ok:#4caf5a;--err:#e5534b;--amber:#e0a83b;--field:#0d1320;
+--text:#e6edf5;--muted:#9aa7bd;--faint:#7d8ca3;--accent:#43a047;--accent2:#5580ee;
+--on-accent:#0d1117;
+--ok:#63c869;--err:#e5534b;--amber:#e0a83b;--field:#0d1320;
 --font:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;
 --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;--topo:url(/brand/topo-dark.svg);}
 :root[data-theme="light"]{--bg:#eef1f6;--panel:#fff;--panel2:#f3f5f9;--line:#dbe1ea;
---text:#1b2431;--muted:#5b6675;--faint:#8794a4;--accent:#2f8a37;--accent2:#2f6fe0;
+--text:#1b2431;--muted:#5b6675;--faint:#75818f;--accent:#2f8a37;--accent2:#2f6fe0;
+--on-accent:#fff;--ok:#2f8a37;
 --field:#fff;--topo:url(/brand/topo-light.svg);}
 *{box-sizing:border-box}
 /* Our own .bar/.tabs are display:flex, which OUTRANKS the user agent's
@@ -103,7 +112,7 @@ border-radius:10px;overflow:auto;font-family:var(--mono);font-size:12.5px;line-h
 border-radius:8px;padding:.4em .7em;font:inherit;font-size:13px;cursor:pointer}
 .bar .chip .n{color:var(--faint);font-size:11px;margin-left:.3em}
 .bar .chip:hover{color:var(--text);border-color:var(--muted)}
-.bar .chip.on{background:var(--accent);border-color:var(--accent);color:#fff}
+.bar .chip.on{background:var(--accent);border-color:var(--accent);color:var(--on-accent)}
 .bar .chip.on .n{color:#fff;opacity:.8}
 td.src{color:var(--muted);white-space:nowrap}
 .bar label.chk{display:flex;align-items:center;gap:.35em;color:var(--muted);font-size:12.5px;cursor:pointer}

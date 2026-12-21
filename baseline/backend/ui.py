@@ -20,15 +20,51 @@ from html import escape
 from . import build_info
 
 _CSS = """
-:root{--bg:#0d1117;--panel:#131923;--panel2:#1a212d;--line:#26303f;
---text:#e6edf5;--muted:#93a1b5;--faint:#6f7d92;--accent:#43a047;--accent2:#5580ee;
---ok:#4caf5a;--err:#e5534b;--amber:#e0a83b;--field:#0d1320;
---font:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;
---mono:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;--topo:url(/brand/topo-dark.svg);}
+/* ---- the platform palette ------------------------------------------------
+   These values are NOT this console's to choose. They are written down once in
+   portal/brand/tokens.json and pinned by test — but that test only knew about
+   five surfaces, because the guard that is supposed to catch a new one globs
+   only the built consoles' stylesheets and portal/style.css. Baseline,
+   Flashback and the Visualizer inline their stylesheet in Python, the way the
+   IdP does, so nothing pinned them and they drifted quietly: --muted here was
+   #93a1b5 against the platform's #9aa7bd, --faint #6f7d92 against #7d8ca3,
+   --ok #4caf5a against --green-bright #63c869, and there was no --on-accent at
+   all, so a primary button put white on green at 3.30:1 — below the AA floor
+   the palette file names explicitly.
 
-:root[data-theme="light"]{--bg:#eef1f6;--panel:#fff;--panel2:#f3f5f9;--line:#dbe1ea;
---text:#1b2431;--muted:#5b6675;--faint:#8794a4;--accent:#2f8a37;--accent2:#2f6fe0;
---field:#fff;--topo:url(/brand/topo-light.svg);}
+   Reported as "This UI is ugly. I want something more similar to slep or
+   controller", which is what happens when four of seven surfaces share a look
+   and three do not. All three are listed in tokens.json now. */
+:root{
+--bg:#0d1117;--panel:#131923;--panel-2:#1a212d;--border:#26303f;
+--border-strong:#33405a;--text:#e6edf5;--muted:#9aa7bd;--faint:#7d8ca3;
+--accent:#43a047;--accent-soft:rgba(67,160,71,.15);--accent-line:rgba(67,160,71,.32);
+--on-accent:#0d1117;--accent2:#5580ee;
+--green-bright:#63c869;--red:#e5534b;--amber:#e0a83b;
+--rail-bg:#0a0d13;--field:#131923;--row-hover:#1a212d;
+--btn:#1a2233;--btn-hover:#24304a;--btn-border:#33405a;--btn-text:#ffffff;
+--shadow:rgba(0,0,0,.5);
+--topo:url(/brand/topo-dark.svg);
+/* ---- the shared scale, the Controller's, so a 14px row here is a 14px row
+   there and a card's padding does not change between consoles. */
+--sp-1:4px;--sp-2:8px;--sp-3:12px;--sp-4:16px;--gutter:26px;
+--r-xs:4px;--r-sm:6px;--r-md:10px;--r-pill:999px;
+--fs-xs:11px;--fs-sm:12.5px;--fs-md:14px;--fs-lg:17px;--fs-xl:21px;
+--font:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;
+--mono:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;
+/* Names the four hundred rules below already use. Aliases, so adopting the
+   platform's spelling did not mean rewriting every one of them. */
+--line:var(--border);--panel2:var(--panel-2);--ok:var(--green-bright);--err:var(--red);
+}
+
+:root[data-theme="light"]{--bg:#eef1f6;--panel:#fff;--panel-2:#f3f5f9;--border:#dbe1ea;
+--border-strong:#c3ccd9;--text:#1b2431;--muted:#5b6675;--faint:#75818f;
+--accent:#2f8a37;--accent-soft:rgba(47,138,55,.12);--accent-line:rgba(47,138,55,.3);
+--on-accent:#fff;--accent2:#2f6fe0;--green-bright:#2f8a37;
+--rail-bg:#e6eaf1;--field:#fff;--row-hover:#eef1f6;
+--btn:#fff;--btn-hover:#f3f5f9;--btn-border:#c3ccd9;--btn-text:#1b2431;
+--shadow:rgba(16,24,40,.14);
+--topo:url(/brand/topo-light.svg);}
 
 *{box-sizing:border-box}
 
@@ -38,28 +74,55 @@ html,body{margin:0;height:100%}
    calc(100vh - 51px) — the header's height, written down — so anything else
    above it (the message bar, and now the apply panel) pushed the bottom of
    the page off the screen. */
-body{background:var(--topo) center / cover no-repeat fixed,
-radial-gradient(70% 55% at 15% -10%,rgba(67,160,71,.12),transparent 60%) fixed,
-radial-gradient(70% 60% at 100% 110%,rgba(85,128,238,.09),transparent 55%) fixed,
-var(--bg);color:var(--text);font-family:var(--font);font-size:14px;
+body{background:var(--bg);color:var(--text);font-family:var(--font);
+font-size:var(--fs-md);-webkit-font-smoothing:antialiased;
 display:flex;flex-direction:column;overflow:hidden}
+
+/* THE TOPO GOES BEHIND EVERYTHING, on its own layer at z-index -1 — the same
+   rule, to the pixel, that the Controller and SLEP use. It used to be painted
+   onto `body` itself, so the console's own panels were sitting ON the artwork
+   rather than above it and every gap between them showed contour lines. */
+body::before{content:"";position:fixed;inset:0;z-index:-1;pointer-events:none;
+background:
+var(--topo) center / cover no-repeat,
+radial-gradient(70% 55% at 15% -10%,rgba(67,160,71,.12),transparent 60%),
+radial-gradient(70% 60% at 100% 110%,rgba(85,128,238,.09),transparent 55%);}
 
 a{color:var(--accent2);text-decoration:none}
 
-.head{display:flex;align-items:center;gap:.6em;padding:.7em 1em;border-bottom:1px solid var(--line);
+.head{display:flex;align-items:center;gap:var(--sp-3);padding:0 var(--gutter);
+height:52px;flex:none;border-bottom:1px solid var(--border);
 background:var(--panel);position:sticky;top:0;z-index:5}
 
-.head .brand{font-size:16px}.head .brand b{color:var(--accent)}
+.head .brand{font-size:var(--fs-md);font-weight:600;letter-spacing:-.01em;
+display:flex;align-items:center;gap:.45em}
+.head .brand b{color:var(--accent);font-weight:600}
+/* The product, then what it is for, at the weight of a subtitle rather than of
+   the name. One 16px run of "Sysible Baseline — desired-state configuration"
+   made the sentence the loudest thing on a page whose job is the fleet. */
+.head .brand .sub{color:var(--faint);font-weight:400;font-size:var(--fs-sm)}
 
-.head .who{margin-left:auto;color:var(--muted);font-size:12.5px}
+.head .who{margin-left:auto;color:var(--muted);font-size:var(--fs-sm)}
 
-.head a.back{color:var(--muted);font-size:12.5px}
+.head a.back{color:var(--muted);font-size:var(--fs-sm)}
 
-.msg{margin:.4em .6em;padding:.5em .7em;border-radius:8px;font-size:12.5px}
-
-.msg.ok{background:rgba(76,175,90,.12);color:var(--ok)}
-
-.msg.err{background:rgba(229,83,75,.12);color:var(--err)}
+/* ---- toasts -------------------------------------------------------------
+   This was a full-bleed strip across the top of the page: it pushed the whole
+   console down when it appeared, it was as wide as the window whatever it had
+   to say, and a one-line "saved" got the same 1600px as a seven-host failure.
+   The Controller's shape instead — a stack in the corner, each one a card. */
+.toasts{position:fixed;right:var(--gutter);bottom:var(--gutter);z-index:60;
+display:flex;flex-direction:column;gap:var(--sp-2);max-width:min(42rem,46vw);
+pointer-events:none}
+.msg{pointer-events:auto;background:var(--panel);border:1px solid var(--border);
+border-left:3px solid var(--muted);border-radius:var(--r-md);
+padding:11px 13px;font-size:var(--fs-sm);line-height:1.5;color:var(--text);
+box-shadow:0 8px 24px var(--shadow);display:flex;gap:var(--sp-3);align-items:flex-start}
+.msg .x{margin-left:auto;flex:none;background:none;border:0;color:var(--faint);
+cursor:pointer;font-size:14px;line-height:1;padding:0 2px}
+.msg .x:hover{color:var(--text)}
+.msg.ok{border-left-color:var(--accent)}
+.msg.err{border-left-color:var(--red)}
 
 /* ---- Baseline's own layout, on the shared ground above ------------------ */
 /* A LEFT RAIL AND ONE VIEW. This is the shape SLEP and the Sysible Controller
@@ -82,29 +145,53 @@ background:var(--panel);position:sticky;top:0;z-index:5}
    the middle column — the event rules, the run history — are sections in their
    own right now, which is what they always were. */
 .shell{display:flex;flex:1 1 auto;min-height:0}
-.rail{width:216px;flex:none;background:var(--panel);border-right:1px solid var(--line);
-display:flex;flex-direction:column;padding:.75em .5em .6em;gap:.1em;overflow:auto}
-.rail-item{display:flex;align-items:center;gap:.6em;width:100%;text-align:left;
-background:transparent;border:0;border-left:2px solid transparent;border-radius:0 8px 8px 0;
-color:var(--muted);font-family:inherit;font-size:13px;padding:.5em .7em;cursor:pointer}
-.rail-item:hover{background:var(--panel2);color:var(--text);border-color:transparent;
-border-left-color:transparent}
-.rail-item.on{background:var(--panel2);color:var(--text);font-weight:600;
-border-left-color:var(--accent)}
+/* THE RAIL IS DARKER THAN THE GROUND, not the same colour as the cards beside
+   it. On --panel it was the same surface as every card in the view, so it read
+   as a floating list rather than as the edge of the window. --rail-bg is what
+   the Controller and SLEP both use for exactly this. */
+.rail{width:216px;flex:none;background:var(--rail-bg);border-right:1px solid var(--border);
+display:flex;flex-direction:column;padding:var(--sp-4) var(--sp-3);gap:var(--sp-1);
+overflow:auto}
+.rail-item{display:flex;align-items:center;gap:var(--sp-3);width:100%;text-align:left;
+background:transparent;border:0;border-left:2px solid transparent;border-radius:var(--r-md);
+color:var(--muted);font-family:inherit;font-size:var(--fs-md);
+padding:9px 11px;cursor:pointer}
+/* The icon. Every rail in this platform has one per item; this rail had none,
+   which is most of why it read as a list of links rather than as navigation. */
+.rail-item svg{width:16px;height:16px;flex:none;opacity:.85}
+/* The shared button rule centres its content — correct for a button, wrong for
+   a row of navigation, where it left every label at a different indent
+   depending on how long it was. */
+.rail-item{justify-content:flex-start}
+.rail-item>span:not(.cnt){flex:1 1 auto;text-align:left}
+.rail-item:hover{background:var(--row-hover);color:var(--text)}
+.rail-item.on{background:var(--accent-soft);color:var(--text);
+border-left-color:var(--accent);border-radius:0 var(--r-md) var(--r-md) 0}
+.rail-item.on svg{color:var(--accent);opacity:1}
 /* The count carries the WORST thing in that section, not just how many there
    are: "16" beside Hosts and "16" in red when three of them are failing are
    different messages, and the second is the one worth walking past. */
-.rail-item .cnt{margin-left:auto;font-size:11px;color:var(--faint);font-family:var(--mono)}
+.rail-item .cnt{margin-left:auto;font-size:var(--fs-xs);color:var(--faint);
+font-family:var(--mono)}
 .rail-item .cnt.err{color:var(--err)}
 .rail-item .cnt.amber{color:var(--amber)}
-.rail-foot{margin-top:auto;padding-top:.7em;border-top:1px solid var(--line);
-color:var(--faint);font-size:11.5px;padding-left:.7em}
-.view{flex:1 1 auto;min-width:0;overflow:auto;padding:1.1em 1.3em 3em}
+.rail-foot{margin-top:auto;padding-top:var(--sp-3);border-top:1px solid var(--border);
+color:var(--faint);font-size:var(--fs-xs);padding-left:11px}
+
+.view{flex:1 1 auto;min-width:0;overflow:auto;padding:0 var(--gutter) 40px}
 /* The header of whichever section is open: its name, what it is counting, and
-   the controls that belong to it. */
-.vh{display:flex;align-items:baseline;gap:.7em;margin:0 0 .9em;flex-wrap:wrap}
-.vh h1{margin:0;font-size:17px;font-weight:600;letter-spacing:0}
-.vh .n{color:var(--faint);font-size:12.5px;font-family:var(--mono)}
+   the controls that belong to it.
+
+   STICKY, and full-bleed through the view's own gutter. It used to scroll away
+   with the table, so on a nine-host fleet you lost the section's name and its
+   controls — including "Prepare hosts", the button the whole page was telling
+   you to press — as soon as you looked at the bottom of the list. */
+.vh{position:sticky;top:0;z-index:4;display:flex;align-items:center;
+gap:var(--sp-4);flex-wrap:wrap;background:var(--panel);
+margin:0 calc(var(--gutter) * -1) 18px;padding:16px var(--gutter);
+border-bottom:1px solid var(--border)}
+.vh h1{margin:0;font-size:var(--fs-lg);font-weight:600;letter-spacing:-.01em}
+.vh .n{color:var(--faint);font-size:var(--fs-sm);font-family:var(--mono)}
 .vh .sp{margin-left:auto}
 .vh .srch{width:15rem;margin:0}
 /* A section's rows, full width. The 290px strip these used to live in is why
@@ -188,8 +275,13 @@ text-transform:none;letter-spacing:0;color:var(--text);display:block}
    with two other columns beside it. The cap stays, because a line of prose
    1500px long is its own kind of unreadable. */
 .sec{margin-bottom:1.4em;max-width:1180px}
-.sec>h4{margin:0 0 .5em;font-size:11px;letter-spacing:.07em;text-transform:uppercase;
-color:var(--muted);font-weight:600}
+.sec>h4{margin:0 0 .5em;font-size:var(--fs-xs);letter-spacing:.07em;
+text-transform:uppercase;color:var(--muted);font-weight:600}
+/* The one reason a whole section shares, beside its heading rather than
+   repeated down the rows. Sentence case and full size, because it is a
+   sentence — the heading above it is the label. */
+.sec>.sechint{display:block;margin:-.3em 0 .6em;color:var(--muted);
+font-size:var(--fs-sm);line-height:1.55;max-width:84ch}
 .box{border:1px solid var(--line);border-radius:9px;background:var(--panel);overflow:hidden}
 .ln{display:flex;align-items:center;gap:.6em;padding:.45em .75em;
 border-bottom:1px solid var(--line);min-width:0}
@@ -211,9 +303,32 @@ line-height:1.45;overflow-wrap:anywhere}
 min-width:1.4em;text-align:right}
 /* The "these hosts are not prepared" banner. Said once, above the table, rather
    than as the same sentence repeated on every row. */
-.prepbanner{margin:0 0 .9em}
-.prepbanner .ln{align-items:flex-start}
-.prepbanner .faint{line-height:1.5}
+/* A NOTICE, with the same shape as .next above it: a card with a coloured
+   edge saying which kind of thing it is. It was a plain bordered strip with a
+   monospace red word glued to its left, which is neither a chip nor a heading
+   and read as debug output in the middle of a console. */
+.prepreport{margin:0 0 18px;border-left:3px solid var(--accent)}
+.prepreport.bad{border-left-color:var(--red)}
+.prepreport .ln{gap:var(--sp-3);padding:11px 14px}
+.prepreport .ln b{font-weight:600}
+.prepmore{flex-basis:100%;margin-top:.45em}
+.prepmore summary{cursor:pointer;color:var(--accent2);font-size:var(--fs-sm);
+list-style:none}
+.prepmore summary::-webkit-details-marker{display:none}
+.prepmore summary::before{content:"\25B8 ";color:var(--faint)}
+.prepmore[open] summary::before{content:"\25BE "}
+.prepmore .logpane{margin-top:.5em;max-height:22em}
+.prepbanner{margin:0 0 18px;border-left:3px solid var(--red);border-radius:var(--r-md)}
+.prepbanner .ln{align-items:flex-start;gap:var(--sp-3);padding:12px 14px}
+.prepbanner .faint{line-height:1.6;color:var(--muted);max-width:78ch}
+.badge{display:inline-block;padding:2px 8px;border-radius:var(--r-xs);
+font-size:var(--fs-sm);font-family:inherit;letter-spacing:0;
+background:var(--panel-2);color:var(--muted);border:1px solid var(--border);
+white-space:nowrap}
+.badge.err{color:var(--red);border-color:rgba(229,83,75,.4);
+background:rgba(229,83,75,.12)}
+.badge.ok{color:var(--green-bright);border-color:var(--accent-line);
+background:var(--accent-soft)}
 /* The log pane. Monospace, scrolls inside itself, and wraps — a long line from a
    controller reply must not make the whole page scroll sideways. */
 .logpane{margin:0;padding:.7em .85em;background:var(--field);border:1px solid var(--line);
@@ -260,20 +375,39 @@ tr:last-child td{border-bottom:0}
     border-bottom:2px solid transparent}
   .rail-item.on{border-left-color:transparent;border-bottom-color:var(--accent)}
   .rail-foot{display:none}
-  .view{padding:.9em}
-}
+  .view{padding:0 .9em 2em}
+  .vh{margin:0 -.9em 14px;padding:14px .9em}
+  /* The filter shrinks rather than wrapping onto its own line under the
+     section's title, which on a phone pushed the first host below the fold.
+     THIS USED TO SIT OUTSIDE the media query: a stray `}` above it closed the
+     block early, so a 9rem filter box applied at every width including a
+     1600px desktop, and the extra `}` left after it ended the stylesheet's
+     top-level context. */
   .hfilter input{width:9rem}
 }
-button,.btn{font-family:inherit;font-size:12.5px;padding:.42em .85em;border-radius:8px;
-  border:1px solid var(--line);background:var(--panel2);color:var(--text);cursor:pointer}
-button:hover{border-color:var(--accent)}
-button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
-button.primary:hover{filter:brightness(1.08)}
-button.danger{color:var(--err);border-color:var(--err)}
-button.sm{font-size:12px;padding:.3em .6em}
+/* ---- buttons, the platform's ---------------------------------------------
+   Shape, padding and radius from the Controller's .btn so a button here is the
+   same object as a button there. The one that mattered is the PRIMARY: it put
+   white on the Sysible green, which measures 3.30:1 — below the 4.5:1 AA floor
+   for a label, and the palette file says so in as many words. Dark ink on the
+   same fill is 5.73:1. SLEP and Connect were already doing it correctly. */
+button,.btn{display:inline-flex;align-items:center;justify-content:center;
+  gap:var(--sp-2);font-family:inherit;font-size:var(--fs-md);font-weight:500;
+  padding:7px 14px;border-radius:var(--r-sm);white-space:nowrap;
+  border:1px solid var(--btn-border);background:var(--btn);color:var(--btn-text);
+  cursor:pointer}
+button:hover:not([disabled]){background:var(--btn-hover)}
+button.primary{background:var(--accent);border-color:var(--accent);color:var(--on-accent);
+  font-weight:600}
+button.primary:hover:not([disabled]){background:var(--accent);filter:brightness(1.08)}
+button.ghost{background:transparent;border-color:var(--border-strong);color:var(--text)}
+button.ghost:hover:not([disabled]){background:var(--panel-2)}
+button.danger{background:transparent;color:var(--red);border-color:var(--red)}
+button.danger:hover:not([disabled]){background:var(--red);color:var(--on-accent)}
+button.sm{font-size:var(--fs-sm);padding:5px 11px}
 button[disabled]{opacity:.5;cursor:default}
-input,select,textarea{font-family:inherit;font-size:13px;padding:.45em .6em;border-radius:8px;
-  border:1px solid var(--line);background:var(--field);color:var(--text);width:100%}
+input,select,textarea{font-family:inherit;font-size:13px;padding:.45em .6em;border-radius:var(--r-sm);
+  border:1px solid var(--border-strong);background:var(--field);color:var(--text);width:100%}
 textarea{font-family:var(--mono);font-size:12.5px;line-height:1.5;min-height:230px;resize:vertical}
 input:focus,select:focus,textarea:focus{outline:none;border-color:var(--accent)}
 /* `hidden` is only display:none from the user agent stylesheet, so ANY explicit
@@ -564,6 +698,41 @@ display:inline-flex;align-items:center;justify-content:center}
 """
 
 
+# --------------------------------------------------------------------------- #
+# Rail icons.
+#
+# One per section, in the Controller's and SLEP's own idiom: a 16-box, 1.5
+# stroke, currentColor, no fill, aria-hidden because the label is right beside
+# it. The rail here had none at all, which is most of why it read as a list of
+# links rather than as navigation — reported as "This UI is ugly. I want
+# something more similar to slep or controller".
+#
+# Each one is about its SECTION'S QUESTION, not about Salt: a gauge for "is the
+# fleet all right", servers for the hosts, a document for what has been
+# declared, a clock-arrow for what has been applied, a branch for what happens
+# afterwards, and lines of text for the service log.
+def _icon(paths: str) -> str:
+    return ("<svg viewBox='0 0 16 16' fill='none' stroke='currentColor' "
+            "stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round' "
+            "aria-hidden='true'>" + paths + "</svg>")
+
+
+_I_OVERVIEW = _icon("<path d='M2.2 11.2a6.2 6.2 0 1 1 11.6 0'/>"
+                    "<path d='M8 11.2 10.6 7'/>")
+_I_HOSTS = _icon("<rect x='2.2' y='2.4' width='11.6' height='4.2' rx='1'/>"
+                 "<rect x='2.2' y='9.4' width='11.6' height='4.2' rx='1'/>"
+                 "<path d='M4.6 4.5h.01M4.6 11.5h.01'/>")
+_I_STATES = _icon("<path d='M4 1.8h5l3 3v9.4H4z'/>"
+                  "<path d='M8.8 1.9v3.1h3.1M6 8.6h4M6 11h4'/>")
+_I_RUNS = _icon("<path d='M8 3.4A4.6 4.6 0 1 0 12.6 8'/>"
+                "<path d='M8 1.9v3.1l2.4-1.5'/><path d='M8 5.6V8l2 1.3'/>")
+_I_RULES = _icon("<circle cx='4' cy='3.6' r='1.7'/><circle cx='12' cy='12.4' r='1.7'/>"
+                 "<circle cx='4' cy='12.4' r='1.7'/>"
+                 "<path d='M4 5.3v5.4M5.7 12.4h4.6'/>")
+_I_LOGS = _icon("<rect x='2.2' y='2.6' width='11.6' height='10.8' rx='1.4'/>"
+                "<path d='M4.8 6h6.4M4.8 8.4h6.4M4.8 10.8h3.8'/>")
+
+
 def _shell(title: str, body: str, who: str = "", tail: str = "") -> str:
     return (
         "<!doctype html><html lang=en data-theme=dark><head><meta charset=utf-8>"
@@ -574,8 +743,8 @@ def _shell(title: str, body: str, who: str = "", tail: str = "") -> str:
         # app, so switching between them does not flash a different colour.
         f"<script>{_THEME_JS}</script>"
         f"<style>{_CSS}</style></head><body>"
-        "<header class=head><div class=brand>Sysible <b>Baseline</b> — desired-state "
-        "configuration</div>"
+        "<header class=head><div class=brand>Sysible <b>Baseline</b>"
+        "<span class=sub>desired-state configuration</span></div>"
         f"<span class=who>{who}</span>{build_info.chip()}{_THEME_BTN}</header>"
         f"<script>{_THEME_BTN_JS}</script>"
         + body + tail
@@ -587,7 +756,7 @@ def console_page(who) -> str:
     w = f"{escape(who.user)} · {escape(who.role)}"
     can_write = who.role in ("operator", "superuser")
     body = (
-        "<div class=msg id=msg hidden></div>"
+        "<div class=toasts><div class=msg id=msg hidden></div></div>"
         # Written entirely by renderApply(); hidden until something is applied.
         "<div class=applypanel id=applypanel hidden></div>"
         "<div class=shell>"
@@ -599,21 +768,22 @@ def console_page(who) -> str:
         # whole width — which is the thing the three-column version could not
         # give any of them.
         "  <aside class=rail>"
-        "    <button class='rail-item on' data-nav=overview>Overview</button>"
-        "    <button class=rail-item data-nav=hosts>Hosts"
+        f"    <button class='rail-item on' data-nav=overview>{_I_OVERVIEW}"
+        "      <span>Overview</span></button>"
+        f"    <button class=rail-item data-nav=hosts>{_I_HOSTS}<span>Hosts</span>"
         "      <span class=cnt id=n-hosts></span></button>"
-        "    <button class=rail-item data-nav=states>States"
+        f"    <button class=rail-item data-nav=states>{_I_STATES}<span>States</span>"
         "      <span class=cnt id=n-states></span></button>"
-        "    <button class=rail-item data-nav=runs>Runs"
+        f"    <button class=rail-item data-nav=runs>{_I_RUNS}<span>Runs</span>"
         "      <span class=cnt id=n-runs></span></button>"
-        "    <button class=rail-item data-nav=rules>Rules"
+        f"    <button class=rail-item data-nav=rules>{_I_RULES}<span>Rules</span>"
         "      <span class=cnt id=n-rules></span></button>"
         # SIXTH SECTION, and the sixth question: what has this service actually
         # been doing. Asked for as "There are no live logs that I have in the
         # other apps" — the Controller has an activity feed and its own log,
         # and when Baseline said "could not run" on nine hosts there was
         # nowhere to see what it had asked the Controller or what came back.
-        "    <button class=rail-item data-nav=logs>Logs</button>"
+        f"    <button class=rail-item data-nav=logs>{_I_LOGS}<span>Logs</span></button>"
         f"    <div class=rail-foot>{w}</div>"
         "  </aside>"
 
@@ -943,6 +1113,8 @@ function orphanedEnvs(){
 // are in.
 let NAV = 'overview';
 let SEL = {host: null, state: null, run: null};
+// The last "Prepare hosts" run's per-host answer, until it is dismissed.
+let PREP = null;
 
 // The worst verdict anywhere in a section, so the rail carries urgency and not
 // just arithmetic. A fleet of sixteen reads "16"; the same fleet with three
@@ -1202,12 +1374,24 @@ function viewOverview(){
     // element that names the open section — so the Overview read as two
     // sections on one screen, which is the exact thing this layout exists to
     // stop doing.
-    out += `<div class=sec><h4>Needs attention</h4></div>`
+    // ONE REASON, SAID ONCE. When every host here failed for the same reason —
+    // which is the normal case, because the things that stop a fleet tend to
+    // stop all of it — repeating the sentence on nine rows turns the list into
+    // a wall of identical text and hides the only column that differs, the
+    // host's name. The same rule the hosts table already follows for its
+    // "not prepared" banner.
+    const notes = [...new Set(need.map(({st}) => st.note).filter(Boolean))];
+    const oneNote = notes.length === 1 && need.length > 1 ? notes[0] : '';
+    const COLS = oneNote
+      ? 'grid-template-columns:minmax(0,14em) minmax(0,1fr) auto'
+      : 'grid-template-columns:minmax(0,14em) minmax(0,9em) minmax(0,1fr) auto';
+    out += `<div class=sec><h4>Needs attention</h4>${oneNote
+        ? `<span class=sechint>${esc(oneNote)}</span>` : ''}</div>`
       + `<div class=grid>` + need.map(({h, st}) =>
-        `<div class=r data-host="${esc(h.id)}" style="grid-template-columns:minmax(0,14em) minmax(0,9em) minmax(0,1fr) auto">
+        `<div class=r data-host="${esc(h.id)}" style="${COLS}">
            <span class="c m">${esc(h.label || h.id)}</span>
            <span class="c f m">${esc(h.address || '')}</span>
-           <span class="c f">${esc(st.note)}</span>
+           ${oneNote ? '' : `<span class="c f">${esc(st.note)}</span>`}
            <span class="c ${st.cls}">${esc(st.label)}</span></div>`).join('')
       + '</div>';
   } else {
@@ -1230,6 +1414,44 @@ function viewOverview(){
 // fleet fail every apply at once.
 function needPrep(){
   return (STATE.hosts || []).filter(noSalt);
+}
+
+// What the last "Prepare hosts" actually did, per host, with what the package
+// manager said. The run is slow and its answer is long; a toast is the wrong
+// container for both. Dismissed by the button in its corner, and replaced
+// whole by the next prepare.
+function prepReport(){
+  const p = PREP;
+  if(!p) return '';
+  const rows = p.results || [];
+  const bad = rows.filter((x) => !x.ok);
+  const good = rows.length - bad.length;
+  const head = `<div class=ln>
+      <span class="badge ${bad.length ? 'err' : 'ok'}">${bad.length
+        ? 'Not ready' : 'Prepared'}</span>
+      <b>Prepared ${p.prepared} of ${p.total}</b>
+      ${good && bad.length ? `<span class=faint>${good} now ready</span>` : ''}
+      <button class="sm ghost x" id=prepclose style="margin-left:auto">Dismiss</button>
+    </div>`;
+  if(!bad.length){
+    return `<div class="box prepreport">${head}</div>`;
+  }
+  // Each failure gets the reason AND the package manager's own words, folded
+  // away. The sentence Baseline writes says what happened; only the manager
+  // can say why, and that is usually the last line of what it printed.
+  const items = bad.map((x) => {
+    const full = (x.detail || '').trim();
+    const lines = full.split('\n').filter((l) => l.trim());
+    const why = lines.length ? lines[lines.length - 1] : 'no output';
+    return `<div class="ln lnwhy">
+        <span class="k m">${esc(x.host)}</span>
+        <span class=whyline>${esc(why)}</span>
+        ${full.split('\n').length > 1
+          ? `<details class=prepmore><summary>What the host said</summary>
+             <pre class=logpane>${esc(full)}</pre></details>` : ''}
+      </div>`;
+  }).join('');
+  return `<div class="box prepreport bad">${head}${items}</div>`;
 }
 
 function viewHosts(){
@@ -1269,14 +1491,14 @@ function viewHosts(){
   // Said ONCE, above the table, rather than as the same sentence on every row.
   const banner = prep.length
     ? `<div class="box prepbanner"><div class=ln>
-         <span class="k err">not prepared</span>
+         <span class="badge err">Not prepared</span>
          <span class=faint>${prep.length} host${prep.length === 1 ? ' has' : 's have'}
          no Salt on ${prep.length === 1 ? 'it' : 'them'}, so Baseline cannot evaluate
          a single state there \u2014 every apply will read "could not run".
          ${CAN_WRITE ? 'Prepare them above.' : 'Ask an operator to prepare them.'}</span>
        </div></div>`
     : '';
-  let out = head + banner + '<div class=grid>'
+  let out = head + prepReport() + banner + '<div class=grid>'
     + `<div class=hd style="${COLS}"><span>Host</span><span>Address</span>
        <span>Must satisfy</span><span>Last run</span><span>Verdict</span></div>`;
   let any = false;
@@ -2357,16 +2579,23 @@ async function prepareFleet(){
     const r = await api('prepare', {method: 'POST', body: JSON.stringify({hosts: want})});
     const rows = r.results || [];
     const bad = rows.filter((x) => !x.ok);
-    if(!bad.length){
-      say(`Prepared ${r.prepared} host${r.prepared === 1 ? '' : 's'}. `
-          + 'Apply a state and it will run.', 'ok');
-    }else{
-      // Named, with their reasons. A count would send an operator back round
-      // the loop this button exists to end.
-      say(`Prepared ${r.prepared} of ${r.total}. Still not ready: `
-          + bad.map((x) => `${x.host} (${(x.detail || '').split('\n')[0].slice(0, 120)})`)
-               .join('; '), 'err');
-    }
+    // THE WHOLE ANSWER GOES ON THE PAGE, not into a toast. The first version
+    // put it in one: `${host} (${detail.split('\n')[0].slice(0,120)})` per
+    // failure, which took the FIRST line of a multi-line install log — and the
+    // first line of that log is "Installing Salt with pacman", the progress
+    // banner. Seven hosts therefore reported their package manager's name as
+    // the reason they had failed, which is not a reason at all.
+    // NOT on STATE: load() rebuilds that object wholesale from the server on
+    // every poll, so a report parked there was discarded by the very load()
+    // below it and the card never appeared. PREP sits beside SEL, which is
+    // kept separate for the same reason.
+    PREP = {...r, at: Date.now()};
+    say(bad.length
+        ? `Prepared ${r.prepared} of ${r.total}. ${bad.length} still not ready \u2014 `
+          + 'the reasons are on the page.'
+        : `Prepared ${r.prepared} host${r.prepared === 1 ? '' : 's'}. `
+          + 'Apply a state and it will run.',
+        bad.length ? 'err' : 'ok');
     load();
   }catch(e){
     say(e.message, 'err');
@@ -2542,6 +2771,7 @@ function pick(what, value){
 document.addEventListener('click', (ev) => {
   // The rail, the crumbs and the overview chips are buttons, so they are read
   // BEFORE the row handler bails out on a button click.
+  if(ev.target.id === 'prepclose'){ PREP = null; renderView(); return; }
   const nav = ev.target.closest('[data-nav]');
   if(nav){
     // Leaving a section closes whatever was open inside it. Coming back to

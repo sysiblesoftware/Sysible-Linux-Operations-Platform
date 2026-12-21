@@ -150,9 +150,27 @@ def test_the_accent_is_the_same_hue_everywhere():
 
 
 def test_no_surface_is_missing_from_the_palette_file():
-    """A sixth console added without a line here is a sixth palette."""
+    """A console added without a line here is a console with its own palette.
+
+    THE GLOB USED TO MISS HALF THE PLATFORM. It looked only at built consoles'
+    stylesheets and at the portal's — and three of the eight surfaces inline
+    their stylesheet in Python, the way the IdP does. Baseline, Flashback and
+    the Visualizer were therefore invisible to the one test whose job is to
+    notice a surface nothing pins, and all three had quietly drifted: --muted
+    #93a1b5 against the platform's #9aa7bd, --ok #4caf5a against #63c869, and
+    no --on-accent at all, so a label on a coloured fill was white at 3.30:1.
+    It surfaced as "This UI is ugly. I want something more similar to slep or
+    controller".
+
+    Both shapes are looked for now: a stylesheet file, and a Python module that
+    declares a :root block of its own."""
     sheets = set()
     for pat in ("apps/*/webgui/frontend/src/styles.css", "portal/style.css"):
         sheets |= {str(p.relative_to(REPO)) for p in REPO.glob(pat)}
+    # ...and the consoles whose sheet lives inside a Python string.
+    for pat in ("*/backend/ui.py", "*/app.py"):
+        for p in REPO.glob(pat):
+            if "--bg:" in p.read_text(encoding="utf-8"):
+                sheets.add(str(p.relative_to(REPO)))
     missing = sheets - set(SURFACES.values())
     assert not missing, f"stylesheets nothing pins: {sorted(missing)}"

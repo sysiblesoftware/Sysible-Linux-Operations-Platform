@@ -109,8 +109,15 @@ def mod(tmp_path_factory):
                     "results": [
                         {"host_id": "arch-lab-1", "host": "arch-lab-1", "ok": True,
                          "detail": "Salt installed."},
+                        # MULTI-LINE, like the real thing. The install script
+                        # announces itself first ("Installing Salt with ...")
+                        # and only then says what went wrong, so a reader that
+                        # takes line ONE reports the package manager's name as
+                        # the reason — see the test below.
                         {"host_id": "rocky-lab-1", "host": "rocky-lab-1", "ok": False,
-                         "detail": "No supported package manager found."},
+                         "detail": "Installing Salt with dnf\n"
+                                   "--- dnf output ---\n"
+                                   "No supported package manager found."},
                     ],
                     "prepared": 1, "failed": 1, "total": 2}))
 
@@ -284,14 +291,56 @@ def test_a_malformed_host_name_never_leaves_baseline():
 
 def test_a_partly_successful_run_names_the_hosts_that_are_still_not_ready(pg):
     """"Prepared 1 of 2" cannot say WHICH one still has no Salt, and that is the
-    only thing worth knowing afterwards."""
+    only thing worth knowing afterwards.
+
+    ON THE PAGE, not in the toast. The first version crammed every failure into
+    one toast line, truncated to 120 characters each — so a fleet of nine
+    failures was a sentence nobody could read, and an install log, which is the
+    one thing that explains a failure, had nowhere to go at all."""
     pg.locator("#prepfleet").click()
     pg.wait_for_timeout(700)
-    msg = pg.locator("#msg").inner_text()
-    assert "Prepared 1 of 2" in msg, msg
-    assert "rocky-lab-1" in msg, msg
-    assert "No supported package manager" in msg, msg
-    assert "arch-lab-1" not in msg, "a host that worked is listed as a problem"
+    report = pg.locator(".prepreport").inner_text()
+    assert "Prepared 1 of 2" in report, report
+    assert "rocky-lab-1" in report, report
+    assert "No supported package manager" in report, report
+    assert "arch-lab-1" not in report, "a host that worked is listed as a problem"
+
+
+def test_the_reason_shown_is_not_the_progress_banner(pg):
+    """THE BUG THIS REPLACED. The console took `detail.split("\n")[0]` — and
+    the first line of an install log is the script announcing what it is about
+    to do, "Installing Salt with dnf". Seven hosts therefore reported their
+    package manager's name as the reason they had failed, which is not a reason
+    at all; the operator's screenshot read "Prepared 0 of 7. Still not ready:
+    arch-lab-1 (Installing Salt with pacman); ..." and told them nothing."""
+    pg.locator("#prepfleet").click()
+    pg.wait_for_timeout(700)
+    row = pg.locator(".prepreport .whyline").first.inner_text()
+    assert "No supported package manager" in row, row
+    assert "Installing Salt with" not in row, (
+        "the console is still reporting the progress banner as the reason")
+
+
+def test_the_whole_install_log_is_one_click_away(pg):
+    """The summary line says what happened; only the package manager can say
+    why, and that is the rest of what it printed."""
+    pg.locator("#prepfleet").click()
+    pg.wait_for_timeout(700)
+    more = pg.locator(".prepreport details")
+    assert more.count() == 1, "no way to see what the host actually said"
+    more.first.click()
+    pg.wait_for_timeout(200)
+    assert "Installing Salt with dnf" in more.first.inner_text()
+
+
+def test_the_report_can_be_dismissed(pg):
+    """It is the record of one action, not a permanent part of the page."""
+    pg.locator("#prepfleet").click()
+    pg.wait_for_timeout(700)
+    assert pg.locator(".prepreport").count() == 1
+    pg.locator("#prepclose").click()
+    pg.wait_for_timeout(300)
+    assert pg.locator(".prepreport").count() == 0
 
 
 def test_a_clean_run_says_so_without_listing_anything(pg):
