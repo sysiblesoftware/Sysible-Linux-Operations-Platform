@@ -1726,9 +1726,16 @@ def stacked(page):
       dDoc.shapes = [S('top', 'router', 'Border router', 400, 100),
                      S('bottom', 'firewall', 'Edge firewall', 400, 360),
                      S('left', 'server', 'arch-1', 150, 640),
-                     S('right', 'store', 'Postgres', 700, 640)];
+                     S('right', 'store', 'Postgres', 700, 640),
+                     // A pair that genuinely TURNS. The two above do not any
+                     // more: each is perfectly aligned with its partner, and
+                     // an aligned pair is now drawn as one straight line --
+                     // which is the point of the straightening, and left the
+                     // rounding test with no corner to look at.
+                     S('away', 'vm', 'elsewhere', 980, 980)];
       dDoc.edges = [{id: 'down', from: 'top', to: 'bottom', label: ''},
-                    {id: 'across', from: 'left', to: 'right', label: ''}];
+                    {id: 'across', from: 'left', to: 'right', label: ''},
+                    {id: 'corner', from: 'right', to: 'away', label: ''}];
       dSel = null; dRender(); dFit();
     }""")
     return pg, errors
@@ -1791,10 +1798,24 @@ def test_a_sideways_connector_leaves_the_drawing_itself(stacked):
 
 def test_the_corners_are_rounded(stacked):
     """A right-angled route with square corners is a staircase; the rounding
-    is most of what makes it read as one line."""
+    is most of what makes it read as one line.
+
+    On 'corner', not 'across'. Both of the original pairs are exactly aligned,
+    so both are now drawn straight — this used to read a corner out of a route
+    that had one only because nothing had straightened it."""
     pg, errors = stacked
-    d = pg.evaluate("""() => dEdgeGeom(dDoc.edges.find(e => e.id === 'across')).d""")
+    d = pg.evaluate("""() => dEdgeGeom(dDoc.edges.find(e => e.id === 'corner')).d""")
     assert "Q" in d, f"no rounded corner in a route that turns: {d}"
+
+
+@pytest.mark.parametrize("eid", ["down", "across"])
+def test_an_aligned_pair_is_drawn_as_one_straight_line(stacked, eid):
+    """Both pairs in this fixture are exactly aligned — one vertically, one
+    horizontally — and a straight line is what an operator means by putting
+    them there."""
+    pg, errors = stacked
+    d = pg.evaluate("(id) => dEdgeGeom(dDoc.edges.find(e => e.id === id)).d", eid)
+    assert "Q" not in d, f"an aligned pair was drawn with a corner in it: {d}"
 
 
 # ---------------------------------------------------------------------------
@@ -2015,4 +2036,125 @@ def test_a_diagram_that_will_not_load_says_so(page):
         assert "Could not open that diagram" in pg.eval_on_selector("#msgs", "e => e.textContent")
     finally:
         pg.unroute("**/api/diagrams/*")
+    assert not errors, errors
+
+
+# ---------------------------------------------------------------------------
+# Straight lines
+# ---------------------------------------------------------------------------
+#
+#     "I can't get a straight line here it's distracting"
+#
+# Two shapes a few pixels out of line produced a Z — down, across three pixels,
+# down again. Not something an operator can fix by dragging either: shapes snap
+# to a 10px grid, so ONE STEP out of line is the smallest mistake available and
+# it still bent the line.
+
+def _edge_corners(pg, i=0):
+    """How many corners the i-th edge's path actually has."""
+    return pg.eval_on_selector_all(
+        "#diag-svg .dedge path, #diag-svg path.dedge",
+        "(els, n) => { const d = (els[n] || els[0]).getAttribute('d') || '';"
+        "  return (d.match(/[QL]/g) || []).length; }", arg=i)
+
+
+def test_two_shapes_one_grid_step_apart_are_joined_by_a_straight_line(page):
+    """The reported case. 10px is one grid square — the closest to aligned a
+    drag can get without being exactly aligned."""
+    pg, errors, _ = page
+    _open_diagrams(pg)
+    _make(pg, "straight-lines")
+    pg.select_option("#diag-kind", "server")
+    pg.click("#diag-add")
+    pg.select_option("#diag-kind", "container")
+    pg.click("#diag-add")
+    ids = _shapes(pg)
+    assert len(ids) == 2
+
+    # One directly below the other, offset by exactly one grid step.
+    pg.evaluate("""(ids) => {
+      const a = dShape(ids[0]), b = dShape(ids[1]);
+      a.x = 300; a.y = 200; b.x = 310; b.y = 460;
+      dMark(true); dRender();
+    }""", ids)
+    pg.keyboard.press("Escape")
+    pg.click("#diag-connect")
+    for sid in ids:
+        box = _box(pg, sid)
+        pg.mouse.click(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+    pg.wait_for_timeout(200)
+
+    d = pg.eval_on_selector("#diag-svg .dedge path, #diag-svg path.dedge",
+                            "e => e.getAttribute('d')")
+    assert d, "no line was drawn"
+    # A straight run has one move and one line, and no rounded corner at all.
+    assert "Q" not in d, f"the line still bends between two near-aligned shapes: {d}"
+    assert not errors, errors
+
+
+def test_shapes_genuinely_out_of_line_still_get_their_right_angles(page):
+    """The straightening is a tolerance, not a licence to draw diagonals. Far
+    apart, the route is still the orthogonal one that was asked for."""
+    pg, errors, _ = page
+    _open_diagrams(pg)
+    ids = _shapes(pg)
+    pg.evaluate("""(ids) => {
+      const a = dShape(ids[0]), b = dShape(ids[1]);
+      a.x = 300; a.y = 200; b.x = 700; b.y = 460;
+      dMark(true); dRender();
+    }""", ids)
+    pg.wait_for_timeout(150)
+    d = pg.eval_on_selector("#diag-svg .dedge path, #diag-svg path.dedge",
+                            "e => e.getAttribute('d')")
+    assert "Q" in d, f"a route between two shapes 400px apart went diagonal: {d}"
+    # ...and every leg is axis-aligned: no segment moves in both x and y.
+    import re as _re
+    nums = [float(n) for n in _re.findall(r"-?\d+(?:\.\d+)?", d)]
+    pts = list(zip(nums[0::2], nums[1::2]))
+    for (x1, y1), (x2, y2) in zip(pts, pts[1:]):
+        assert abs(x1 - x2) < 0.5 or abs(y1 - y2) < 0.5, \
+            f"a leg of the route is diagonal: {(x1, y1)} -> {(x2, y2)}"
+    assert not errors, errors
+
+
+def test_the_end_handles_sit_on_the_line_that_was_drawn(page):
+    """A straightened route moves both ends up to half a grid square to find a
+    common centre. dEdgeGeom's p1/p2 are what the arrowhead and the draggable
+    end squares are placed on, so if they kept reporting the ORIGINAL anchors
+    the handles would float just off their own line — visible, and maddening to
+    grab."""
+    pg, errors, _ = page
+    _open_diagrams(pg)
+    ids = _shapes(pg)
+    pg.evaluate("""(ids) => {
+      const a = dShape(ids[0]), b = dShape(ids[1]);
+      a.x = 300; a.y = 200; b.x = 310; b.y = 460;
+      delete dDoc.edges[0].bend;
+      dMark(true); dRender();
+    }""", ids)
+    pg.wait_for_timeout(150)
+    g = pg.evaluate("() => { const g = dEdgeGeom(dDoc.edges[0]);"
+                    "  return {p1: g.p1, p2: g.p2, pts: g.pts}; }")
+    assert abs(g["p1"]["x"] - g["pts"][0]["x"]) < 0.01, g
+    assert abs(g["p2"]["x"] - g["pts"][-1]["x"]) < 0.01, g
+    assert not errors, errors
+
+
+def test_a_dragged_lane_is_never_straightened_away(page):
+    """The middle handle is how somebody asks for a route that is deliberately
+    NOT straight. Straightening an aligned pair regardless would take away the
+    only way to get one."""
+    pg, errors, _ = page
+    _open_diagrams(pg)
+    ids = _shapes(pg)
+    pg.evaluate("""(ids) => {
+      const a = dShape(ids[0]), b = dShape(ids[1]);
+      a.x = 300; a.y = 200; b.x = 300; b.y = 460;
+      dDoc.edges[0].bend = { x: 300, y: 300 };
+      dMark(true); dRender();
+    }""", ids)
+    pg.wait_for_timeout(150)
+    d = pg.eval_on_selector("#diag-svg .dedge path, #diag-svg path.dedge",
+                            "e => e.getAttribute('d')")
+    assert "Q" in d, f"a lane the operator dragged was flattened: {d}"
     assert not errors, errors

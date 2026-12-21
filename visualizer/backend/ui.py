@@ -1285,7 +1285,30 @@ function dRoutePoints(e, a, b) {
   const bend = (e.bend && typeof e.bend.x === 'number'
                 && typeof e.bend.y === 'number') ? e.bend : null;
   let pts;
-  if (vert1 && vert2) {
+  /* NEARLY ALIGNED IS ALIGNED.
+   *
+   * Two shapes a few pixels out of line produced a Z: down, across three
+   * pixels, down again — a corner you cannot see the point of, on a route
+   * that was meant to be straight. Reported as "I can't get a straight line
+   * here it's distracting", and it is not something an operator can fix by
+   * dragging: shapes snap to a 10px grid, so one step out of line is the
+   * smallest mistake available and it still bends the line.
+   *
+   * Within one grid square, the route is drawn straight down the middle of
+   * the two anchors — so each end is at most half a square off centre on a
+   * 120px icon, which nobody can see, instead of a kink everybody can.
+   *
+   * NOT when the lane has been dragged: that handle is how somebody asks for
+   * a route that is deliberately not straight, and overriding it would take
+   * away the only way to get one. */
+  const TOL = GRID;
+  if (!bend && vert1 && vert2 && Math.abs(p1.x - p2.x) <= TOL) {
+    const x = (p1.x + p2.x) / 2;
+    pts = [{ x: x, y: p1.y }, { x: x, y: p2.y }];
+  } else if (!bend && !vert1 && !vert2 && Math.abs(p1.y - p2.y) <= TOL) {
+    const y = (p1.y + p2.y) / 2;
+    pts = [{ x: p1.x, y: y }, { x: p2.x, y: y }];
+  } else if (vert1 && vert2) {
     /* Out of the bottom, along a lane, into the top. The lane is what the
      * middle handle moves -- a bend is no longer a curve, it is where this
      * horizontal run sits. */
@@ -1306,7 +1329,12 @@ function dRoutePoints(e, a, b) {
     const q = pts[i], last = out[out.length - 1];
     if (Math.abs(q.x - last.x) > 0.01 || Math.abs(q.y - last.y) > 0.01) out.push(q);
   }
-  return { pts: out, p1: p1, p2: p2, upright: vert1 && vert2 };
+  /* The ENDS OF THE LINE THAT WAS DRAWN, which is what the arrowhead and the
+   * end handles have to sit on. They were p1 and p2 — the same points until a
+   * straightened route moved them a few pixels, which would have left the
+   * handles floating just off their own line. */
+  return { pts: out, p1: out[0], p2: out[out.length - 1],
+           upright: vert1 && vert2 };
 }
 
 function dShapeSvg(s, selected) {
