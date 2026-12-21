@@ -60,15 +60,28 @@ def test_every_admin_page_shows_the_update_count(page):
 
 # ---- a button that could never work ----------------------------------------
 def test_the_log_button_is_only_offered_where_there_is_a_log(app_module):
-    """Shown for all five apps; only SLEP and the Controller expose one, so on
-    the other three it failed every time with "this app exposes no log
-    endpoint". The list that drives the button is the list that answers it."""
+    """Shown for all five apps while only SLEP and the Controller exposed one,
+    so on the other three it failed every time with "this app exposes no log
+    endpoint". The list that drives the button is the list that answers it.
+
+    All five now: Baseline, Flashback and Connect each gained an in-memory ring
+    at /api/logs, because "There are no live logs that I have in the other
+    apps" was true. That does not retire this test — the invariant it pins is
+    not "two of them", it is that the button and the refusal come from one
+    list. Checked in both directions below, so the next app added here cannot
+    be offered a control that cannot work OR be denied one that would."""
     with app_module("visualizer", "backend.sources") as sources:
-        assert set(sources.LOG_APPS) == {"slep", "controller"}, sources.LOG_APPS
+        assert set(sources.LOG_APPS) == {"slep", "controller", "baseline",
+                                         "flashback", "connect"}, sources.LOG_APPS
         for app in sources.app_keys():
             if not sources.has_log(app):
                 _, err = sources.fetch_log(app, None, "")
                 assert err, f"{app} is not offered a log but fetch_log does not refuse"
+        # ...and the other direction: an app the console DOES offer the button
+        # for must have somewhere to fetch from. Without this, the list could
+        # drift the other way and the button would fail exactly as before.
+        for app in sources.LOG_APPS:
+            assert app in sources.APPS, f"{app} has a log flag and no activity tab"
     ui = (REPO / "visualizer" / "backend" / "ui.py").read_text(encoding="utf-8")
     assert "lb.hidden=!(meta&&meta.log)" in ui, \
         "the console shows the Log button without asking whether there is one"

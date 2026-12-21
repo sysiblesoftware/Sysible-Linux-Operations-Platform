@@ -22,12 +22,20 @@ from pathlib import Path
 
 from fastapi import File, Form, UploadFile
 
-from . import audit, auth, controller, files, fleet, hosts, sudo_vault, terminals
+from . import applog, audit, auth, controller, files, fleet, hosts, sudo_vault, terminals
 
 # Server-side trail for websocket refusals. A close before accept() is invisible
 # in the app's own audit log (that is written after accept), so without this a
 # refused terminal leaves no record anywhere on the server either.
 _log = logging.getLogger("sysible.connect")
+
+# Keep the last few thousand log lines in memory so the console can show them.
+# Connect writes to stdout, which in a container means `docker logs` — fine if
+# you have a shell on the box, useless from the browser, and the complaint was
+# exactly that: "there are no live logs that I have in the other apps". Must run
+# at import, before uvicorn configures its own handlers, or the ring is attached
+# to loggers that have already been replaced.
+applog.install("sysible.connect")
 
 # A WebSocket close reason is capped at 123 BYTES by RFC 6455. Go over and the
 # frame is invalid — the browser reports a bare code with no reason, which is the
@@ -59,6 +67,20 @@ _DIST = Path(os.environ.get("SYSIBLE_CONNECT_DIST")
 
 app = FastAPI(title="Sysible Connect")
 auth.ensure_admin()
+
+
+@app.on_event("startup")
+def _startup() -> None:
+    """One line, so the live log is never blank with nothing to explain it.
+
+    An in-memory ring starts empty on every restart. Without this, an operator
+    who opens the log a minute after a restart sees nothing and cannot tell
+    "quiet" from "broken" — which is the ambiguity the ring was added to remove,
+    not to reproduce."""
+    from . import build_info
+    info = build_info.info()
+    _log.info("Sysible Connect started \u2014 build %s, keeping the last %d log lines",
+              info.get("version") or "unknown", applog.MAX_LINES)
 
 
 # Bound request bodies so an unbounded upload can't exhaust memory: the file-upload
@@ -691,12 +713,34 @@ def controller_disconnect(user: str = Depends(require_operator)):
     return {"connected": False}
 
 
+def _sync_summary(out: dict) -> str:
+    """The counts controller.sync() reports, as one line for the log.
+
+    Built from the reply rather than restated by hand so the log and the console
+    cannot disagree about what a sync did. The Controller's base URL is in the
+    reply too and is deliberately left out: it is already on screen in the
+    Controller section, and repeating an address on every sync only makes the
+    log harder to read."""
+    out = out or {}
+    return (f"{out.get('imported', 0)} imported, {out.get('skipped', 0)} skipped, "
+            f"{out.get('removed', 0)} removed "
+            f"({out.get('agents', 0)} agents: {out.get('online', 0)} online / "
+            f"{out.get('offline', 0)} offline, {out.get('ssh_hosts', 0)} ssh)")
+
+
 @app.post("/api/controller/sync")
 def controller_sync(request: Request, user: str = Depends(require_operator)):
     controller.note_gateway_host(_req_host(request))   # ensure the derived URL is known
+    _log.info("controller sync requested by %s", user)
     try:
-        return controller.sync()
+        out = controller.sync()
+        # The SUCCESS is logged too, not just the failure: a log that only ever
+        # records what went wrong cannot answer "did the sync run at all", which
+        # is the first question when the host list looks stale.
+        _log.info("controller sync done \u2014 %s", _sync_summary(out))
+        return out
     except controller.ControllerError as e:
+        _log.warning("controller sync refused: %s", e)
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:  # noqa: BLE001 - see below
         # ANYTHING ELSE used to leave as an unhandled 500 with no body, and the
@@ -726,6 +770,7 @@ def fleet_run(request: Request, body: dict = Body(...),
     names = body.get("hosts")
     if not names:
         names = [h["name"] for h in hosts.list_hosts()]
+    _log.info("fleet run by %s across %d host(s)", user, len(list(names)))
     try:
         results = fleet.run(command, list(names),
                             identity=acting_identity(request.headers))
@@ -976,6 +1021,23 @@ def api_audit(request: Request, limit: int = 100, since_id: int = 0,
     and the trail carries no secrets. Same {entries:[...]} shape as SLEP and
     Flashback so Sysible Visualizer aggregates every app with one client."""
     return {"entries": audit.list_entries(limit, since_id)}
+
+
+@app.get("/api/logs")
+def api_logs(request: Request, lines: int = 100,
+             user: str = Depends(current_user)) -> dict:
+    """What this service has been doing, newest LAST.
+
+    Same reasoning as the audit trail above, and the same audience: any
+    signed-in identity, read-only auditors included. The two answer different
+    questions, which is why both exist — the audit trail says who did what to
+    which host, this says what the service itself did about it, including the
+    websocket refusals that happen before accept() and so never reach the audit
+    trail at all. The ring redacts this process's own secrets before a line is
+    kept, so nothing served here is a credential.
+    """
+    lines = max(1, min(int(lines), 5000))
+    return {"log": applog.tail(lines), **applog.stats()}
 
 
 @app.get("/healthz")

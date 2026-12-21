@@ -19,7 +19,9 @@ Endpoints
     GET  /api/whoami            the caller's identity/role
     GET  /api/apps              the app list + which are reachable
     GET  /api/activity?app=&limit=   one app's normalised events
-    GET  /api/log?app=&ref=     a raw log body (SLEP run log / Controller service log)
+    GET  /api/logs              this console's own service log
+    GET  /api/log-sources       every log the Logs view can read
+    GET  /api/log?app=&ref=     a raw log body (run log, service log, or ring)
     GET  /api/diagrams          stored architecture diagrams (any signed-in role)
     POST /api/diagrams          create one                        (operator+)
     GET  /api/diagrams/{id}     one diagram with its document
@@ -29,12 +31,20 @@ Endpoints
 """
 from __future__ import annotations
 
+import logging
 import os
 
 from fastapi import Body, FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
 
-from . import diagrams, identity, sources, ui
+from . import applog, diagrams, identity, sources, ui
+
+# THE RING GOES UP AT IMPORT, not at startup: uvicorn logs its own startup, and
+# a ring attached afterwards would miss the one stretch of log an operator most
+# wants after a service refuses to come up. This console SHOWS other apps'
+# activity; until now it kept no account of its own.
+applog.install("sysible.visualizer")
+_log = logging.getLogger("sysible.visualizer")
 
 app = FastAPI(title="Sysible Visualizer", docs_url=None, redoc_url=None, openapi_url=None)
 
@@ -101,7 +111,9 @@ async def _security_headers(request: Request, call_next):
 
 @app.on_event("startup")
 def _startup() -> None:
-    print(identity.startup_notice(), flush=True)
+    notice = identity.startup_notice()
+    print(notice, flush=True)
+    _log.info("Visualizer started \u2014 %s", " ".join(str(notice).split()))
     # The diagram store, created on first boot. Guarded: a Visualizer whose
     # volume is missing or unwritable must still serve the activity, topology
     # and log views, which need no storage at all. Losing the drawings is bad;
@@ -204,6 +216,22 @@ def api_apps(request: Request) -> dict:
                      for k in sources.app_keys()]}
 
 
+@app.get("/api/logs")
+def api_logs(request: Request, lines: int = Query(400, ge=1, le=5000)) -> dict:
+    """This console's OWN log.
+
+    Asked for as "There are no live logs that I have in the other apps". The
+    Visualizer shows every other app's activity and kept no account of its own,
+    so when a source came back empty there was no way to tell "that app had
+    nothing to report" from "we could not reach it".
+
+    Any signed-in identity, like everything else here: this console is read-only
+    oversight. The ring redacts the gateway secret before anything is kept.
+    """
+    _require_identity(request)
+    return {"log": applog.tail(lines), **applog.stats()}
+
+
 @app.get("/api/activity")
 def api_activity(request: Request, app: str = Query(...),
                  limit: int = Query(100, ge=1, le=sources.MAX_LIMIT)) -> dict:
@@ -223,10 +251,28 @@ def api_topology(request: Request, posture: int = Query(0, ge=0, le=1)) -> dict:
     return sources.topology(who, with_posture=bool(posture))
 
 
+@app.get("/api/log-sources")
+def api_log_sources(request: Request) -> dict:
+    """What the Logs view can read, as the server sees it.
+
+    Not the same list as /api/apps: that one is the ACTIVITY tabs, and the two
+    sets differ in both directions — this console keeps a log and has no
+    activity trail of its own, and an app could have a trail and no log. Served
+    rather than hard-coded in the page so a source added here appears in the
+    view without a second edit, which is how the Log button came to be offered
+    on three apps that had none.
+    """
+    _require_identity(request)
+    return {"sources": sources.log_sources()}
+
+
 @app.get("/api/log", response_class=PlainTextResponse)
 def api_log(request: Request, app: str = Query(...), ref: str = Query("")):
     who = _require_identity(request)
-    if app not in sources.APPS:
+    # SELF_KEY is this console, which is deliberately absent from APPS: it
+    # aggregates other apps' activity and has none of its own. Checking only
+    # APPS made the Logs view 404 on the one log it can always reach.
+    if app not in sources.APPS and app != sources.SELF_KEY:
         raise HTTPException(status_code=404, detail="Unknown app.")
     text, err = sources.fetch_log(app, who, ref)
     if err:

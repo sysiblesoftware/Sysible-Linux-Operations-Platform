@@ -52,9 +52,17 @@ def portal():
 
 @pytest.fixture(scope="module")
 def browser():
-    from tests.conftest import _resolve_chromium  # noqa
-    path = _resolve_chromium()
-    if not path:
+    # THE PATH, NOT THE MODULE. `from tests.conftest import ...` resolved to
+    # updater/tests/conftest.py in a whole-repo run -- this repo has several
+    # directories called `tests`, and whichever one is imported first owns the
+    # name. The symptom was four ImportErrors in THIS file whenever the suite
+    # ran as a whole, and four passes whenever it ran alone.
+    #
+    # The repo's own conftest already exports the resolved path through the
+    # environment, which is the contract every other suite here uses, so there
+    # is nothing to import.
+    path = (os.environ.get("SYSIBLE_TEST_CHROMIUM") or "").strip()
+    if not path or not os.access(path, os.X_OK):
         pytest.skip("no chromium to drive")
     from playwright.sync_api import sync_playwright
     with sync_playwright() as p:

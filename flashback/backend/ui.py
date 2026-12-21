@@ -102,6 +102,22 @@ button.btn:disabled{opacity:.5;cursor:not-allowed}
 pre.diff{margin:0;padding:.6em .8em;background:var(--field);border:1px solid var(--line);border-radius:10px;
 overflow:auto;font-family:var(--mono);font-size:12.5px;line-height:1.5;max-height:calc(100vh - 220px)}
 pre.diff .a{color:var(--err)}pre.diff .d{color:var(--ok)}pre.diff .h{color:var(--accent2)}
+
+/* ---- the service log --------------------------------------------------- */
+/* Flashback writes to stdout, which in a container is `docker logs` -- fine if
+   you have a shell on the box, useless from the browser, and the report was
+   exactly that: "there are no live logs that I have in the other apps". The
+   pane replaces the four columns rather than squeezing into one of them: a log
+   read 180px wide is not read. */
+.logview{padding:.6em 1em 1.2em}
+.logview .logbar{display:flex;align-items:center;gap:.6em;flex-wrap:wrap;margin-bottom:.6em}
+.logview .logbar .sp{margin-left:auto}
+.logview pre.srvlog{margin:0;padding:.6em .8em;background:var(--field);
+border:1px solid var(--line);border-radius:10px;overflow:auto;
+font-family:var(--mono);font-size:12.5px;line-height:1.5;max-height:74vh}
+.logview .note{color:var(--muted);font-size:12.5px;line-height:1.6;margin:.7em 0 0;max-width:62em}
+.logview label.chk{display:inline-flex;align-items:center;gap:.35em;color:var(--muted);
+font-size:12.5px;cursor:pointer}
 .empty{color:var(--muted);padding:1em .6em}
 .msg{margin:.4em .6em;padding:.5em .7em;border-radius:8px;font-size:12.5px}
 .msg.ok{background:rgba(76,175,90,.12);color:var(--ok)}
@@ -1362,6 +1378,104 @@ function colsInit(){
 }
 colsInit();
 
+/* ------------------------------------------------------------- service log
+ *
+ * "There are no live logs that I have in the other apps."
+ *
+ * Flashback keeps restore points and config history for the whole fleet and
+ * reported nothing about its own work: when a capture did not appear, there was
+ * no way from this console to tell a host that had never been asked from one
+ * that had refused. The backend keeps the last few thousand lines in memory;
+ * this reads them.
+ *
+ * It is a PANEL OVER the columns, not a fifth column: the four here are already
+ * at the narrow end on a laptop, and a log in a 180px column is not a log.
+ */
+let LOGTIMER = null;
+const LOG_POLL_MS = 5000;
+
+function logOpen(){ return !$('#logview').hidden; }
+
+function stopLogFollow(){
+  if(LOGTIMER){ clearInterval(LOGTIMER); LOGTIMER = null; }
+  const c = $('#logfollow'); if(c) c.checked = false;
+}
+
+function showLog(on){
+  $('#logview').hidden = !on;
+  $('#wrap').hidden = on;
+  const b = $('#logbtn');
+  if(b){ b.classList.toggle('primary', on); b.setAttribute('aria-pressed', on ? 'true' : 'false'); }
+  if(!on){ stopLogFollow(); return; }
+  loadLog();
+}
+
+async function loadLog(){
+  const pane = $('#logbody');
+  if(!pane) return;
+  if(!pane.querySelector('pre')){
+    pane.innerHTML = ''; pane.appendChild(el('div','msg','Loading\u2026'));
+  }
+  let d;
+  try{ d = await jget(U('/api/logs?lines=1000')); }
+  catch(e){
+    // Stop polling on a failure: a red box reappearing every five seconds is
+    // not more informative than one red box.
+    stopLogFollow();
+    pane.innerHTML = '';
+    pane.appendChild(el('div','msg err','Could not read the log: ' + e.message));
+    return;
+  }
+  pane.innerHTML = '';
+  const since = d.since ? new Date(d.since * 1000).toLocaleString() : '';
+  if(!d.held){
+    pane.appendChild(el('div','msg',
+      'Nothing logged yet. Capture a restore point or a file and what Flashback '
+      + 'asks the Controller appears here.'));
+  } else {
+    const pre = el('pre','srvlog'); pre.textContent = d.log || '';
+    pane.appendChild(pre);
+    // Newest lines are at the BOTTOM, so a pane opened at the top shows the
+    // oldest thing that happened -- never the reason it was opened.
+    pre.scrollTop = pre.scrollHeight;
+  }
+  const note = el('p','note');
+  note.textContent =
+    'What this service has done since it started'
+    + (since ? ' at ' + since : '')
+    + '. Held in memory, so a restart empties it \u2014 an empty log here is not '
+    + 'the same as a quiet service.'
+    + (d.full ? ' The oldest of ' + d.capacity + ' lines are being dropped as new '
+              + 'ones arrive.' : '');
+  pane.appendChild(note);
+  const c = $('#loghead');
+  if(c) c.textContent = d.held
+    ? (d.held + ' line' + (d.held === 1 ? '' : 's')) : '';
+}
+
+function wireLog(){
+  const b = $('#logbtn');
+  if(b) b.onclick = () => showLog(!logOpen());
+  const back = $('#logback');
+  if(back) back.onclick = () => showLog(false);
+  const r = $('#logreload');
+  if(r) r.onclick = () => loadLog();
+  const cp = $('#logcopy');
+  if(cp) cp.onclick = () => {
+    const pre = $('#logbody pre');
+    if(!pre) return;
+    navigator.clipboard.writeText(pre.textContent).then(
+      () => { cp.textContent = 'Copied'; setTimeout(() => { cp.textContent = 'Copy'; }, 1200); },
+      () => { cp.textContent = 'Copy failed'; setTimeout(() => { cp.textContent = 'Copy'; }, 1800); });
+  };
+  const f = $('#logfollow');
+  if(f) f.onchange = () => {
+    if(LOGTIMER){ clearInterval(LOGTIMER); LOGTIMER = null; }
+    if(f.checked) LOGTIMER = setInterval(loadLog, LOG_POLL_MS);
+  };
+}
+wireLog();
+
 """
 
 
@@ -1519,9 +1633,26 @@ def page(user: str, role: str, can_write: bool) -> str:
         f"<style>{_CSS}</style></head>"
         f"<body data-can-write='{'1' if can_write else '0'}'>"
         "<header class=head><div class=brand>Sysible <b>Flashback</b> — restore points and config history</div>"
-        f"<span class=who>{who}</span>{build_info.chip()}{_THEME_BTN}</header>"
+        f"<span class=who>{who}</span>"
+        # Next to the build chip, because both answer "what is this service
+        # doing" rather than anything about a host. A pressed state, so it is
+        # obvious the four columns were replaced and not lost.
+        "<button class=btn id=logbtn aria-pressed=false "
+        "title='What this service itself has been doing'>Log</button>"
+        f"{build_info.chip()}{_THEME_BTN}</header>"
         f"<script>{_THEME_BTN_JS}</script>"
         "<div class=msg id=msg hidden></div>"
+        "<div class=logview id=logview hidden>"
+        "<div class=logbar>"
+        "<button class=btn id=logback>\u2190 Back to the fleet</button>"
+        "<b>Service log</b><span class=who id=loghead></span>"
+        "<span class=sp></span>"
+        "<label class=chk><input type=checkbox id=logfollow> Follow</label>"
+        "<button class=btn id=logcopy>Copy</button>"
+        "<button class=btn id=logreload>Refresh</button>"
+        "</div>"
+        "<div id=logbody></div>"
+        "</div>"
         "<div class=wrap id=wrap>"
         "<div class=col id=hosts></div>"
         "<div class=gutter data-resize=1 role=separator aria-orientation=vertical"

@@ -32,7 +32,7 @@ import concurrent.futures as _futures
 
 import httpx
 
-from . import fleet
+from . import applog, fleet
 
 # Where each app listens. Defaults mirror the gateway's SLOP_*_UPSTREAM values in
 # docker-compose.yml, so a stock stack needs no extra configuration.
@@ -380,11 +380,34 @@ APPS: dict[str, tuple] = {
 # "this app exposes no log endpoint" — a control that could not work, offered
 # unconditionally. Served to the console so the button and the refusal cannot
 # disagree.
-LOG_APPS = ("slep", "controller")
+LOG_APPS = ("slep", "controller", "baseline", "flashback", "connect")
+
+
+# This console's OWN log, which is not an entry in APPS because the Visualizer
+# has no activity trail of its own to aggregate — it only ever reads other
+# apps'. It still writes a service log, and leaving it out would have made the
+# one console whose job is logs the one place you could not read one.
+SELF_KEY = "visualizer"
+SELF_LABEL = "Sysible Visualizer (this console)"
 
 
 def has_log(app: str) -> bool:
     return app in LOG_APPS
+
+
+def log_sources() -> list[dict]:
+    """Everything the Logs view can read, in the order it shows them.
+
+    Separate from APPS on purpose. APPS is the ACTIVITY tab order and holds only
+    apps with an activity trail; this is "what has a log", which is a different
+    set in both directions — this console has a log and no trail, and an app
+    could have a trail and no log. Served to the browser so the view's source
+    list and the server's refusals cannot drift apart, which is the same reason
+    the per-tab Log button is driven from LOG_APPS rather than hard-coded.
+    """
+    out = [{"key": k, "label": APPS[k][0]} for k in APPS if k in LOG_APPS]
+    out.append({"key": SELF_KEY, "label": SELF_LABEL})
+    return out
 
 
 def app_keys() -> list[str]:
@@ -414,9 +437,38 @@ def fetch(app: str, identity, limit: int = 100) -> dict:
 _REF_RE = _re.compile(r"[A-Za-z0-9._-]{1,128}\Z")
 
 
+# Apps that keep a ring of their own service log at /api/logs, and the scheme
+# each is reached on. Added because "There are no live logs that I have in the
+# other apps" was true: only SLEP's per-run logs and the Controller's own service
+# log were reachable from here, so when Baseline said "could not run" on nine
+# hosts this console could show the verdict and not one word of what Baseline
+# had actually done.
+_RING_LOGS = {
+    "baseline": (lambda: _BASELINE, "http"),
+    "flashback": (lambda: _FLASHBACK, "http"),
+    "connect": (lambda: _CONNECT, "https"),
+}
+
+
+# An empty ring is a FACT ABOUT THE APP, not a failure to reach it, so this is
+# returned as the log BODY with no error. As an error it rendered as a red
+# "No log", which is exactly the confusion this console exists to end: from
+# outside, "nothing has happened" and "it restarted a second ago" look
+# identical unless one of them says so.
+_EMPTY_RING = ("(this app has logged nothing since it last started \u2014 its "
+               "log is held in memory, so a restart empties it)")
+
+
 def fetch_log(app: str, identity, ref: str) -> tuple[str | None, str | None]:
-    """A raw log body for an app, when it has one. SLEP exposes per-run logs; the
-    Controller exposes its own service log (superuser-only upstream)."""
+    """A raw log body for an app, when it has one.
+
+    Four shapes, because the apps genuinely differ: SLEP exposes per-RUN logs
+    (so `ref` names one), the Controller exposes its own service log under its
+    own path, Baseline, Flashback and Connect each keep an in-process ring at
+    /api/logs, and this console's own ring is read without a network hop at all.
+    The reply is JSON for the ring apps, so the body is unwrapped here rather
+    than leaving the console to know which app answers in which shape.
+    """
     if app == "slep":
         ref = (ref or "").strip()
         if not _REF_RE.match(ref):
@@ -426,6 +478,22 @@ def fetch_log(app: str, identity, ref: str) -> tuple[str | None, str | None]:
     if app == "controller":
         return _get(_url(_CONTROLLER, "https") + "/api/controller-log", identity,
                     {"lines": 500}, want_json=False)
+    if app == SELF_KEY:
+        # Read in-process. No HTTP: the ring is in THIS interpreter, and calling
+        # ourselves over the gateway would make the console's own log the one
+        # source that fails when the gateway is the thing that is broken.
+        body = applog.tail(500)
+        return (body or _EMPTY_RING), None
+    if app in _RING_LOGS:
+        upstream, scheme = _RING_LOGS[app]
+        data, err = _get(_url(upstream(), scheme) + "/api/logs", identity,
+                         {"lines": 500})
+        if err:
+            return None, err
+        body = (data or {}).get("log") or ""
+        if not body:
+            return _EMPTY_RING, None
+        return body, None
     return None, "this app exposes no log endpoint"
 
 

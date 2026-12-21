@@ -133,12 +133,22 @@ def test_apps_are_separated_by_app(client):
 
 def test_each_app_says_whether_it_has_a_log(client):
     """The console draws its Log button from this. It used to be shown for
-    every app and only two expose a log, so on the other three it failed every
-    time — the button and the refusal are one list now."""
+    every app while only two exposed a log, so on the other three it failed
+    every time — the button and the refusal are one list.
+
+    ALL FIVE now. Baseline, Flashback and Connect each keep an in-process ring
+    at /api/logs, added because "There are no live logs that I have in the other
+    apps" was true: when Baseline reported "could not run" on nine hosts, this
+    console — the one whose whole job is activity and logs — could show the
+    verdict and not one word of what Baseline had actually done.
+
+    So this is no longer a list of exceptions, and the assertion is kept as an
+    exact dict rather than relaxed to "all true": the next app added here should
+    have to state whether it has a log, not inherit a yes."""
     apps = client.get("/api/apps", headers=hdr()).json()["apps"]
     has = {a["key"]: a["log"] for a in apps}
-    assert has == {"controller": True, "slep": True, "connect": False,
-                   "flashback": False, "baseline": False}, has
+    assert has == {"controller": True, "slep": True, "connect": True,
+                   "flashback": True, "baseline": True}, has
 
 
 def test_unknown_app_404s(client):

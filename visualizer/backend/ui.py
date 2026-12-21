@@ -83,6 +83,15 @@ td.detail .more:hover{color:var(--text);border-color:var(--accent)}
 pre.log{margin:.6em 0 0;padding:.6em .8em;background:var(--field);border:1px solid var(--line);
 border-radius:10px;overflow:auto;font-family:var(--mono);font-size:12.5px;line-height:1.5;max-height:55vh}
 
+/* ---- Logs view --------------------------------------------------------- */
+/* 55vh above is right UNDER an activity table, where the table has to stay
+   readable. In the Logs view the log is the whole point, so it gets the same
+   74vh the topology and diagram canvases get -- capped there rather than 100vh
+   so the toolbar above it never scrolls out of reach. */
+#logs pre.log{max-height:74vh;margin:0}
+#logs .empty{max-width:46em}
+#bar-logs #logref{min-width:14em}
+
 /* ---- Topology ---------------------------------------------------------- */
 /* The Topology tab is pushed to the right of the per-app tabs: it is a view of
    the FLEET, not of one app's activity, and sitting in the same row unqualified
@@ -181,6 +190,17 @@ let srcFilter='all';
 let showRoutine=false;
 const SRC_LABEL={user:'Person',api:'API',automation:'Automation'};
 const TOPO='__topology__';
+const LOGSV='__logs__';          // a view key, like TOPO and DIAG
+// Four view switchers each re-listed every pane to hide, so adding a fifth pane
+// meant editing four functions and the one that got missed left the old view on
+// screen underneath the new one -- which is exactly how the diagram canvas came
+// to survive a jump to Activity. One list, used by all of them.
+function hideAllViews(){
+  ['#home','#crumb','#tabs','#bar-activity','#bar-topo','#bar-diag','#bar-logs',
+   '#body','#log','#topo','#diag','#logs'].forEach(sel=>{
+    const n=$(sel); if(n) n.hidden=true;
+  });
+}
 // The Controller console is a sibling of this one behind the SLOP gateway
 // (/controller/ next to /visualizer/), so a node click can open that host's
 // posture page. Derived from our own path so it also works if the prefix moves.
@@ -224,11 +244,9 @@ function card(icon, title, sub, meta, onclick){
 
 function showHome(){
   cur=null;
-  $('#home').hidden=false; $('#crumb').hidden=true; $('#tabs').hidden=true;
-  $('#bar-activity').hidden=true; $('#bar-topo').hidden=true;
-  $('#body').hidden=true; $('#log').hidden=true; $('#topo').hidden=true;
-  $('#bar-diag').hidden=true; $('#diag').hidden=true;
-  topoAuto(false);
+  hideAllViews();
+  $('#home').hidden=false;
+  topoAuto(false); stopLogFollow();
   const g=$('#home-grid'); g.innerHTML='';
   g.appendChild(card(ICON_ACTIVITY,'Activity',
     'Who did what, across every app on this platform \u2014 people, API callers and '
@@ -245,9 +263,129 @@ function showHome(){
     +'person opens the same picture.',
     '', ()=>showDiagrams()));
   g.appendChild(card(ICON_LOG,'Logs',
-    'The run and service logs the apps expose, read in place \u2014 SLEP run logs '
-    +'and the Controller\u2019s own service log.',
-    'Opened from a row in Activity', ()=>{ select(APPS.length?APPS[0].key:null); }));
+    'What each service itself has been doing \u2014 the Controller\u2019s service '
+    +'log, SLEP run logs, and the live in-memory log Baseline, Flashback, Connect '
+    +'and this console each keep.',
+    LOGSOURCES.length?(LOGSOURCES.length+' logs'):'', ()=>showLogs()));
+}
+
+/* ------------------------------------------------------------------- logs
+ *
+ * "There are no live logs that I have in the other apps." The Log button on an
+ * Activity tab fetches ONE app's log and only while you are standing in that
+ * app's tab -- so reading a log meant knowing which app to suspect first, which
+ * is the opposite of what you want when something has gone wrong and you do not
+ * yet know where. This is the whole set in one place, including this console's
+ * own, which is the only one that is readable when the gateway is the fault.
+ *
+ * The source list comes from the SERVER (/api/log-sources), not from a list in
+ * this file: the per-tab button was once offered for every app and failed on
+ * the three that expose no log, and a second hard-coded list would reproduce
+ * that drift in a new place.
+ */
+let LOGSOURCES=[], LOGCUR='', LOGTIMER=null, LOGREF='';
+const LOG_POLL_MS=5000;
+
+function stopLogFollow(){
+  if(LOGTIMER){clearInterval(LOGTIMER);LOGTIMER=null;}
+  const c=$('#logfollow'); if(c) c.checked=false;
+}
+
+async function loadLogSources(){
+  if(LOGSOURCES.length) return;
+  try{ LOGSOURCES=(await jget(U('/api/log-sources'))).sources||[]; }
+  catch(e){ LOGSOURCES=[]; }
+}
+
+async function showLogs(key){
+  cur=LOGSV;
+  hideAllViews();
+  $('#crumb').hidden=false;
+  $('#crumb-where').textContent='Logs';
+  $('#bar-logs').hidden=false; $('#logs').hidden=false;
+  topoAuto(false);
+  await loadLogSources();
+  const sel=$('#logsrc');
+  if(sel && !sel.options.length){
+    LOGSOURCES.forEach(src=>{
+      const o=document.createElement('option');
+      o.value=src.key; o.textContent=src.label; sel.appendChild(o);
+    });
+  }
+  if(!LOGSOURCES.length){
+    $('#logs').innerHTML='';
+    $('#logs').appendChild(el('div','empty',
+      'No logs are readable from here. Signed in?'));
+    return;
+  }
+  LOGCUR = key || LOGCUR || LOGSOURCES[0].key;
+  if(sel) sel.value=LOGCUR;
+  await loadLog();
+}
+
+// SLEP is the one source that needs an argument: its logs are per RUN, not one
+// service log, so there is nothing to show until a run is named. Shown as a
+// field rather than the prompt() the per-tab button used -- a modal prompt on
+// every refresh makes "Follow" impossible.
+function logNeedsRef(){ return LOGCUR==='slep'; }
+
+async function loadLog(){
+  const pane=$('#logs'); if(!pane) return;
+  const ref=$('#logref');
+  if(ref) ref.hidden=!logNeedsRef();
+  if(logNeedsRef() && !LOGREF){
+    pane.innerHTML='';
+    pane.appendChild(el('div','empty',
+      'SLEP keeps one log per run, not a single service log. '
+      + 'Put a run id in the box above to read it.'));
+    return;
+  }
+  if(!pane.querySelector('pre')) {
+    pane.innerHTML=''; pane.appendChild(el('div','empty','Loading log\u2026'));
+  }
+  const q='?app='+encodeURIComponent(LOGCUR)
+        +'&ref='+encodeURIComponent(logNeedsRef()?LOGREF:'');
+  try{
+    const r=await fetch(U('/api/log'+q),{cache:'no-store'});
+    const text=await r.text();
+    pane.innerHTML='';
+    if(!r.ok){
+      // A source that cannot be read stops the polling: a red box reappearing
+      // every five seconds is not more informative than one red box.
+      stopLogFollow();
+      pane.appendChild(el('div','msg err','Could not read this log: '+text));
+      return;
+    }
+    const pre=el('pre','log'); pre.textContent=text||'(empty)';
+    pane.appendChild(pre);
+    // Newest lines are at the BOTTOM, so a log opened at the top shows the
+    // oldest thing that happened -- which is never the reason you opened it.
+    pre.scrollTop=pre.scrollHeight;
+  }catch(e){
+    pane.innerHTML=''; stopLogFollow();
+    pane.appendChild(el('div','msg err','Could not read this log: '+e.message));
+  }
+}
+
+function wireLogs(){
+  const sel=$('#logsrc');
+  if(sel) sel.onchange=()=>{ LOGCUR=sel.value; loadLog(); };
+  const ref=$('#logref');
+  if(ref) ref.onchange=()=>{ LOGREF=ref.value.trim(); loadLog(); };
+  const rl=$('#logreload'); if(rl) rl.onclick=()=>loadLog();
+  const cp=$('#logcopy');
+  if(cp) cp.onclick=()=>{
+    const pre=$('#logs pre');
+    if(!pre) return;
+    navigator.clipboard.writeText(pre.textContent).then(
+      ()=>{cp.textContent='Copied';setTimeout(()=>{cp.textContent='Copy';},1200);},
+      ()=>{cp.textContent='Copy failed';setTimeout(()=>{cp.textContent='Copy';},1800);});
+  };
+  const fw=$('#logfollow');
+  if(fw) fw.onchange=()=>{
+    if(LOGTIMER){clearInterval(LOGTIMER);LOGTIMER=null;}
+    if(fw.checked) LOGTIMER=setInterval(loadLog, LOG_POLL_MS);
+  };
 }
 
 async function boot(){
@@ -262,6 +400,11 @@ async function boot(){
     if(i===0)b.classList.add('sel');
   });
   $('#home-btn').onclick=showHome;
+  wireLogs();
+  // Before showHome(), because the Logs card counts them. Awaited rather than
+  // fired and forgotten: a card whose subtitle fills in a beat after the grid
+  // paints reads as the page still loading.
+  await loadLogSources();
   showHome();
 }
 function select(key){
@@ -275,13 +418,11 @@ function select(key){
   [...document.querySelectorAll('.tab')].forEach(t=>t.classList.toggle('sel',t.dataset.key===key));
   const isTopo = key===TOPO;
   // The app tabs are Activity's, so they only exist inside it.
-  $('#home').hidden=true; $('#crumb').hidden=false; $('#tabs').hidden=isTopo;
+  hideAllViews(); stopLogFollow();
+  $('#crumb').hidden=false; $('#tabs').hidden=isTopo;
   $('#crumb-where').textContent = isTopo ? 'Fleet Topology' : 'Activity';
   $('#bar-activity').hidden=isTopo; $('#bar-topo').hidden=!isTopo;
   $('#body').hidden=isTopo; $('#log').hidden=isTopo; $('#topo').hidden=!isTopo;
-  // Added with the diagram view: without this, picking Activity from inside a
-  // diagram left the canvas and its toolbar on screen underneath.
-  $('#bar-diag').hidden=true; $('#diag').hidden=true;
   $('#log').innerHTML=''; $('#msgs').innerHTML='';
   topoAuto(isTopo && tauto);
   if(isTopo) topoLoad(false); else load();
@@ -2323,12 +2464,11 @@ async function dDelete() {
 /* ------------------------------------------------------------------ the view */
 async function showDiagrams() {
   cur = DIAG;
-  $('#home').hidden = true; $('#crumb').hidden = false; $('#tabs').hidden = true;
-  $('#bar-activity').hidden = true; $('#bar-topo').hidden = true;
-  $('#body').hidden = true; $('#log').hidden = true; $('#topo').hidden = true;
+  hideAllViews();
+  $('#crumb').hidden = false;
   $('#bar-diag').hidden = false; $('#diag').hidden = false;
   $('#crumb-where').textContent = 'Architecture diagrams';
-  topoAuto(false);
+  topoAuto(false); stopLogFollow();
   $('#msgs').innerHTML = '';
   try {
     await dLoadList();
@@ -2782,6 +2922,18 @@ def page(user: str, role: str) -> str:
         "<span class=where id=crumb-where></span>"
         "</div>"
         "<div class=tabs id=tabs hidden></div>"
+        # The Logs toolbar. One select rather than a tab per source: the set is
+        # "every app that keeps a log", which is not the same set as the activity
+        # tabs and would have put two rows of tabs on the page that disagree.
+        "<div class=bar id=bar-logs hidden>"
+        "<select id=logsrc aria-label='Which log to read'></select>"
+        "<input id=logref placeholder='SLEP run id' hidden "
+        "aria-label='The SLEP run whose log to read'>"
+        "<span style='margin-left:auto'></span>"
+        "<label class=chk><input type=checkbox id=logfollow> Follow</label>"
+        "<button id=logcopy>Copy</button>"
+        "<button id=logreload>Refresh</button>"
+        "</div>"
         "<div class=bar id=bar-activity>"
         "<input type=search id=q placeholder='Filter this app&rsquo;s activity…'>"
         "<select id=limit><option value=100>100 rows</option>"
@@ -2886,6 +3038,7 @@ def page(user: str, role: str) -> str:
         "</div>"
         "<div id=msgs></div>"
         "<div class=wrap><div id=body></div><div id=log></div>"
+        "<div id=logs hidden></div>"
         "<div id=topo hidden></div>"
         "<div id=diag hidden>"
         "<div class='msg note' id=diag-readonly hidden>You can look at these and "

@@ -95,13 +95,23 @@ def test_the_build_is_header_chrome_not_a_line_in_the_page(app):
     hard against the left edge, in text the size of the content — so it read as
     content, not chrome. And Flashback's .wrap is height:calc(100vh - 49px), so
     anything after it is permanently below the fold.
+
+    WHAT IS PINNED IS "inside the header", not "last in the header". This
+    asserted the literal `{build_info.chip()}</header>`, which stopped being
+    true the moment the dark-mode toggle was added after it on all three
+    consoles -- and then stayed red, unnoticed, although the chip had not moved
+    anywhere. A test that fails when a sibling control is added beside the thing
+    it watches is measuring the wrong thing.
     """
     src = (REPO / app / "backend" / "ui.py").read_text(encoding="utf-8")
     assert "build_info.chip()" in src, f"{app} does not show the build at all"
     assert "build_info.footer(" not in src, \
         f"{app} is back to appending a footer after the body"
-    # In the header element, beside the signed-in user.
-    assert "{build_info.chip()}</header>" in src, \
+    # In the header element, beside the signed-in user. Located by the header's
+    # own extent rather than by whatever happens to sit next to the chip.
+    head = src.index("<header class=head")
+    end = src.index("</header>", head)
+    assert "build_info.chip()" in src[head:end], \
         f"{app} puts the build somewhere other than the header"
 
 

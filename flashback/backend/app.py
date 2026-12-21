@@ -27,11 +27,18 @@ Endpoints
 from __future__ import annotations
 
 import base64
+import logging
 
 from fastapi import Body, FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
 
-from . import controller, env, identity, platform, store, ui
+from . import applog, controller, env, identity, platform, store, ui
+
+# THE RING GOES UP AT IMPORT, not at startup: uvicorn logs its own startup, and
+# a ring attached afterwards would miss the one stretch of log an operator most
+# wants after a service refuses to come up.
+applog.install("sysible.flashback")
+_log = logging.getLogger("sysible.flashback")
 
 app = FastAPI(title="Sysible Flashback", docs_url=None, redoc_url=None, openapi_url=None)
 
@@ -109,7 +116,9 @@ def _startup() -> None:
     if orphans:
         print(orphans, flush=True)
     store.init_db()
-    print(identity.startup_notice(), flush=True)
+    notice = identity.startup_notice()
+    print(notice, flush=True)
+    _log.info("Flashback started \u2014 %s", " ".join(str(notice).split()))
 
 
 # --------------------------------------------------------------------------- #
@@ -520,6 +529,23 @@ def api_delete_host(host_id: str, request: Request) -> dict:
                     f"{host_id} files={gone['files']} versions={gone['versions']} "
                     f"points={gone['points']}")
     return {"ok": True, **gone}
+
+
+@app.get("/api/logs")
+def api_logs(request: Request, lines: int = Query(400, ge=1, le=5000)) -> dict:
+    """What this service has been doing.
+
+    Asked for as "There are no live logs that I have in the other apps". The
+    Controller has an activity feed and its own service log; Flashback had an
+    audit trail of WHAT was restored but nothing about what the service itself
+    was doing, or why a capture never happened.
+
+    Any signed-in identity, like the audit trail beside it — this is oversight
+    data. The ring redacts the gateway secret and the agent token before
+    anything is kept, so what is served holds no credential.
+    """
+    _require_identity(request)
+    return {"log": applog.tail(lines), **applog.stats()}
 
 
 @app.get("/api/audit")
