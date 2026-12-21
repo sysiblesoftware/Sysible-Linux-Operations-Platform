@@ -25,6 +25,13 @@ from backend.db import (
     update_agent_heartbeat,
     upsert_host_health,
     get_all_host_health,
+    insert_metric_sample,
+    get_metric_series,
+    compact_metric_samples,
+    METRIC_FIELDS,
+    metrics_window_seconds,
+    metrics_fine_seconds,
+    metrics_bucket_seconds,
     list_agents,
     delete_agent,
     agent_secret_matches,
@@ -1378,9 +1385,10 @@ def heartbeat(req: HeartbeatRequest):
         def _num(key, cast):
             v = req.metrics.get(key)
             return None if v is None else cast(v)
+        _mts = time.time()
         try:
             upsert_host_health(
-                req.host_id, time.time(),
+                req.host_id, _mts,
                 _num("disk", int), _num("mem", int), _num("load1", float),
                 _num("cores", int), _num("failed", int), _num("oom", int),
                 _num("uptime", int),
@@ -1393,6 +1401,21 @@ def heartbeat(req: HeartbeatRequest):
             )
         except Exception:
             pass
+
+        # The same reading, appended as history so the host page can draw it
+        # over time. host_health above is ONE row per host, overwritten on every
+        # heartbeat, which can only ever answer "right now"; this is the series
+        # behind the CPU / memory / load / disk charts. Separate try: a failure
+        # to append a sample must not cost the fleet-health row (or the reverse),
+        # and neither may fail the heartbeat.
+        try:
+            insert_metric_sample(req.host_id, _mts, req.metrics)
+        except Exception:
+            pass
+        # Keep the series bounded. Gated on elapsed time, not on every heartbeat:
+        # at fleet scale this path runs once per host per interval, and the
+        # compaction is a whole-table pass. See _maybe_compact_metrics.
+        _maybe_compact_metrics(_mts)
 
     # Catch up already-enrolled agents that predate SSH auto-enrollment.
     # Heartbeats are frequent, so gate on the cheap state read first:
@@ -3075,6 +3098,76 @@ def get_fleet_health_readings_route():
     the console render the dashboard health donut without a live probe per host.
     Read-only; the console computes the verdict + freshness from these."""
     return {"hosts": get_all_host_health(), "now": time.time()}
+
+
+# ---------------------------------------------------------------------------
+# Per-host performance history (the host page's CPU / memory / load / disk
+# charts). The agent has always reported these scalars on its metrics heartbeat;
+# db.insert_metric_sample appends them and this serves them back for one host.
+#
+# ONE HOST AT A TIME, on purpose. The view that asked for the whole fleet's
+# series at once was removed and has not been restored: the question an operator
+# has is "what has THIS host been doing", and a fleet-wide series costs a scan of
+# every host's history to answer a question the dashboard's health tiles already
+# answer per host.
+# ---------------------------------------------------------------------------
+# How often the heartbeat path is allowed to run the (whole-table) compaction.
+# Every metrics heartbeat of every host comes through there, so without this a
+# hundred-host fleet would compact a hundred times a minute to delete the same
+# nothing. Five minutes keeps the table within one bucket of its bound at all
+# times and costs one pass per interval however large the fleet is.
+_METRICS_COMPACT_EVERY_S = float(os.getenv("SYSIBLE_METRICS_COMPACT_INTERVAL", "300"))
+_metrics_compacted_at = 0.0
+_metrics_compact_lock = threading.Lock()
+
+
+def _maybe_compact_metrics(now: float | None = None) -> bool:
+    """Run the metric_samples compaction if it is due. Returns whether it ran.
+
+    Called from the heartbeat, so like _maybe_auto_update_agent it must be cheap
+    and must NEVER raise — a skipped compaction is a table that is briefly larger
+    than its bound, where an exception would fail the heartbeat and take the host
+    offline in the console. The lock is held for a float compare and a store, not
+    across the compaction, and is what stops two heartbeats landing together from
+    both deciding they are the one to run it."""
+    now = time.time() if now is None else now
+    global _metrics_compacted_at
+    try:
+        with _metrics_compact_lock:
+            if (now - _metrics_compacted_at) < _METRICS_COMPACT_EVERY_S:
+                return False
+            _metrics_compacted_at = now
+        compact_metric_samples(now)
+        return True
+    except Exception:
+        return False
+
+
+@app.get("/metrics/timeseries/{host_id}", dependencies=[Depends(require_api_key)])
+def get_host_timeseries_route(host_id: str, window: float = 0.0):
+    """One host's performance history, oldest first, for the host page's charts.
+
+    `window` is how many seconds back to read; 0 (the default) means the whole
+    retained window. It is clamped to what is retained rather than refused, so a
+    bookmarked link asking for a month returns the week that exists.
+
+    The response states the resolution it is serving — `fine_s` is how much of
+    the tail is at full per-heartbeat resolution and `bucket_s` the width
+    everything older was averaged into — because a chart drawn from averaged
+    buckets has flattened its spikes and must be able to say so."""
+    window = metrics_window_seconds() if not window or window <= 0 else \
+        min(float(window), metrics_window_seconds())
+    now = time.time()
+    return {
+        "host_id": host_id,
+        "samples": get_metric_series(host_id, since=now - window, now=now),
+        "fields": list(METRIC_FIELDS),
+        "now": now,
+        "window_s": window,
+        "retention_s": metrics_window_seconds(),
+        "fine_s": metrics_fine_seconds(),
+        "bucket_s": metrics_bucket_seconds(),
+    }
 
 
 _CTRL_IDENTITY_CACHE = {"ts": 0.0, "val": None}

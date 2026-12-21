@@ -287,6 +287,18 @@ def get_fleet_health_readings():
     return _request("GET", "/metrics/fleet-health")
 
 
+def get_metrics_timeseries(host_id: str, window: float = 0):
+    """One host's performance history for the host page's charts, oldest first:
+        {"host_id": .., "samples": [{"ts": float, "cpu": .., "mem": .., ...}],
+         "fields": [..], "now": float, "window_s": .., "retention_s": ..,
+         "fine_s": .., "bucket_s": ..}
+    `window` is seconds of history to read; 0 means the whole retained window.
+    The controller clamps it to what is actually retained."""
+    params = {"window": window} if window else None
+    return _request("GET", f"/metrics/timeseries/{quote(str(host_id), safe='')}",
+                    params=params)
+
+
 def get_edition():
     """Edition + host-cap info, e.g. {"edition": "community", "host_limit": 10,
     "host_count": 3}. host_limit is None on an unlimited (Enterprise) build.

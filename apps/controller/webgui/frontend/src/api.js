@@ -219,6 +219,11 @@ export const api = {
   fleetPosture: (refresh = false) => req(`/api/fleet-posture${refresh ? "?refresh=1" : ""}`,
     { timeout: SWEEP_TIMEOUT_MS }),
   hostPosture: (hostId) => req(`/api/host-posture/${encodeURIComponent(hostId)}`),
+  // One host's CPU/memory/load/disk history for the charts on its page.
+  // `window` is seconds back; 0/omitted means the whole retained window. Reads
+  // stored heartbeat samples, so it never touches the host — no sweep timeout.
+  hostMetrics: (hostId, window = 0) => req(
+    `/api/host-metrics/${encodeURIComponent(hostId)}${window ? `?window=${encodeURIComponent(window)}` : ""}`),
   pathCritical: (paths) => req("/api/path-critical", { method: "POST", body: { paths } }),
   runTool: (action, targets, params) =>
     req(`/api/tool/${encodeURIComponent(action)}`, {

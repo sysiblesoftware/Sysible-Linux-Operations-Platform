@@ -1931,6 +1931,53 @@ def host_posture(host_id: str, user: str = Depends(require_login)):
     return result
 
 
+def _agent_id_for(host_id: str):
+    """The AGENT id behind a console host id, or None if there isn't one.
+
+    The host page is opened with whatever id the host list carries: for an agent
+    host that is already the agent id, for a merged host (same machine known both
+    ways) it is the merged entry's, whose agent id hangs off `agent_entry`. Pure
+    SSH hosts have no agent and therefore no heartbeat and no history — None says
+    so, and the caller answers "no history" rather than an empty chart that looks
+    like an idle host."""
+    try:
+        entries = dispatch.list_merged_hosts(agent_only=False)
+    except Exception as e:
+        raise _bad_gateway(e)
+    entry = next((e for e in entries if str(e.get("id")) == str(host_id)), None)
+    if entry is None:
+        raise HTTPException(status_code=404, detail="Host not found")
+    if entry.get("kind") == "agent":
+        return entry["id"]
+    if entry.get("kind") == "merged":
+        return (entry.get("agent_entry") or {}).get("id")
+    return None
+
+
+@app.get("/api/host-metrics/{host_id}")
+def host_metrics(host_id: str, window: float = 0.0, user: str = Depends(require_login)):
+    """One host's CPU / memory / load / disk history, for the charts on its page.
+
+    Read-only and behind require_login (not a write role): this is the same class
+    of information as the posture drill-down beside it, and an auditor who can see
+    a host's health readings can see how they got there.
+
+    Serves the controller's answer through unchanged, plus `agent` — false when
+    this host has no agent at all, which is the difference between "nothing has
+    been recorded for this host" and "this host cannot record anything", and is
+    the difference between an empty chart and a sentence explaining why."""
+    import time as _t
+    aid = _agent_id_for(host_id)
+    if not aid:
+        return {"host_id": host_id, "agent": False, "samples": [], "now": _t.time()}
+    try:
+        data = api.get_metrics_timeseries(aid, window=window) or {}
+    except Exception as e:
+        raise _bad_gateway(e)
+    data["agent"] = True
+    return data
+
+
 # ----------------------------------------------------------------------
 # Fleet patch/update status (read-only sweep, same shape as posture)
 # ----------------------------------------------------------------------

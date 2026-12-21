@@ -193,6 +193,27 @@ The **Dashboard/Fleet** view rolls up live **health** (OK/Warning/Critical) and 
 read-only **compliance & posture** scan per environment, worst-first and expandable
 to hosts. **Find any action by name** with the dashboard search box.
 
+### A host over time
+
+Opening a host shows **Performance** — CPU, memory, load and worst-mount disk
+charted over the last 1 hour to 7 days — above its posture rows, which state the
+same readings as they are right now. Hovering any one chart reads all four at the
+same moment. A host that was offline is a **gap**, not a line drawn through the
+hours nobody measured, and **Values** gives the same readings as a table.
+
+These come from what the agent already reports on its heartbeat, so nothing is
+sent to the host to draw them, and a host reached over **SSH** (no agent) has no
+charts — it says so rather than showing an empty plot.
+
+The history is deliberately **rolling, not a record**: readings are kept for
+`SYSIBLE_METRICS_WINDOW` (default 7 days), of which the newest
+`SYSIBLE_METRICS_FINE_WINDOW` (default 6 hours) stays exactly as reported and the
+rest is averaged into `SYSIBLE_METRICS_BUCKET` buckets (default 900s). That holds
+each host to roughly a thousand rows however long it stays enrolled; averaging does
+flatten a brief spike in the older part, and the panel says so when it is drawing
+averages. A host's history is deleted when the host is removed. For long-term
+capacity records, forward to a metrics system — this store is not one.
+
 ### Activity, logs and reports
 
 **Activity & Logs** is the attributed feed of everything the Controller carried

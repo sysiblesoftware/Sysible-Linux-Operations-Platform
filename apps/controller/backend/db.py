@@ -38,6 +38,62 @@ except ValueError:
     _ACTIVITY_LOG_MAX_ROWS = 500000
 
 
+# ---------------------------------------------------------------------------
+# metric_samples retention (see the table definition in init_db)
+#
+# This table is ROLLING HISTORY, not a record: it exists so the host page can
+# draw CPU/memory/load/disk over time, and every row in it is throwaway. The
+# three knobs below are what keep it from growing without bound, and they are
+# read on every compaction rather than at import so a deployment can change them
+# with an environment variable and a restart.
+#
+#   WINDOW  how far back the charts go. Anything older is deleted outright.
+#   FINE    how much of that window keeps every sample exactly as reported.
+#   BUCKET  the bucket width everything older than FINE is averaged into.
+#
+# At the defaults (7d / 6h / 15m) and the agent's 60s metrics interval, one host
+# costs ~360 full-resolution rows plus ~650 bucket rows — a bit over 1000, flat,
+# however long the host stays enrolled. The alternative, keeping 7 days at full
+# resolution, is 10,080 rows per host and ten times that on disk for history
+# nobody reads at that zoom.
+# ---------------------------------------------------------------------------
+def _env_seconds(name, default):
+    try:
+        v = float(os.getenv(name, str(default)))
+    except (TypeError, ValueError):
+        return float(default)
+    # A zero or negative window would mean "delete everything on every write".
+    # Treat it as "use the default" rather than as an instruction to keep no
+    # history at all; switching the charts off is not an env-var's job.
+    return float(default) if v <= 0 else v
+
+
+def metrics_window_seconds():
+    """How much history the charts may show (and the table may hold)."""
+    return _env_seconds("SYSIBLE_METRICS_WINDOW", 7 * 24 * 3600)
+
+
+def metrics_fine_seconds():
+    """How much of the newest history stays at full (per-heartbeat) resolution."""
+    return _env_seconds("SYSIBLE_METRICS_FINE_WINDOW", 6 * 3600)
+
+
+def metrics_bucket_seconds():
+    """Bucket width that older samples are averaged down into."""
+    return _env_seconds("SYSIBLE_METRICS_BUCKET", 900)
+
+
+# The scalar series the charts draw, in the order the table stores them. Kept as
+# one list so the schema, the insert, the read and the downsampler cannot
+# disagree about which columns exist — they all derive from this.
+METRIC_FIELDS = ("cpu", "mem", "swap", "disk", "load1",
+                 "net_rx", "net_tx", "io_r", "io_w", "procs")
+# Fields that are whole numbers (percentages and counts). Averaging a bucket
+# produces a float, and these are rounded back so a downsampled disk reading is
+# 41, not 40.99999999999999.
+_METRIC_INT_FIELDS = frozenset(("mem", "swap", "disk", "procs"))
+
+
 def _connect():
     """Single choke point for every DB connection in this file (was
     `sqlite3.connect(DB_PATH)` repeated ~25 times with no timeout/journal
@@ -243,15 +299,69 @@ def init_db():
         )
 
     # -----------------------------------------------------
-    # Migration: the Fleet Performance view and its per-host drill-down were
-    # removed, taking the `metric_samples` time-series and `host_snapshot`
-    # tables with them. Nothing writes or reads either any more, so drop them
-    # on upgraded databases to reclaim the space - they held throwaway rolling
-    # history (26h retention), never a record of anything. Idempotent
+    # Migration: the per-host snapshot drill-down (`host_snapshot`: one blob of
+    # top processes, per-core CPU, per-mount detail) went with the Fleet
+    # Performance view and has not come back. Nothing writes or reads it, so
+    # drop it on upgraded databases to reclaim the space. Idempotent
     # (IF EXISTS), so fresh installs and repeated starts are unaffected.
+    #
+    # `metric_samples` was dropped here too and is NOT any more: the host page
+    # draws CPU/memory/load/disk over time again (see the table below). A
+    # database upgraded from before the removal may still carry the old table,
+    # in the old shape; that case is handled where the table is created, by
+    # shape rather than by a blanket DROP, because a DROP on every start would
+    # wipe the charts' history on every restart.
     # -----------------------------------------------------
-    cur.execute("DROP TABLE IF EXISTS metric_samples")
     cur.execute("DROP TABLE IF EXISTS host_snapshot")
+
+    # -----------------------------------------------------
+    # Rolling per-host performance history, one row per metrics heartbeat.
+    #
+    # This is what the host page's CPU / memory / load / disk charts read. The
+    # agent has always sent these scalars (host_agent/agent.py::_collect_metrics)
+    # and the heartbeat has always thrown all but the newest away into
+    # host_health, which is a single overwritten row and so can only ever answer
+    # "right now" — never "what happened overnight", which is the question an
+    # operator looking at a slow memory leak or last night's load spike is
+    # actually asking.
+    #
+    # BOUNDED BY DESIGN. Every row here is disposable: see the WINDOW / FINE /
+    # BUCKET knobs at the top of this file and compact_metric_samples() below,
+    # which deletes past the window and averages the rest down into buckets. The
+    # table must never be treated as a record of anything — it is not backed up
+    # as one, nothing audits from it, and it is sized to stay flat per host
+    # rather than to grow with uptime.
+    #
+    # (host_id, ts) is the primary key, which in SQLite also gives the index the
+    # charts' `WHERE host_id = ? AND ts >= ?` range scan needs, so there is no
+    # second index to keep. Two samples for one host at the identical float
+    # timestamp replace rather than duplicate.
+    #
+    # A database upgraded from before the removal may carry the OLD table under
+    # this name, in a shape this code does not know (it was dropped three months
+    # ago and its definition went with it). Rather than ALTER towards it and hope
+    # — a missing NOT NULL column or absent primary key would fail the insert, or
+    # silently duplicate every sample — the table is checked by shape and rebuilt
+    # if it does not match. Nothing is lost: every row in it is rolling history,
+    # and after the removal there is at most a stale day of it. The check is what
+    # makes this safe to run on every start; a plain DROP + CREATE here would
+    # throw away the charts' history on every restart of the controller.
+    # -----------------------------------------------------
+    _ms = cur.execute("PRAGMA table_info(metric_samples)").fetchall()
+    if _ms:
+        _cols = {r[1] for r in _ms}
+        _pk = {r[1] for r in _ms if r[5]}
+        if not set(METRIC_FIELDS) <= _cols or _pk != {"host_id", "ts"}:
+            cur.execute("DROP TABLE metric_samples")
+    cur.execute("""
+    CREATE TABLE IF NOT EXISTS metric_samples (
+        host_id TEXT NOT NULL,
+        ts REAL NOT NULL,
+        cpu REAL, mem REAL, swap REAL, disk REAL, load1 REAL,
+        net_rx REAL, net_tx REAL, io_r REAL, io_w REAL, procs REAL,
+        PRIMARY KEY (host_id, ts)
+    )
+    """)
 
     # -----------------------------------------------------
     # Latest fleet-HEALTH reading per host (one row, overwritten each metrics
@@ -1111,6 +1221,14 @@ def delete_agent(host_id):
             "DELETE FROM agent_results WHERE host_id=?",
             (host_id,)
         )
+        # The host's chart history goes with the host, in the same transaction:
+        # a disenrolled id has no page to draw it on, and leaving the rows would
+        # accumulate against ids nothing can display. Also stops a re-enrolled
+        # host that happens to reuse an id from inheriting a stranger's graph.
+        cur.execute(
+            "DELETE FROM metric_samples WHERE host_id=?",
+            (host_id,)
+        )
 
         conn.commit()
 
@@ -1130,7 +1248,11 @@ def decommission_wipe():
             n = 0
         for tbl in ("agents", "agent_tasks", "agent_results",
                     "enroll_tokens", "agent_integrity", "agent_ssh_state",
-                    "pending_become", "controller_config"):
+                    "pending_become", "controller_config",
+                    # Per-host chart history. A decommissioned controller that
+                    # manages no hosts must not still be holding a week of their
+                    # CPU and memory readings.
+                    "metric_samples"):
             try:
                 cur.execute(f"DELETE FROM {tbl}")
             except Exception:
@@ -1194,6 +1316,165 @@ def get_all_host_health():
             "hyp": r["hyp"], "vms": r["vms"], "vm_names": vm_names,
         }
     return out
+
+
+# =========================================================
+# METRIC SAMPLES (rolling per-host performance history)
+# =========================================================
+
+def insert_metric_sample(host_id, ts, metrics):
+    """Append ONE performance sample for a host from what its heartbeat carried.
+
+    `metrics` is the agent's raw metrics dict; only the scalars in METRIC_FIELDS
+    are taken and anything absent is stored as NULL, so an older agent that sends
+    four of them writes four and the charts simply have no line for the rest.
+    Values that are not numbers are discarded rather than stored as text — the
+    charts do arithmetic on these, and one string in the column would poison a
+    bucket average.
+
+    Called on the heartbeat path beside upsert_host_health. Best-effort at the
+    call site, like that one: a missed sample is a gap in a chart, where a raised
+    exception would fail the heartbeat itself."""
+    row = {}
+    for f in METRIC_FIELDS:
+        v = (metrics or {}).get(f)
+        if v is None or isinstance(v, bool):
+            # bool is an int subclass; `True` in a CPU column would chart as 1%.
+            row[f] = None
+            continue
+        try:
+            row[f] = float(v)
+        except (TypeError, ValueError):
+            row[f] = None
+    cols = ", ".join(("host_id", "ts") + METRIC_FIELDS)
+    marks = ", ".join("?" * (2 + len(METRIC_FIELDS)))
+    conn = _connect()
+    try:
+        conn.execute(f"INSERT OR REPLACE INTO metric_samples ({cols}) VALUES ({marks})",
+                     [host_id, float(ts)] + [row[f] for f in METRIC_FIELDS])
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def get_metric_series(host_id, since=None, now=None):
+    """One host's performance history, oldest first:
+        [{"ts": float, "cpu": .., "mem": .., ...}, ...]
+
+    `since` is an absolute epoch cut-off; it is clamped to the retention window,
+    because a caller asking for a month cannot be given one and should get the
+    week that exists rather than silently fewer rows than it believes. Values are
+    returned as stored, NULLs included, so the charts can draw a gap where a host
+    was offline instead of a straight line across it."""
+    now = time.time() if now is None else float(now)
+    floor = now - metrics_window_seconds()
+    since = floor if since is None else max(float(since), floor)
+    conn = _connect()
+    conn.row_factory = sqlite3.Row
+    try:
+        rows = conn.execute(
+            "SELECT ts, " + ", ".join(METRIC_FIELDS) + " FROM metric_samples "
+            "WHERE host_id = ? AND ts >= ? ORDER BY ts ASC",
+            (host_id, since),
+        ).fetchall()
+    finally:
+        conn.close()
+    return [{"ts": r["ts"], **{f: r[f] for f in METRIC_FIELDS}} for r in rows]
+
+
+def compact_metric_samples(now=None):
+    """Hold metric_samples to its bounded size. Returns (deleted, bucketed).
+
+    Two passes, both idempotent, in one transaction:
+
+      1. Everything older than the retention window is DELETED. This is the only
+         thing stopping the table from growing for as long as a host stays
+         enrolled.
+      2. Everything older than the fine window is AVERAGED DOWN into fixed
+         buckets — many per-minute rows become one row per bucket, stamped at the
+         bucket's start. Running it again is a no-op, and literally so: a bucket
+         already holding exactly one row at its own start is not re-aggregated
+         and not rewritten. Without that test every pass re-wrote every bucket
+         row in the table — tens of thousands of identical writes a minute on a
+         real fleet, for nothing.
+
+    What this trades away, deliberately: a minute-long spike older than the fine
+    window is averaged into its bucket and stops being visible at its true
+    height. Peaks are preserved where an operator goes looking for them — the
+    recent, full-resolution end — and the alternative (a max column per field)
+    doubles the table to sharpen history nobody reads at that zoom. The charts
+    label which resolution they are drawing so the flattening is never silent.
+
+    Takes `now` so tests can place a sample anywhere in the window without
+    waiting for one."""
+    now = time.time() if now is None else float(now)
+    horizon = now - metrics_window_seconds()
+    fine_cutoff = now - metrics_fine_seconds()
+    bucket = metrics_bucket_seconds()
+    # A bucket wider than the coarse part of the window would collapse all of
+    # history into one or two points; a bucket of zero would divide by zero.
+    # Neither is worth failing a heartbeat over, so clamp instead.
+    bucket = min(max(bucket, 1.0), max(metrics_window_seconds() / 4.0, 1.0))
+
+    conn = _connect()
+    try:
+        cur = conn.cursor()
+        deleted = cur.execute("DELETE FROM metric_samples WHERE ts < ?",
+                              (horizon,)).rowcount or 0
+        # Read the aggregates BEFORE deleting the rows they come from. Doing it
+        # as one INSERT ... SELECT would have the insert read a table the same
+        # statement is rewriting; this way each step is plain and the whole thing
+        # is one transaction either way.
+        #
+        # HAVING skips buckets that are already collapsed — one row, sitting on
+        # the bucket's own start — so a steady state costs only the one or two
+        # buckets that have just aged out of the fine window.
+        #
+        # The bucket_ts floor is below every row in its bucket, so the oldest
+        # bucket of all can start before the retention horizon. Those are left
+        # out rather than written: a row stamped outside the window would be
+        # deleted by the next pass anyway, which is what made this function
+        # delete two rows it had itself just created.
+        aggs = cur.execute(
+            "SELECT host_id, CAST(ts / ? AS INTEGER) * ? AS bucket_ts, "
+            + ", ".join(f"AVG({f})" for f in METRIC_FIELDS) +
+            " FROM metric_samples WHERE ts < ? GROUP BY host_id, bucket_ts "
+            "HAVING bucket_ts >= ? AND (COUNT(*) > 1 OR MIN(ts) <> bucket_ts)",
+            (bucket, bucket, fine_cutoff, horizon),
+        ).fetchall()
+        bucketed = 0
+        if aggs:
+            # Only the rows that are NOT already a bucket start. The canonical
+            # row of each bucket is left in place to be overwritten by the
+            # aggregate below; deleting everything older than the cut-off would
+            # also take the already-collapsed buckets that HAVING just excluded,
+            # and nothing would put them back.
+            cur.execute(
+                "DELETE FROM metric_samples "
+                "WHERE ts < ? AND ts <> CAST(ts / ? AS INTEGER) * ?",
+                (fine_cutoff, bucket, bucket))
+            rows = []
+            for a in aggs:
+                vals = []
+                for f, v in zip(METRIC_FIELDS, a[2:]):
+                    # AVG over a bucket where every row was NULL is NULL, which
+                    # is the right answer: that metric was never reported.
+                    if v is None:
+                        vals.append(None)
+                    elif f in _METRIC_INT_FIELDS:
+                        vals.append(float(round(v)))
+                    else:
+                        vals.append(round(v, 3))
+                rows.append([a[0], float(a[1])] + vals)
+            cols = ", ".join(("host_id", "ts") + METRIC_FIELDS)
+            marks = ", ".join("?" * (2 + len(METRIC_FIELDS)))
+            cur.executemany(
+                f"INSERT OR REPLACE INTO metric_samples ({cols}) VALUES ({marks})", rows)
+            bucketed = len(rows)
+        conn.commit()
+    finally:
+        conn.close()
+    return deleted, bucketed
 
 
 def mark_config_poll(host_id, ts=None):
