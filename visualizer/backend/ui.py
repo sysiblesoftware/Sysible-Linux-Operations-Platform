@@ -927,24 +927,83 @@ const DIAG = '__diagrams__';   // a view key, like TOPO above
  * related: anything that routes packets is network-coloured, anything that
  * holds data is store-coloured.
  */
+/* THE BOX IS 140 TALL, not 108. Reserving two lines of name unconditionally
+ * (see dArtRect) takes 34 units out of every box whether the name uses them
+ * or not, and at 108 that left the drawing 52 units inside a 108-unit box --
+ * the badge in the corner this console was explicitly fixed for, back again
+ * by arithmetic. At 140 the drawing is 84 units: BIGGER than the 69 a named
+ * icon got before any of this, which is also what "I need to enlarge them
+ * sometimes" was asking for.
+ *
+ * Diagrams saved before this keep the 108 they were stored with. They are
+ * consistent among themselves, Match size normalises a mixed one, and the
+ * figures under a selected icon say which is which. */
 const SHAPE_KINDS = {
-  server:     { label: 'Server',     w: 120, h: 108, tone: 'server',   icon: 'server' },
-  hypervisor: { label: 'Hypervisor', w: 120, h: 108, tone: 'hypervisor',   icon: 'hypervisor' },
-  vm:         { label: 'VM',         w: 120, h: 108, tone: 'vm',   icon: 'vm' },
-  container:  { label: 'Container',  w: 120, h: 108, tone: 'container',   icon: 'container' },
-  service:    { label: 'Service',    w: 120, h: 108, tone: 'service',   icon: 'service' },
-  router:     { label: 'Router',     w: 120, h: 108, tone: 'router',   icon: 'router' },
-  switch:     { label: 'Switch',     w: 120, h: 108, tone: 'switch',   icon: 'switch' },
-  firewall:   { label: 'Firewall',   w: 120, h: 108, tone: 'firewall', icon: 'firewall' },
-  balancer:   { label: 'Load bal.',  w: 120, h: 108, tone: 'balancer',   icon: 'balancer' },
-  store:      { label: 'Database',   w: 120, h: 108, tone: 'store', icon: '' },
-  storage:    { label: 'Storage',    w: 120, h: 108, tone: 'storage', icon: 'storage' },
-  cloud:      { label: 'Cloud',      w: 120, h: 108, tone: 'cloud', icon: '' },
-  user:       { label: 'People',     w: 120, h: 108, tone: 'user', icon: 'user' },
+  server:     { label: 'Server',     w: 120, h: 140, tone: 'server',   icon: 'server' },
+  workstation:{ label: 'Workstation', w: 120, h: 140, tone: 'workstation', icon: 'workstation' },
+  hypervisor: { label: 'Hypervisor', w: 120, h: 140, tone: 'hypervisor',   icon: 'hypervisor' },
+  vm:         { label: 'VM',         w: 120, h: 140, tone: 'vm',   icon: 'vm' },
+  container:  { label: 'Container',  w: 120, h: 140, tone: 'container',   icon: 'container' },
+  service:    { label: 'Service',    w: 120, h: 140, tone: 'service',   icon: 'service' },
+  router:     { label: 'Router',     w: 120, h: 140, tone: 'router',   icon: 'router' },
+  switch:     { label: 'Switch',     w: 120, h: 140, tone: 'switch',   icon: 'switch' },
+  firewall:   { label: 'Firewall',   w: 120, h: 140, tone: 'firewall', icon: 'firewall' },
+  balancer:   { label: 'Load bal.',  w: 120, h: 140, tone: 'balancer',   icon: 'balancer' },
+  store:      { label: 'Database',   w: 120, h: 140, tone: 'store', icon: '' },
+  storage:    { label: 'Storage',    w: 120, h: 140, tone: 'storage', icon: 'storage' },
+  cloud:      { label: 'Cloud',      w: 120, h: 140, tone: 'cloud', icon: '' },
+  user:       { label: 'People',     w: 120, h: 140, tone: 'user', icon: 'user' },
   zone:       { label: 'Zone',       w: 320, h: 220, tone: 'zone', icon: '' },
   note:       { label: 'Note',       w: 190, h: 80, tone: 'note',  icon: '' },
   box:        { label: 'Box',        w: 170, h: 74, tone: 'box',   icon: '' },
 };
+
+/* HOW MUCH OF ITS 16-UNIT GRID EACH MARK ACTUALLY USES, measured once.
+ *
+ * Scaling every glyph by the same factor does NOT give two icons of the same
+ * size marks of the same size, because the glyphs do not fill the grid
+ * equally: the router is a circle that reaches all four edges, the server a
+ * rack inset on every side, the workstation a monitor over a keyboard with
+ * air above and below. Side by side at an identical 120x140 they read as
+ * three different sizes -- which is the other half of "it's hard to tell if
+ * my icons are the same size", and the half a figure under the shape cannot
+ * answer, because the figures agree while the drawings do not.
+ *
+ * MEASURED, not tabulated. The numbers are each path's own bounding box, so
+ * nudging a curve cannot put them out of date -- a hand-kept table of
+ * seventeen would be wrong within the month. Cached because getBBox() forces
+ * layout and this canvas repaints on every pointermove of a drag.
+ *
+ * In the markup rather than as a pass over the rendered DOM, so that the SVG,
+ * PNG and PDF exports draw what the screen draws. A post-render pass would
+ * fix the console and leave every exported file with the old marks. */
+const GLYPH_INK = {};
+function dGlyphInk(name) {
+  if (GLYPH_INK[name]) return GLYPH_INK[name];
+  const d = SHAPE_ICONS[name];
+  if (!d || typeof document === 'undefined') return null;
+  const NS = 'http://www.w3.org/2000/svg';
+  let host = document.getElementById('diag-measure');
+  if (!host) {
+    host = document.createElementNS(NS, 'svg');
+    host.id = 'diag-measure';
+    host.setAttribute('aria-hidden', 'true');
+    host.setAttribute('style', 'position:absolute;left:-9999px;top:0;'
+      + 'width:32px;height:32px;overflow:hidden');
+    document.body.appendChild(host);
+  }
+  const path = document.createElementNS(NS, 'path');
+  path.setAttribute('d', d);
+  host.appendChild(path);
+  let b = null;
+  try { b = path.getBBox(); } catch (e) { b = null; }
+  host.removeChild(path);
+  /* Nothing to measure yet -- the console can render before it is on screen.
+   * Not cached, so the next repaint measures it properly. */
+  if (!b || !(b.width > 0 && b.height > 0)) return null;
+  GLYPH_INK[name] = { x: b.x, y: b.y, w: b.width, h: b.height };
+  return GLYPH_INK[name];
+}
 
 /* One 16x16 glyph per kind, drawn stroked so it inherits the shape's own ink
  * and stays visible in both themes without a second palette. Paths only --
@@ -961,6 +1020,14 @@ const SHAPE_ICONS = {
 
   /* A screen on a stand. */
   vm: 'M1.8 2.6h12.4v8.2H1.8zM6 14h4M8 10.8V14',
+
+  /* A screen WITH A KEYBOARD under it: somebody's desk machine, and the
+   * one kind on this sheet that a person sits at. The VM above is a screen
+   * on a stand and nothing else, so the keyboard carries the whole
+   * difference between the two -- which is why this monitor is drawn
+   * shorter and the keys are dots rather than a second row of outlines. */
+  workstation: 'M1.6 2.1h12.8v7.6H1.6zM3.2 11.6h9.6v2.6H3.2z'
+             + 'M5 12.9h.1M7 12.9h.1M9 12.9h.1M11 12.9h.1',
 
   /* The 3D box everyone draws for a container image. */
   container: 'M2.4 5.1 8 2.4l5.6 2.7v5.8L8 13.6 2.4 10.9zM8 8l5.6-2.9M8 8v5.6'
@@ -1005,6 +1072,9 @@ let dList = [], dCur = null, dDoc = { shapes: [], edges: [], view: {} };
 let dSel = null, dDirty = false, dCanWrite = false;
 let dPan = { x: 0, y: 0 }, dZoom = 1;
 let dDrag = null, dConnectFrom = null;
+/* The alignment lines that are up right now, as {axis, at, a, b}. Drag
+   furniture: computed while a shape is moving and cleared when it stops. */
+let dGuides = [];
 /* CONNECT IS A MODE, and dConnectFrom is only how far through it you are.
  *
  * It used to be one variable: pressing Connect with nothing selected was a
@@ -1126,6 +1196,7 @@ function dWrap(text, width, max) {
  */
 const DINK_DARK = {
   server:     { fill: '#15251a', stroke: '#43a047', text: '#e6edf5' },
+  workstation:{ fill: '#13241f', stroke: '#46b08a', text: '#e6edf5' },
   hypervisor: { fill: '#16281b', stroke: '#63c869', text: '#e6edf5' },
   vm:         { fill: '#142319', stroke: '#4caf5a', text: '#e6edf5' },
   container:  { fill: '#122017', stroke: '#2f8a46', text: '#e6edf5' },
@@ -1143,11 +1214,12 @@ const DINK_DARK = {
   box:        { fill: '#1a212d', stroke: '#7d8b9e', text: '#e6edf5' },
   /* The ground the console actually paints behind the canvas, so an export is
    * the picture that was on screen. It was #0b1016 here and var(--bg) there. */
-  paper: '#0d1117', line: '#93a1b5', lineOn: '#63c869',
+  paper: '#0d1117', line: '#93a1b5', lineOn: '#63c869', guide: '#e0a83b',
   chip: '#131923', chipText: '#e6edf5',
 };
 const DINK_LIGHT = {
   server:     { fill: '#e8f4e9', stroke: '#2f8a37', text: '#1b2431' },
+  workstation:{ fill: '#e5f4ee', stroke: '#2a8a6b', text: '#1b2431' },
   hypervisor: { fill: '#e3f1e5', stroke: '#24702b', text: '#1b2431' },
   vm:         { fill: '#eaf6ec', stroke: '#3a9a44', text: '#1b2431' },
   container:  { fill: '#e0eee4', stroke: '#1f6b34', text: '#1b2431' },
@@ -1163,7 +1235,7 @@ const DINK_LIGHT = {
   note:       { fill: '#fdf5dd', stroke: '#a8801c', text: '#3b3115' },
   zone:       { fill: '#f3f5f9', stroke: '#8794a4', text: '#5b6675' },
   box:        { fill: '#eef1f5', stroke: '#6b7a8c', text: '#1b2431' },
-  paper: '#eef1f6', line: '#5b6675', lineOn: '#2f8a37',
+  paper: '#eef1f6', line: '#5b6675', lineOn: '#2f8a37', guide: '#b5831c',
   chip: '#ffffff', chipText: '#1b2431',
 };function dPal() {
   return document.documentElement.getAttribute('data-theme') === 'light'
@@ -1177,6 +1249,183 @@ function dKindCaption(kind) {
   return kind !== 'zone' && kind !== 'note' && kind !== 'box';
 }
 
+/* ------------------------------------------------- sizes, and lining things up
+ *
+ * Three complaints, one piece of machinery:
+ *
+ *   "it's hard to tell if my icons are the same size. I should be able to tell
+ *    if they are"          -> dIconSizes / dCommonIconSize, read by the size
+ *                             figure on the canvas and the words in the hint.
+ *   "I need to enlarge them sometimes so if I do 1 I want to do the others to
+ *    the same size" ... "no not automatically carry to the others"
+ *                          -> dMatchSize, on a button, pressed deliberately.
+ *   "what about the lines across like visio does"
+ *                          -> dNearest + dGuides: the dragged shape locks on to
+ *                             its neighbours' edges and centres, and the line it
+ *                             locked on to is drawn while it holds.
+ */
+
+/* Every OTHER icon's size. Only the kinds that draw a glyph: a zone is a
+ * container sized to what it holds and a note is sized to its words, so
+ * comparing either with a server answers a question nobody asked. */
+function dIconSizes(exceptId) {
+  const out = [];
+  dDoc.shapes.forEach((s) => {
+    if (s.id === exceptId || !dKindCaption(s.kind)) return;
+    out.push({ w: s.w, h: s.h });
+  });
+  return out;
+}
+
+/* The size most of the icons already are, which is what "the same size" is
+ * measured against. Null when there are none to compare with. */
+function dCommonIconSize(exceptId) {
+  const tally = new Map();
+  dIconSizes(exceptId).forEach((z) => {
+    const k = z.w + 'x' + z.h;
+    tally.set(k, (tally.get(k) || 0) + 1);
+  });
+  let best = null, n = 0;
+  tally.forEach((count, k) => { if (count > n) { n = count; best = k; } });
+  if (!best) return null;
+  const parts = best.split('x');
+  return { w: +parts[0], h: +parts[1], count: n };
+}
+
+/* How close a drag has to come before it locks on, in drawing units. Under the
+ * ten-unit grid on purpose: an alignment has to be able to beat the grid
+ * without grabbing at a shape half a screen away. */
+const SNAP_PULL = 6;
+
+/* Every x a dragged shape can line up with -- each other shape's left edge, its
+ * middle and its right edge -- and which shape each one came from, so the guide
+ * can be drawn between the two. */
+function dAnchorsX(exceptId) {
+  const out = [];
+  dDoc.shapes.forEach((o) => {
+    if (o.id === exceptId) return;
+    out.push({ at: o.x, o: o }, { at: o.x + o.w / 2, o: o }, { at: o.x + o.w, o: o });
+  });
+  return out;
+}
+
+function dAnchorsY(exceptId) {
+  const out = [];
+  dDoc.shapes.forEach((o) => {
+    if (o.id === exceptId) return;
+    out.push({ at: o.y, o: o }, { at: o.y + o.h / 2, o: o }, { at: o.y + o.h, o: o });
+  });
+  return out;
+}
+
+/* The nearest anchor to `v`, where `offs` are the dragged shape's own edges
+ * measured from `v`. One function for both axes and for both kinds of drag:
+ * moving offers three edges, resizing offers only the one under the pointer.
+ *
+ * SNAPPING AND SHOWING ARE THE SAME ANSWER. A guide drawn for an axis that did
+ * not actually lock is a line promising something that is not true, and that is
+ * worse than no line at all -- so dOnMove draws exactly what this returns. */
+function dNearest(v, offs, anchors) {
+  let best = null;
+  anchors.forEach((a) => {
+    offs.forEach((off) => {
+      const d = Math.abs(v + off - a.at);
+      if (d > SNAP_PULL || (best && d >= best.d)) return;
+      best = { d: d, v: a.at - off, at: a.at, o: a.o };
+    });
+  });
+  return best;
+}
+
+/* THE SIZE ANOTHER ICON ALREADY IS, when the drag comes within reach of it.
+ *
+ * Dragging a corner used to round to the ten-unit grid and nothing else, and a
+ * new icon was 108 tall -- which is not on that grid. So the first corner drag
+ * moved an icon permanently off the height every untouched icon still had, and
+ * no amount of careful dragging could put it back: 110 and 100 were reachable
+ * and 108 was not. The default is on the grid now, but every diagram saved
+ * before it still holds 108s, and a drag that cannot land on what the rest of
+ * the drawing is would strand them there. */
+function dNearestSize(v, candidates) {
+  let best = null;
+  candidates.forEach((c) => {
+    const d = Math.abs(v - c);
+    if (d > SNAP_PULL || (best && d >= best.d)) return;
+    best = { d: d, v: c };
+  });
+  return best;
+}
+
+/* THE SIZE OF EVERY ICON, one figure each, shown by attribute.
+ *
+ * "It's hard to tell if my icons are the same size. I should be able to tell
+ * if they are." Eight units of height is invisible at any sensible zoom, so
+ * the figures are on the canvas, and the tick answers the question as it was
+ * asked: every other icon in this drawing is this size.
+ *
+ * In a layer of its own, AFTER the shapes, for two reasons. A <text> inside
+ * the shape's own <g> makes that group ~15 units taller and moves its centre
+ * down -- which is where a click on the middle of an icon lands, and three
+ * tests that do exactly that started hitting a connector's hit line instead.
+ * And it is drawn for every icon and revealed by attribute, because dSelect()
+ * repaints selection WITHOUT rebuilding the canvas: a figure that only existed
+ * in the markup of a render would never appear when something was selected. */
+function dSizeSvg() {
+  const pal = dPal();
+  return dDoc.shapes.map((s) => {
+    if (!dKindCaption(s.kind)) return '';
+    const on = dCanWrite && dSel && dSel.kind === 'shape' && dSel.id === s.id;
+    const others = dIconSizes(s.id);
+    const agree = others.every(z => z.w === s.w && z.h === s.h);
+    const tone = (SHAPE_KINDS[s.kind] || SHAPE_KINDS.box).tone;
+    const ink = pal[tone] || pal.box;
+    return '<text class="dsize" data-for="' + s.id + '" x="' + (s.x + s.w)
+      /* Clear of the resize handle, which is a 14-unit square straddling
+       * the corner and ends seven units below the box. */
+      + '" y="' + (s.y + s.h + 23) + '" fill="'
+      + (agree ? ink.stroke : pal.guide) + '" font-size="11"'
+      + ' font-family="system-ui,-apple-system,Segoe UI,Roboto,sans-serif"'
+      + ' text-anchor="end" pointer-events="none" opacity="' + (on ? 1 : 0)
+      + '">' + s.w + ' × ' + s.h + (others.length && agree ? ' ✓' : '')
+      + '</text>';
+  }).join('');
+}
+
+/* The lines themselves. Drawn past both shapes at each end so they read as a
+ * guide across the canvas rather than as an edge of something. */
+function dGuideSvg() {
+  const stroke = dPal().guide;
+  return dGuides.map((g) => {
+    const a = g.a - 14, b = g.b + 14;
+    const co = g.axis === 'x'
+      ? ' x1="' + g.at + '" y1="' + a + '" x2="' + g.at + '" y2="' + b + '"'
+      : ' x1="' + a + '" y1="' + g.at + '" x2="' + b + '" y2="' + g.at + '"';
+    return '<line class="dguide"' + co + ' stroke="' + stroke + '" stroke-width="1"'
+      + ' stroke-dasharray="7 5" pointer-events="none"/>';
+  }).join('');
+}
+
+/* MATCH SIZE: every other icon takes this one's width and height.
+ *
+ * On a button and never on a drag -- "no not automatically carry to the
+ * others". Zones, notes and boxes are left out for the reason dIconSizes
+ * leaves them out: a zone forced to 120x108 contains nothing. */
+function dMatchSize() {
+  if (!dCanWrite || !dSel || dSel.kind !== 'shape') return;
+  const s = dShape(dSel.id);
+  if (!s || !dKindCaption(s.kind)) return;
+  let n = 0;
+  dDoc.shapes.forEach((o) => {
+    if (o.id === s.id || !dKindCaption(o.kind)) return;
+    if (o.w === s.w && o.h === s.h) return;
+    o.w = s.w; o.h = s.h; n += 1;
+  });
+  if (!n) { dHint(); return; }
+  dMark(true);
+  dRender();
+  dSelect('shape', s.id);        // the hint now reads "same size as the others"
+}
+
 /* WHERE THE DRAWING IS, inside the shape's box.
  *
  * The renderer worked this out inline and the connectors did not know about
@@ -1187,7 +1436,18 @@ function dArtRect(s) {
   const spec = SHAPE_KINDS[s.kind] || SHAPE_KINDS.box;
   if (!dKindCaption(s.kind)) return { x: s.x, y: s.y, w: s.w, h: s.h };
   const fs = 14, lh = fs + 3, capH = 16;
-  const labelH = dWrap(s.label, s.w - 10, 2).length * lh;
+  /* TWO LINES OF NAME, ALWAYS, whether this one wraps to two or not.
+   *
+   * It used to reserve only the lines the label actually took, so the same
+   * kind at the same 120x108 drew a BIGGER glyph when its name was short
+   * and a smaller one when the name wrapped -- seventeen pixels of
+   * difference between "web-1" and "arch-lab-1.sysible", side by side, with
+   * both boxes declaring the same size. Reported as "it's hard to tell if
+   * my icons are the same size": they were the same size and the drawings
+   * inside them were not. The reserved height is now constant, so the glyph
+   * depends on the box and nothing else, and a one-line name simply leaves a
+   * little more air under the drawing. */
+  const labelH = 2 * lh;
   const size = Math.max(14, Math.min(s.w - 10, s.h - labelH - capH - 6));
   const wide = spec.icon ? size : (s.kind === 'cloud' ? size * 1.15 : size);
   return { x: s.x + s.w / 2 - wide / 2,
@@ -1408,13 +1668,24 @@ function dShapeSvg(s, selected) {
       + ' text-anchor="middle">' + dEsc(String(spec.label).toUpperCase()) + '</text>';
     const glyph = SHAPE_ICONS[spec.icon];
     if (glyph) {
-      /* Scaled from the 16-unit grid every mark is drawn on. The stroke is
-       * divided back out so a big icon is not also a fat one. */
-      const k = size / 16;
-      out += '<g class="dbody" transform="translate(' + ax + ',' + ay + ') scale(' + k
-        + ')" fill="none" stroke="' + ink.stroke + '" data-sw="' + (1.35 / k)
-        + '" data-sw-on="' + (2.1 / k) + '" stroke-width="'
-        + ((selected ? 2.1 : 1.35) / k) + '" stroke-linecap="round"'
+      /* THE MARK FILLS THE SQUARE, whichever way round it is.
+       *
+       * Scaled to the ink rather than to the 16-unit grid (see dGlyphInk),
+       * and centred on the square so a wide mark keeps its air above and
+       * below instead of sitting high in the box. The stroke is kept out of
+       * the fit -- half of it falls outside the geometry at every edge --
+       * and divided back out of the width, so a big mark is not a fat one. */
+      const SW = 1.35, SW_ON = 2.1;
+      const mark = dGlyphInk(spec.icon);
+      const k = mark
+        ? Math.max(0.01, Math.min((size - SW) / mark.w, (size - SW) / mark.h))
+        : size / 16;
+      const tx = mark ? (s.x + s.w / 2) - (mark.x + mark.w / 2) * k : ax;
+      const ty = mark ? (ay + size / 2) - (mark.y + mark.h / 2) * k : ay;
+      out += '<g class="dbody" transform="translate(' + tx + ',' + ty + ') scale(' + k
+        + ')" fill="none" stroke="' + ink.stroke + '" data-sw="' + (SW / k)
+        + '" data-sw-on="' + (SW_ON / k) + '" stroke-width="'
+        + ((selected ? SW_ON : SW) / k) + '" stroke-linecap="round"'
         + ' stroke-linejoin="round"><path d="' + glyph + '"/></g>';
     } else if (s.kind === 'store') {
       const w = size, h = size, rx = w / 2, ry = Math.max(5, h / 5);
@@ -1636,7 +1907,9 @@ function dSvgMarkup(forExport) {
   const sel = forExport ? null : dSel;
   let body = dPaintOrder().map(s => dShapeSvg(s, sel && sel.kind === 'shape' && sel.id === s.id)).join('')
     + dDoc.edges.map(e => dEdgeSvg(e, sel && sel.kind === 'edge' && sel.id === e.id)).join('');
-  if (!forExport) return dDefs() + body;
+  /* Guides are furniture, like the handles and the connection points, and
+   * the export path never sees them. */
+  if (!forExport) return dDefs() + body + dSizeSvg() + dGuideSvg();
   /* Editing furniture has no business in a file somebody puts in a document:
    * the resize handles are present-but-hidden on screen, and the fat invisible
    * lines exist only to be clicked. */
@@ -1706,11 +1979,40 @@ function dHint() {
     : (dSel && dSel.kind === 'edge'
         ? 'Drag an end square to move it · the round one moves the line · '
           + 'Note writes on it · Delete removes'
-        : (dSel ? 'Enter renames · Delete removes · drag the corner to resize'
+        : (dSel ? dSelectionHint()
                 : (dDoc.shapes.length
                     ? 'Drag from the edge of one icon to another to join them · '
                       + 'or press Connect'
                     : 'Pick something from the list on the left and press Add.')));
+}
+
+/* WHAT IS SELECTED, AND -- for an icon -- WHAT SIZE IT IS.
+ *
+ * The figures are on the canvas; this is the part a figure cannot say on its
+ * own: whether the rest of the drawing agrees with it, and what to press if
+ * it does not. */
+function dSelectionHint() {
+  const tail = 'Enter renames · Delete removes · drag the corner to resize';
+  const s = dSel && dSel.kind === 'shape' ? dShape(dSel.id) : null;
+  if (!s) return tail;
+  const size = s.w + ' × ' + s.h;
+  if (!dKindCaption(s.kind)) return size + ' · ' + tail;
+  const others = dIconSizes(s.id);
+  if (!others.length) return size + ' · ' + tail;
+  const same = others.filter(z => z.w === s.w && z.h === s.h).length;
+  if (same === others.length) {
+    return size + ' · same size as the other '
+      + (others.length === 1 ? 'icon' : others.length + ' icons')
+      + ' · ' + tail;
+  }
+  const odd = others.length - same;
+  const common = dCommonIconSize(s.id);
+  let out = size + ' · ' + odd + (odd === 1 ? ' icon is' : ' icons are')
+    + ' a different size';
+  if (common && (common.w !== s.w || common.h !== s.h)) {
+    out += ' (most are ' + common.w + ' × ' + common.h + ')';
+  }
+  return out + ' · Match size makes them all this one';
 }
 
 /* --------------------------------------------------------------- the mouse */
@@ -1752,6 +2054,13 @@ function dPaintSelection() {
       h.setAttribute('pointer-events', shown ? 'all' : 'none');
     }
   });
+  /* The size figures live outside the shapes, in a layer of their own, so
+   * they are reached separately -- by the same show-by-attribute rule. */
+  svg.querySelectorAll('.dsize').forEach(t => {
+    const on = !!dSel && dSel.kind === 'shape'
+      && dSel.id === t.getAttribute('data-for');
+    t.setAttribute('opacity', on && dCanWrite ? '1' : '0');
+  });
   svg.querySelectorAll('.dedge').forEach(g => {
     const on = !!dSel && dSel.kind === 'edge' && dSel.id === g.dataset.id;
     const line = g.querySelector('.dline');
@@ -1779,6 +2088,15 @@ function dPaintSelection() {
 function dBarForSelection() {
   const nb = $('#diag-note-btn');
   if (nb) nb.disabled = !(dCanWrite && dSel && dSel.kind === 'edge');
+  /* Match size needs an icon selected AND another icon to apply it to. With
+   * one icon on the canvas there is nothing to match, and a live button that
+   * does nothing is what every other control on this bar was fixed for. */
+  const ms = $('#diag-match');
+  if (ms) {
+    const s = dSel && dSel.kind === 'shape' ? dShape(dSel.id) : null;
+    ms.disabled = !(dCanWrite && s && dKindCaption(s.kind)
+                    && dIconSizes(s.id).length);
+  }
 }
 
 /* Leaving connect mode, from anywhere: the button, Esc, a finished line.
@@ -1978,12 +2296,45 @@ function dOnMove(evt) {
   const s = dShape(dDrag.id);
   if (!s) return;
   const at = dPoint(evt);
+  dGuides = [];
   if (dDrag.what === 'move') {
-    s.x = dSnap(at.x - dDrag.ox);
-    s.y = dSnap(at.y - dDrag.oy);
+    /* LINE UP WITH THE NEIGHBOURS, then fall back to the grid. Left edge,
+     * middle and right edge against every other shape's three, same again
+     * vertically -- which is what puts a row of icons on one line and their
+     * centres on one line, and is the thing the grid alone cannot do: two
+     * 108-tall icons have their middles 54 units down, and 54 is not on a
+     * ten-unit grid. */
+    const nx = at.x - dDrag.ox, ny = at.y - dDrag.oy;
+    const ax = dNearest(nx, [0, s.w / 2, s.w], dAnchorsX(s.id));
+    const ay = dNearest(ny, [0, s.h / 2, s.h], dAnchorsY(s.id));
+    s.x = ax ? ax.v : dSnap(nx);
+    s.y = ay ? ay.v : dSnap(ny);
+    if (ax) dGuides.push({ axis: 'x', at: ax.at,
+                           a: Math.min(s.y, ax.o.y),
+                           b: Math.max(s.y + s.h, ax.o.y + ax.o.h) });
+    if (ay) dGuides.push({ axis: 'y', at: ay.at,
+                           a: Math.min(s.x, ay.o.x),
+                           b: Math.max(s.x + s.w, ay.o.x + ay.o.w) });
   } else {
-    s.w = Math.max(60, dSnap(at.x - dDrag.ox - s.x));
-    s.h = Math.max(40, dSnap(at.y - dDrag.oy - s.y));
+    /* MATCHING ANOTHER ICON'S SIZE COMES FIRST, then lining the dragged
+     * edge up with something, then the grid. In that order because of what
+     * was asked for: somebody enlarging one icon to the size of another is
+     * aiming at the size, and an edge that happens to be nearby would pull
+     * them off it by a unit or two with nothing to say why. */
+    const right = at.x - dDrag.ox, bottom = at.y - dDrag.oy;
+    const sizes = dKindCaption(s.kind) ? dIconSizes(s.id) : [];
+    const mw = dNearestSize(right - s.x, sizes.map(z => z.w));
+    const mh = dNearestSize(bottom - s.y, sizes.map(z => z.h));
+    const ax = mw ? null : dNearest(right, [0], dAnchorsX(s.id));
+    const ay = mh ? null : dNearest(bottom, [0], dAnchorsY(s.id));
+    s.w = Math.max(60, mw ? mw.v : (ax ? ax.v - s.x : dSnap(right - s.x)));
+    s.h = Math.max(40, mh ? mh.v : (ay ? ay.v - s.y : dSnap(bottom - s.y)));
+    if (ax) dGuides.push({ axis: 'x', at: ax.at,
+                           a: Math.min(s.y, ax.o.y),
+                           b: Math.max(s.y + s.h, ax.o.y + ax.o.h) });
+    if (ay) dGuides.push({ axis: 'y', at: ay.at,
+                           a: Math.min(s.x, ay.o.x),
+                           b: Math.max(s.x + s.w, ay.o.x + ay.o.w) });
   }
   dRender();
 }
@@ -2076,6 +2427,9 @@ function dOnUp(evt) {
   }
   if (dDrag && dDrag.what !== 'pan' && dDrag.moved) dMark(true);
   dDrag = null;
+  /* The lines exist for the duration of the drag and not a frame longer:
+   * left up, they would read as part of the drawing. */
+  if (dGuides.length) { dGuides = []; dRender(); }
 }
 
 /* ---------------------------------------------------------------- editing */
@@ -2664,7 +3018,14 @@ function dSeedPlan(nodes, parents) {
                          + (members.length === 1 ? ' host' : ' hosts') });
     members.forEach((n, i) => {
       shapes.push({
-        id: dSeedId(n.label), kind: n.isController ? 'box' : (n.hypervisor ? 'box' : 'box'),
+        /* EVERY SEEDED HOST IS A BOX, controller and hypervisor included.
+         * This was written as a three-way choice between 'box', 'box' and
+         * 'box', which reads as a bug somebody will helpfully "fix" by giving
+         * hypervisors the hypervisor kind -- quietly changing the shape of
+         * every diagram seeded since. The box is deliberate: the Controller
+         * tells us a host IS a hypervisor, not what anybody wants it DRAWN
+         * as, and the author re-kinds the few that matter. */
+        id: dSeedId(n.label), kind: 'box',
         x: zx + SEED_PAD + (i % cols) * (SEED_HOST.w + SEED_GAP),
         y: zy + SEED_PAD + 26 + Math.floor(i / cols) * (SEED_HOST.h + SEED_GAP),
         w: SEED_HOST.w, h: SEED_HOST.h, label: dSeedLabel(n),
@@ -2821,6 +3182,7 @@ function dWire() {
   $('#diag-new').onclick = dNew;
   $('#diag-save').onclick = dSave;
   $('#diag-rename').onclick = dRenameDiagram;
+  $('#diag-match').onclick = dMatchSize;
   $('#diag-note-btn').onclick = () => {
     if (dSel && dSel.kind === 'edge') dEditNote(dSel.id);
   };
@@ -3135,6 +3497,14 @@ def page(user: str, role: str) -> str:
         "<button id=diag-rename>Rename</button>"
         "<button id=diag-note-btn disabled title='Write a note on the selected "
         "connection \u2014 click a line first'>Note</button>"
+        # PRESSED, NEVER AUTOMATIC. "I need to enlarge them sometimes so if I
+        # do 1 I want to do the others to the same size" -- followed
+        # immediately by "no not automatically carry to the others". So
+        # resizing one icon resizes exactly that icon, and this is the
+        # separate thing you press when you want the rest to follow.
+        "<button id=diag-match disabled title='Give every other icon the "
+        "selected one\u2019s width and height \u2014 select an icon first'>"
+        "Match size</button>"
         "<button id=diag-save disabled>Saved</button>"
         "<button id=diag-delete class=danger>Delete</button>"
         # A VISIBLE WORD, not two bare file extensions with tooltips.

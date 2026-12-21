@@ -692,9 +692,9 @@ def test_the_picker_offers_every_kind(page):
     pg, errors, _ = page
     _open_diagrams(pg)
     kinds = pg.eval_on_selector_all("#diag-kind option", "e => e.map(o => o.value)")
-    for want in ("server", "hypervisor", "vm", "router", "switch", "firewall",
-                 "balancer", "storage", "container", "user", "cloud", "store",
-                 "zone", "note"):
+    for want in ("server", "workstation", "hypervisor", "vm", "router", "switch",
+                 "firewall", "balancer", "storage", "container", "user", "cloud",
+                 "store", "zone", "note"):
         assert want in kinds, f"{want} is not offered: {kinds}"
 
 
@@ -766,7 +766,18 @@ def test_the_mark_is_the_shape_not_a_badge_on_it(page):
     around it". The drawing of the kind IS the shape now.
 
     As a FRACTION of the shape, because the canvas is at whatever zoom the
-    last test left it at and a screen-pixel figure measures that instead."""
+    last test left it at and a screen-pixel figure measures that instead.
+
+    MEASURED ACROSS, AND DOWN AGAINST ITS OWN ALLOWANCE. This used to take the
+    mark's height over the box's height with a floor of 0.4, and that stopped
+    being the right question when dArtRect began reserving two lines of name
+    whether the name uses them or not: the caption and those two lines are a
+    third of the box by design, so an icon drawn as large as the layout permits
+    cannot reach 40% of the box's HEIGHT however big the drawing is. It still
+    reaches 40% of the box's width -- a badge in the corner was 12% -- and it
+    still fills its own allowance, which is the regression the height figure
+    was really there to catch: a glyph shrinking inside the space it was
+    given."""
     pg, errors, _ = page
     _open_diagrams(pg)
     pg.select_option("#diag-kind", "firewall")
@@ -774,13 +785,22 @@ def test_the_mark_is_the_shape_not_a_badge_on_it(page):
     sid = _shapes(pg)[-1]
     # Against the BODY, not the group: the group's box now includes the
     # connection points, which stick out past the shape on every side.
-    ratio = pg.eval_on_selector(f'.dshape[data-id="{sid}"]', """e => {
-        const mark = e.querySelector('.dbody').getBoundingClientRect().height;
-        return mark / e.querySelector('.dhitbox').getBoundingClientRect().height;
+    m = pg.eval_on_selector(f'.dshape[data-id="{sid}"]', """e => {
+        const mark = e.querySelector('.dbody').getBoundingClientRect();
+        const box = e.querySelector('.dhitbox').getBoundingClientRect();
+        return {mw: mark.width, mh: mark.height, bw: box.width, bh: box.height};
     }""")
-    assert ratio >= 0.4, (
-        f"the mark is {ratio:.0%} of the shape it is meant to identify; it was "
-        "12% when it was a badge in the corner and four kinds all looked alike")
+    across = m["mw"] / m["bw"]
+    assert across >= 0.4, (
+        f"the mark is {across:.0%} of the width of the shape it is meant to "
+        "identify; it was 12% when it was a badge in the corner and four kinds "
+        "all looked alike")
+    art = pg.evaluate("id => dArtRect(dShape(id)).h", sid)
+    scale = m["bh"] / pg.evaluate("id => dShape(id).h", sid)
+    filled = m["mh"] / (art * scale)
+    assert filled >= 0.5, (
+        f"the drawing fills {filled:.0%} of the {art:.0f} units the layout gave "
+        "it, so it is shrinking inside its own space")
 
 
 # ------------------------------------------ rearranging a connector once drawn
@@ -2157,4 +2177,421 @@ def test_a_dragged_lane_is_never_straightened_away(page):
     d = pg.eval_on_selector("#diag-svg .dedge path, #diag-svg path.dedge",
                             "e => e.getAttribute('d')")
     assert "Q" in d, f"a lane the operator dragged was flattened: {d}"
+    assert not errors, errors
+
+
+# ------------------------------------------ icons you can size and line up
+#
+# Four complaints, in the order they arrived:
+#
+#   "There should be a 'Workstation' option"
+#   "it's hard to tell if my icons are the same size. I should be able to tell
+#    if they are"
+#   "I need to enlarge them sometimes so if I do 1 I want to do the others to
+#    the same size" / "no not automatically carry to the others"
+#   "what about the lines across like visio does"
+#
+# Every fixture below states w and h outright. Taking them from SHAPE_KINDS
+# would make each assertion about the sizes agree with whatever the default
+# happens to be -- including a default of zero.
+
+
+def _lay(pg, shapes):
+    """Replace the canvas with exactly these shapes, at a known view.
+
+    dFit() is deliberately NOT used: it picks a zoom from the drawing, and
+    every mouse test below converts drawing units into screen pixels. A fixed
+    zoom and pan makes that conversion the same one twice running.
+    """
+    pg.evaluate("""(rows) => {
+      dDoc.shapes = rows.map(r => ({
+        id: r.id, kind: r.kind, label: r.label === undefined ? '' : r.label,
+        x: r.x, y: r.y, w: r.w, h: r.h,
+      }));
+      dDoc.edges = [];
+      dSel = null; dGuides = [];
+      dZoom = 1; dPan = {x: 0, y: 0};
+      dRender(); dSetView(); dMark(false);
+    }""", shapes)
+
+
+def _at(pg, x, y):
+    """Where a point in drawing units lands on screen, by the SVG's own matrix
+    -- the inverse of the conversion dPoint() does. Arithmetic on the viewBox
+    looks simpler and is wrong, for the reason the editor itself carries a
+    comment about: preserveAspectRatio letterboxes the drawing, and the offset
+    it adds is not in the viewBox numbers."""
+    return pg.evaluate("""(p) => {
+      const svg = document.querySelector('#diag-svg');
+      const pt = svg.createSVGPoint();
+      pt.x = p[0]; pt.y = p[1];
+      const q = pt.matrixTransform(svg.getScreenCTM());
+      return [q.x, q.y];
+    }""", [x, y])
+
+
+def _geom(pg, shape_id):
+    return pg.evaluate("id => { const s = dShape(id); return [s.x, s.y, s.w, s.h]; }",
+                       shape_id)
+
+
+def _figure(pg, shape_id):
+    """The size figure drawn for one icon: its text, and whether it is showing.
+
+    Every icon has one and selection reveals it by attribute -- dSelect()
+    repaints the selection without rebuilding the canvas, so a figure that
+    only existed in a render's markup would never appear at all."""
+    return pg.eval_on_selector(
+        f'#diag-svg .dsize[data-for="{shape_id}"]',
+        "e => [e.textContent, e.getAttribute('opacity')]")
+
+
+def test_a_workstation_can_be_added(page):
+    """Reported as "There should be a 'Workstation' option", against a picker
+    offering Server, Hypervisor, VM, Container, Service, Router, Switch,
+    Firewall, Load bal., Database, Storage, Cloud, People, Zone, Note and Box
+    -- sixteen kinds and nowhere to put somebody's desk."""
+    pg, errors, _ = page
+    _open_diagrams(pg)
+    labels = pg.eval_on_selector_all("#diag-kind option",
+                                     "els => els.map(e => e.textContent)")
+    assert "Workstation" in labels, labels
+    pg.select_option("#diag-kind", "workstation")
+    pg.click("#diag-add")
+    sid = _shapes(pg)[-1]
+    assert pg.evaluate("id => dShape(id).kind", sid) == "workstation"
+    paths = pg.eval_on_selector_all(f'.dshape[data-id="{sid}"] g path', "e => e.length")
+    assert paths >= 1, "a workstation was drawn with no mark of its own"
+    assert not errors, errors
+
+
+def test_a_workstation_is_not_drawn_as_a_vm(page):
+    """The two kinds nearest each other on the sheet: both are screens. The VM
+    is a screen on a stand, the workstation a screen with a keyboard under it,
+    and the keyboard is a second closed outline the stand does not have.
+
+    test_no_two_kinds_are_drawn_with_the_same_mark already refuses two
+    identical paths. This refuses the near miss, which is the one that would
+    actually ship."""
+    pg, errors, _ = page
+    _open_diagrams(pg)
+    vm, ws = pg.evaluate("() => [SHAPE_ICONS.vm, SHAPE_ICONS.workstation]")
+    assert vm and ws and vm != ws
+    assert ws.count("z") > vm.count("z"), (
+        f"the workstation {ws!r} has no closed outline the VM {vm!r} lacks")
+
+
+def test_two_icons_of_one_size_draw_one_size_of_glyph(page):
+    """"It's hard to tell if my icons are the same size."
+
+    They WERE the same size. dArtRect reserved only the label lines the name
+    happened to take, so a name that wrapped to two lines shrank the drawing
+    inside an identically sized box -- two icons, both declaring 120x140, one
+    called web-1 and one called a name that wraps, drew glyphs seventeen units
+    apart."""
+    pg, errors, _ = page
+    _open_diagrams(pg)
+    _make(pg, "Same size")
+    _lay(pg, [{"id": "short", "kind": "server", "label": "web-1",
+               "x": 200, "y": 200, "w": 120, "h": 140},
+              {"id": "long", "kind": "server", "label": "arch lab one sysible lan",
+               "x": 600, "y": 200, "w": 120, "h": 140}])
+    # The fixture only means anything if the long name really does wrap.
+    assert pg.evaluate(
+        "() => dWrap('arch lab one sysible lan', 110, 2).length") == 2, \
+        "the long name fits on one line, so this proves nothing"
+    a = pg.evaluate("() => dArtRect(dShape('short'))")
+    b = pg.evaluate("() => dArtRect(dShape('long'))")
+    assert abs(a["h"] - b["h"]) < 0.01 and abs(a["w"] - b["w"]) < 0.01, (a, b)
+    # And on the page, not only in the arithmetic that feeds it.
+    hs = pg.eval_on_selector_all("#diag-svg .dbody",
+                                 "els => els.map(e => e.getBoundingClientRect().height)")
+    assert len(hs) == 2 and abs(hs[0] - hs[1]) < 1.0, hs
+    assert not errors, errors
+
+
+def test_a_selected_icon_says_what_size_it_is(page):
+    """The eye cannot do it: eight units of height is invisible at any sensible
+    zoom. The figures go on the canvas, and the tick answers the question as it
+    was asked -- every other icon in the drawing is this size."""
+    pg, errors, _ = page
+    _open_diagrams(pg)
+    _lay(pg, [{"id": "a", "kind": "server", "label": "web-1",
+               "x": 200, "y": 200, "w": 120, "h": 140},
+              {"id": "b", "kind": "server", "label": "web-2",
+               "x": 600, "y": 200, "w": 120, "h": 140}])
+    assert _figure(pg, "a")[1] == "0", "a figure was showing with nothing selected"
+    pg.evaluate("() => dSelect('shape', 'a')")
+    txt, shown = _figure(pg, "a")
+    assert shown == "1", "selecting the icon did not reveal its size"
+    assert txt.startswith("120 \u00d7 140"), txt
+    assert "\u2713" in txt, f"the other icon is this size and nothing said so: {txt!r}"
+    assert _figure(pg, "b")[1] == "0", "every icon's figure was showing at once"
+    assert not errors, errors
+
+
+def test_the_tick_goes_when_another_icon_is_a_different_size(page):
+    """Which is the whole point of it. A tick that is always there says
+    nothing."""
+    pg, errors, _ = page
+    _open_diagrams(pg)
+    _lay(pg, [{"id": "a", "kind": "server", "label": "web-1",
+               "x": 200, "y": 200, "w": 120, "h": 140},
+              {"id": "b", "kind": "server", "label": "web-2",
+               "x": 600, "y": 200, "w": 120, "h": 108}])
+    pg.evaluate("() => dSelect('shape', 'a')")
+    txt, shown = _figure(pg, "a")
+    assert shown == "1" and txt.startswith("120 \u00d7 140"), (txt, shown)
+    assert "\u2713" not in txt, f"an icon 32 units shorter was called a match: {txt!r}"
+    assert not errors, errors
+
+
+def test_a_zone_is_not_compared_with_the_icons(page):
+    """A zone is a container sized to what it holds and a note is sized to its
+    words. Telling somebody their zone does not match their servers answers a
+    question nobody asked."""
+    pg, errors, _ = page
+    _open_diagrams(pg)
+    _lay(pg, [{"id": "a", "kind": "server", "label": "web-1",
+               "x": 200, "y": 200, "w": 120, "h": 140},
+              {"id": "z", "kind": "zone", "label": "DMZ",
+               "x": 150, "y": 150, "w": 320, "h": 220}])
+    pg.evaluate("() => dSelect('shape', 'a')")
+    txt, shown = _figure(pg, "a")
+    assert shown == "1"
+    assert "\u2713" not in txt, (
+        "a lone icon was ticked as matching -- there is nothing to match")
+    assert "different size" not in pg.inner_text("#diag-hint"), pg.inner_text("#diag-hint")
+    # And the zone carries no size figure at all.
+    assert pg.eval_on_selector_all('#diag-svg .dsize[data-for="z"]',
+                                   "e => e.length") == 0
+    assert not errors, errors
+
+
+def test_the_hint_says_whether_the_others_agree(page):
+    pg, errors, _ = page
+    _open_diagrams(pg)
+    _lay(pg, [{"id": "a", "kind": "server", "label": "web-1",
+               "x": 200, "y": 200, "w": 120, "h": 140},
+              {"id": "b", "kind": "server", "label": "web-2",
+               "x": 600, "y": 200, "w": 120, "h": 140},
+              {"id": "c", "kind": "server", "label": "web-3",
+               "x": 1000, "y": 200, "w": 120, "h": 140}])
+    pg.evaluate("() => dSelect('shape', 'a')")
+    assert "same size as the other 2 icons" in pg.inner_text("#diag-hint"), \
+        pg.inner_text("#diag-hint")
+    pg.evaluate("() => { dShape('c').h = 108; dRender(); dSelect('shape', 'a'); }")
+    hint = pg.inner_text("#diag-hint")
+    assert "1 icon is a different size" in hint, hint
+    assert "Match size" in hint, hint
+    assert not errors, errors
+
+
+def test_match_size_gives_every_icon_the_selected_ones_size(page):
+    """"I need to enlarge them sometimes so if I do 1 I want to do the others
+    to the same size." Pressed, on the selected icon."""
+    pg, errors, _ = page
+    _open_diagrams(pg)
+    _lay(pg, [{"id": "a", "kind": "server", "label": "web-1",
+               "x": 200, "y": 200, "w": 160, "h": 180},
+              {"id": "b", "kind": "router", "label": "edge",
+               "x": 600, "y": 200, "w": 120, "h": 140},
+              {"id": "c", "kind": "workstation", "label": "desk",
+               "x": 1000, "y": 200, "w": 120, "h": 108},
+              {"id": "z", "kind": "zone", "label": "DMZ",
+               "x": 150, "y": 600, "w": 320, "h": 220},
+              {"id": "n", "kind": "note", "label": "a caption",
+               "x": 700, "y": 600, "w": 190, "h": 80}])
+    zone_was, note_was = _geom(pg, "z"), _geom(pg, "n")
+    pg.evaluate("() => dSelect('shape', 'a')")
+    assert not pg.eval_on_selector("#diag-match", "e => e.disabled"), \
+        "Match size is dead with an icon selected and two others to apply it to"
+    pg.click("#diag-match")
+    for sid in ("a", "b", "c"):
+        assert _geom(pg, sid)[2:] == [160, 180], (sid, _geom(pg, sid))
+    assert _geom(pg, "z") == zone_was, "the zone was resized to an icon"
+    assert _geom(pg, "n") == note_was, "the note was resized to an icon"
+    assert pg.inner_text("#diag-save") == "Save *", "the change was not marked unsaved"
+    assert "\u2713" in _figure(pg, "a")[0], _figure(pg, "a")
+    assert not errors, errors
+
+
+def test_match_size_is_dead_with_nothing_to_match(page):
+    """One icon on the canvas and there is nothing for the button to do. A live
+    button that does nothing is what the Server button and the old Connect
+    refusal were both fixed for."""
+    pg, errors, _ = page
+    _open_diagrams(pg)
+    _lay(pg, [{"id": "a", "kind": "server", "label": "web-1",
+               "x": 200, "y": 200, "w": 120, "h": 140},
+              {"id": "z", "kind": "zone", "label": "DMZ",
+               "x": 150, "y": 150, "w": 320, "h": 220}])
+    pg.evaluate("() => dSelect('shape', 'a')")
+    assert pg.eval_on_selector("#diag-match", "e => e.disabled"), \
+        "Match size offered itself with one icon and a zone on the canvas"
+    pg.evaluate("() => dSelect(null)")
+    assert pg.eval_on_selector("#diag-match", "e => e.disabled")
+    assert not errors, errors
+
+
+def test_resizing_one_icon_leaves_the_others_alone(page):
+    """"No not automatically carry to the others." Match size exists so that a
+    drag never has to: the corner changes the icon under the pointer and
+    nothing else on the canvas."""
+    pg, errors, _ = page
+    _open_diagrams(pg)
+    _lay(pg, [{"id": "a", "kind": "server", "label": "web-1",
+               "x": 200, "y": 200, "w": 120, "h": 140},
+              {"id": "b", "kind": "server", "label": "web-2",
+               "x": 900, "y": 700, "w": 120, "h": 140}])
+    before = _geom(pg, "b")
+    pg.evaluate("() => dSelect('shape', 'a')")
+    hx, hy = _at(pg, 320, 340)
+    pg.mouse.move(hx, hy)
+    pg.mouse.down()
+    pg.mouse.move(hx + 60, hy + 60, steps=6)
+    pg.mouse.up()
+    assert _geom(pg, "a")[2] > 120, "the drag did not resize the icon it was on"
+    assert _geom(pg, "b") == before, f"the other icon followed: {_geom(pg, 'b')}"
+    assert not errors, errors
+
+
+def test_a_corner_drag_can_land_on_the_size_another_icon_already_is(page):
+    """108 -- the height every icon used to be -- is not on the ten-unit grid
+    the corner rounds to, so a dragged icon could reach 110 and 100 and never
+    108 again. Every diagram saved before the default moved still holds 108s,
+    and matching one by hand was impossible rather than fiddly."""
+    pg, errors, _ = page
+    _open_diagrams(pg)
+    _lay(pg, [{"id": "new", "kind": "server", "label": "web-1",
+               "x": 200, "y": 200, "w": 120, "h": 140},
+              {"id": "old", "kind": "server", "label": "web-2",
+               "x": 900, "y": 700, "w": 120, "h": 108}])
+    pg.evaluate("() => dSelect('shape', 'new')")
+    hx, hy = _at(pg, 320, 340)
+    pg.mouse.move(hx, hy)
+    pg.mouse.down()
+    pg.mouse.move(hx + 40, hy + 40, steps=5)      # clear the three-pixel slop
+    tx, ty = _at(pg, 320, 312)                    # four units short of 108 tall
+    pg.mouse.move(tx, ty, steps=3)
+    pg.mouse.up()
+    assert _geom(pg, "new")[2:] == [120, 108], (
+        f"a drag four units off the other icon's 120x108 landed on "
+        f"{_geom(pg, 'new')[2:]}")
+    assert not errors, errors
+
+
+def test_dragging_a_shape_puts_up_the_line_it_lines_up_with(page):
+    """"What about the lines across like visio does." Drawn while the drag
+    holds and taken down when it ends."""
+    pg, errors, _ = page
+    _open_diagrams(pg)
+    _lay(pg, [{"id": "a", "kind": "server", "label": "web-1",
+               "x": 400, "y": 200, "w": 120, "h": 140},
+              {"id": "b", "kind": "server", "label": "web-2",
+               "x": 404, "y": 700, "w": 120, "h": 140}])
+    cx, cy = _at(pg, 464, 770)
+    pg.mouse.move(cx, cy)
+    pg.mouse.down()
+    pg.mouse.move(cx + 40, cy, steps=5)
+    # Back where it started: four units off the other shape's left edge, which
+    # is inside the pull and nothing the grid would reach.
+    pg.mouse.move(cx, cy, steps=3)
+    up = pg.eval_on_selector_all("#diag-svg .dguide", "els => els.length")
+    x_now = _geom(pg, "b")[0]
+    pg.mouse.up()
+    assert up >= 1, "nothing was drawn to say the two had lined up"
+    assert x_now == 400, f"the drag did not lock on to the other left edge: {x_now}"
+    assert pg.eval_on_selector_all("#diag-svg .dguide", "els => els.length") == 0, \
+        "the guide stayed up after the drag ended"
+    assert not errors, errors
+
+
+def test_two_icons_can_be_put_on_one_centre_line(page):
+    """The thing the grid cannot do, and the reason this is not simply a finer
+    grid. A 140-tall icon beside a 108-tall one can only be centred on it by
+    snapping to the centre itself: the 108 one's middle is 54 units down, so
+    the 140 one has to sit at a y the grid does not offer."""
+    pg, errors, _ = page
+    _open_diagrams(pg)
+    _lay(pg, [{"id": "a", "kind": "server", "label": "web-1",
+               "x": 300, "y": 300, "w": 120, "h": 108},
+              {"id": "b", "kind": "server", "label": "web-2",
+               "x": 900, "y": 500, "w": 120, "h": 140}])
+    # a's middle is at 354, so b must sit at 284 to share it -- not a multiple
+    # of ten, and not near any of a's three y anchors (300, 354, 408).
+    cx, cy = _at(pg, 960, 570)                 # the middle of b where it starts
+    pg.mouse.move(cx, cy)
+    pg.mouse.down()
+    pg.mouse.move(cx, cy + 40, steps=5)        # clear the slop
+    tx, ty = _at(pg, 960, 357)                 # three units off the centre match
+    pg.mouse.move(tx, ty, steps=3)
+    guides = pg.eval_on_selector_all("#diag-svg .dguide", "els => els.length")
+    pg.mouse.up()
+    y = _geom(pg, "b")[1]
+    assert y == 284, f"b sits at {y}, so its middle is {y + 70} and a's is 354"
+    assert guides >= 1, "the centres met and no line said so"
+    assert not errors, errors
+
+
+def test_the_guides_and_the_size_figures_stay_out_of_an_export(page):
+    """Both are editing furniture, like the handles and the connection points.
+    A dashed amber line across somebody's slide is not a diagram."""
+    pg, errors, _ = page
+    _open_diagrams(pg)
+    _lay(pg, [{"id": "a", "kind": "server", "label": "web-1",
+               "x": 300, "y": 300, "w": 120, "h": 140},
+              {"id": "b", "kind": "server", "label": "web-2",
+               "x": 900, "y": 300, "w": 120, "h": 140}])
+    markup = pg.evaluate("""() => {
+      dGuides = [{axis: 'x', at: 300, a: 300, b: 440}];
+      dSelect('shape', 'a');
+      const out = dSvgMarkup(true);
+      dGuides = [];
+      return out;
+    }""")
+    assert "dguide" not in markup, "a guide went out in the export"
+    assert "dsize" not in markup, "a size figure went out in the export"
+    assert "dhandle" not in markup
+    pg.evaluate("() => dRender()")
+    assert not errors, errors
+
+
+def test_two_kinds_of_one_size_draw_marks_of_one_size(page):
+    """The other half of "it's hard to tell if my icons are the same size", and
+    the half a figure under the shape cannot answer: the figures agreed while
+    the drawings did not.
+
+    Every mark is drawn on a 16-unit grid and they do not fill it equally --
+    the router is a circle touching all four edges, the server a rack inset on
+    every side, the workstation a monitor over a keyboard with air above and
+    below. Scaled by one factor, three icons at an identical 120x140 read as
+    three different sizes."""
+    pg, errors, _ = page
+    _open_diagrams(pg)
+    _lay(pg, [{"id": "a", "kind": "server", "label": "web-1",
+               "x": 200, "y": 200, "w": 120, "h": 140},
+              {"id": "b", "kind": "workstation", "label": "desk",
+               "x": 500, "y": 200, "w": 120, "h": 140},
+              {"id": "c", "kind": "router", "label": "edge",
+               "x": 800, "y": 200, "w": 120, "h": 140},
+              {"id": "d", "kind": "balancer", "label": "lb-1",
+               "x": 1100, "y": 200, "w": 120, "h": 140}])
+    marks = pg.eval_on_selector_all("#diag-svg .dbody", """els => els.map(e => {
+        const r = e.getBoundingClientRect();
+        return [r.width, r.height];
+    })""")
+    assert len(marks) == 4, marks
+    # Uniform scale, so a wide mark fills the width and a tall one the height:
+    # what must agree is the LONGER side, which is the square they are fitted
+    # into. Before this, the server's was 29% smaller than the router's.
+    longest = [max(w, h) for w, h in marks]
+    assert max(longest) - min(longest) < 2.0, (
+        f"four icons of one size drew marks of {[round(x) for x in longest]}")
+    # And none of them is a thumbnail in the middle of its box.
+    art = pg.evaluate("() => dArtRect(dShape('a')).h")
+    scale = pg.eval_on_selector('.dshape[data-id="a"] .dhitbox',
+                                "e => e.getBoundingClientRect().height") / 140
+    assert min(longest) >= art * scale * 0.9, (
+        f"the marks are {min(longest):.0f} in a {art * scale:.0f} square")
     assert not errors, errors

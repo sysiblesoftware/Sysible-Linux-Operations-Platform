@@ -61,7 +61,8 @@ LIGHT = _palette("DINK_LIGHT")
 ACCENT2 = re.search(r"--accent2:(#\w+)", UI).group(1).lower()
 
 FAMILIES = {
-    "compute": ("server", "hypervisor", "vm", "container", "service"),
+    "compute": ("server", "workstation", "hypervisor", "vm", "container",
+                "service"),
     "network": ("router", "switch", "balancer"),
     "data": ("store", "storage"),
     "security": ("firewall",),
