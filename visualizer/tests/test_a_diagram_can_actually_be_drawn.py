@@ -443,7 +443,15 @@ def test_the_download_group_says_what_it_is_without_hovering(page):
     screen."""
     pg, errors, _ = page
     _open_diagrams(pg)
-    assert pg.inner_text(".bar .seg-label").strip().lower() == "download", \
+    # THE LABEL IN THE EXPORT GROUP, not the first one on the bar. This matched
+    # `.bar .seg-label` and so measured whichever came first in the DOM — which
+    # became the diagram picker's "Open" the moment that got a visible word of
+    # its own, failing a test about the downloads over a change that was not
+    # about them.
+    label = pg.eval_on_selector(
+        "#diag-svg-btn",
+        "b => b.closest('.seg').querySelector('.seg-label').textContent")
+    assert label.strip().lower() == "download", \
         "the download buttons are still three bare file extensions"
     for b in ("#diag-svg-btn", "#diag-png-btn", "#diag-pdf-btn"):
         assert pg.is_visible(b), f"{b} is not on the bar"
@@ -1938,3 +1946,73 @@ def test_the_console_never_tells_an_operator_to_click_a_shape():
     # ...and the internal vocabulary is untouched: these are shapes in the
     # document, and renaming the data model was never the point.
     assert "dDoc.shapes" in src and "SHAPE_KINDS" in src
+
+
+# ---------------------------------------------------------------------------
+# Opening a saved one
+# ---------------------------------------------------------------------------
+#
+#     "There's also no way to open a diagram"
+#
+# ...sent with a screenshot of the toolbar that opens them. The control was an
+# unlabelled <select> at the head of a row reading New, Rename, Note, Saved,
+# Delete, Download — so it read as part of that row, and that row has no Open
+# in it. The exports beside it had already been given a visible word for
+# exactly this reason ("I don't know what the svg and png buttons do"); the
+# picker had not.
+
+def test_the_picker_says_what_it_is():
+    """A title attribute does not exist on a touchscreen, which is the note
+    already written above the export buttons."""
+    import pathlib
+    src = pathlib.Path(HERE, "backend", "ui.py").read_text(encoding="utf-8")
+    bar = src[src.index("id=diag-pick") - 400:src.index("id=diag-pick") + 200]
+    assert "seg-label>Open<" in bar, "the diagram picker carries no visible label"
+
+
+def test_a_saved_diagram_can_be_opened_again(page):
+    """The whole loop: make two, draw in one, pick the other, pick the first
+    back and find the drawing still there."""
+    pg, errors, _ = page
+    _open_diagrams(pg)
+    _make(pg, "openable-one")
+    pg.select_option("#diag-kind", "server")
+    pg.click("#diag-add")
+    mine = len(_shapes(pg))
+    assert mine >= 1
+    pg.click("#diag-save")
+    pg.wait_for_timeout(300)
+
+    _make(pg, "openable-two")
+    pg.wait_for_function("() => document.querySelectorAll('#diag-svg .dshape').length === 0")
+
+    # Back to the first, through the picker.
+    first = pg.eval_on_selector(
+        "#diag-pick",
+        "s => [...s.options].find(o => o.text === 'openable-one').value")
+    pg.select_option("#diag-pick", first)
+    pg.wait_for_function(
+        "n => document.querySelectorAll('#diag-svg .dshape').length === n", arg=mine)
+    assert pg.eval_on_selector("#diag-pick", "s => s.selectedOptions[0].text") == "openable-one"
+    assert not errors, errors
+
+
+def test_a_diagram_that_will_not_load_says_so(page):
+    """It used to say nothing: the handler was `e => dOpen(...)`, dOpen is
+    async and jget throws on a bad reply, so the rejection went nowhere and the
+    canvas kept showing the diagram you were leaving. From the outside, a
+    picker that does not work."""
+    pg, errors, _ = page
+    _open_diagrams(pg)
+    pg.route("**/api/diagrams/*", lambda r: r.fulfill(status=500, body="nope"))
+    try:
+        opts = pg.eval_on_selector_all("#diag-pick option", "o => o.map(x => x.value)")
+        other = [v for v in opts
+                 if v != pg.eval_on_selector("#diag-pick", "s => s.value")]
+        assert other, "need a second diagram for this"
+        pg.select_option("#diag-pick", other[0])
+        pg.wait_for_timeout(400)
+        assert "Could not open that diagram" in pg.eval_on_selector("#msgs", "e => e.textContent")
+    finally:
+        pg.unroute("**/api/diagrams/*")
+    assert not errors, errors

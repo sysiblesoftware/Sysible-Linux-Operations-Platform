@@ -2782,7 +2782,14 @@ function dWire() {
     const b = $('#diag-add-' + k);
     if (b) b.onclick = () => dAdd(k);
   });
-  $('#diag-pick').onchange = e => dOpen(e.target.value);
+  /* NOT `e => dOpen(...)`. dOpen is async and jget throws on a bad reply, so
+   * the rejected promise went nowhere: picking a diagram that would not load
+   * left the canvas showing the previous one and said nothing at all. From
+   * the outside that is a picker that does not work. */
+  $('#diag-pick').onchange = async e => {
+    try { await dOpen(e.target.value); }
+    catch (err) { dNote('Could not open that diagram: ' + err.message, 'err'); }
+  };
   $('#diag-new').onclick = dNew;
   $('#diag-save').onclick = dSave;
   $('#diag-rename').onclick = dRenameDiagram;
@@ -3083,7 +3090,19 @@ def page(user: str, role: str) -> str:
         "<span id=diag-zoom title='Zoom' style='font-size:12.5px;color:var(--muted);min-width:3.2em'>100%</span>"
         "<span id=diag-hint style='font-size:12.5px;color:var(--muted)'></span>"
         "<span style='margin-left:auto'></span>"
-        "<select id=diag-pick title='Which diagram'></select>"
+        # THE WAY IN, and it did not look like one. An unlabelled <select>
+        # sitting at the head of a row of buttons reading New, Rename, Note,
+        # Saved, Delete reads as part of that row, and the row has no Open in
+        # it -- so "There's also no way to open a diagram" is what somebody
+        # scanning for one concludes, in front of the control that does it.
+        #
+        # The same seg/seg-label idiom the exports already use, and for the
+        # reason written there: a title attribute does not exist on a
+        # touchscreen at all.
+        "<span class=seg>"
+        "<span class=seg-label>Open</span>"
+        "<select id=diag-pick title='Open a saved diagram'></select>"
+        "</span>"
         "<button id=diag-new>New</button>"
         "<button id=diag-rename>Rename</button>"
         "<button id=diag-note-btn disabled title='Write a note on the selected "
