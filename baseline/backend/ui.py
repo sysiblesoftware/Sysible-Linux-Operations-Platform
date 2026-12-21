@@ -195,6 +195,32 @@ color:var(--muted);font-weight:600}
 border-bottom:1px solid var(--line);min-width:0}
 .ln:last-child{border-bottom:0}
 .ln.pick{cursor:pointer}.ln.pick:hover{background:var(--panel2)}
+/* A row that carries a reason wraps onto a second line. .ln is a flex row, so
+   the reason needs the whole width to itself: `flex-basis:100%` pushes it below
+   the name and the verdict rather than squeezing the three onto one line, which
+   is how a reason ends up truncated to nothing on a narrow window. */
+.ln.lnwhy{flex-wrap:wrap}
+.ln .whyline{flex-basis:100%;font-size:11.5px;line-height:1.45;margin-top:.15em;
+overflow-wrap:anywhere}
+/* The reasons under the tally. One line each, count first, so "7 could not run"
+   is followed by what the seven actually are. */
+.whys{margin:.35em 0 .1em;display:flex;flex-direction:column;gap:.2em}
+.whys .whyline{display:flex;gap:.5em;align-items:baseline;font-size:12px;
+line-height:1.45;overflow-wrap:anywhere}
+.whys .whyline .n{font-family:var(--mono);font-size:11.5px;color:var(--muted);
+min-width:1.4em;text-align:right}
+/* The "these hosts are not prepared" banner. Said once, above the table, rather
+   than as the same sentence repeated on every row. */
+.prepbanner{margin:0 0 .9em}
+.prepbanner .ln{align-items:flex-start}
+.prepbanner .faint{line-height:1.5}
+/* The log pane. Monospace, scrolls inside itself, and wraps — a long line from a
+   controller reply must not make the whole page scroll sideways. */
+.logpane{margin:0;padding:.7em .85em;background:var(--field);border:1px solid var(--line);
+border-radius:9px;font-family:var(--mono);font-size:12px;line-height:1.5;
+max-height:62vh;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere}
+.chk{display:inline-flex;align-items:center;gap:.4em;font-size:12.5px;color:var(--muted)}
+.chk input{margin:0}
 .ln .k{font-family:var(--mono);font-size:12.5px}
 .ln .t{color:var(--faint);font-size:11.5px;margin-left:auto;white-space:nowrap}
 pre.sls{margin:0;padding:.7em .85em;background:var(--field);font-family:var(--mono);
@@ -582,6 +608,12 @@ def console_page(who) -> str:
         "      <span class=cnt id=n-runs></span></button>"
         "    <button class=rail-item data-nav=rules>Rules"
         "      <span class=cnt id=n-rules></span></button>"
+        # SIXTH SECTION, and the sixth question: what has this service actually
+        # been doing. Asked for as "There are no live logs that I have in the
+        # other apps" — the Controller has an activity feed and its own log,
+        # and when Baseline said "could not run" on nine hosts there was
+        # nowhere to see what it had asked the Controller or what came back.
+        "    <button class=rail-item data-nav=logs>Logs</button>"
         f"    <div class=rail-foot>{w}</div>"
         "  </aside>"
 
@@ -983,7 +1015,11 @@ function _renderView(v){
       return; }
   }
   v.innerHTML = {overview: viewOverview, hosts: viewHosts, states: viewStates,
-                 runs: viewRuns, rules: viewRules}[NAV]();
+                 runs: viewRuns, rules: viewRules, logs: viewLogs}[NAV]();
+  // Open on the newest line. A log view that opens at the top shows the oldest
+  // thing in the ring, which is never what somebody came to look at.
+  const pane = $('logpane');
+  if(pane) pane.scrollTop = pane.scrollHeight;
 }
 
 function back(nav, label){
@@ -1001,6 +1037,54 @@ function srch(nav, placeholder){
   return `<input class=srch id=filter type=search data-filter="${esc(nav)}"
     placeholder="${esc(placeholder)}" aria-label="${esc(placeholder)}"
     value="${esc(FILTER[nav] || '')}">`;
+}
+
+// ---- logs --------------------------------------------------------------------
+// A ring of the last N records in THIS process. Lost on restart, and the view
+// says so: an empty log after a restart must not read as a quiet service.
+let LOGS = {log: '', held: 0, capacity: 0, since: 0, loaded: false};
+let LOGTIMER = null;
+
+function stopLogFollow(){
+  if(LOGTIMER){ clearInterval(LOGTIMER); LOGTIMER = null; }
+}
+
+// "Follow" is OFF by default. A view that refetches every two seconds while
+// somebody is reading it moves the thing they are reading.
+function toggleLogFollow(on){
+  stopLogFollow();
+  if(on) LOGTIMER = setInterval(loadLogs, 3000);
+}
+
+async function loadLogs(){
+  try{
+    LOGS = Object.assign(await api('logs?lines=800'), {loaded: true});
+  }catch(e){
+    LOGS = {log: '', held: 0, capacity: 0, since: 0, loaded: true, err: e.message};
+  }
+  if(NAV === 'logs') renderAll();
+}
+
+function viewLogs(){
+  const head = vh('Logs', LOGS.loaded ? `${LOGS.held} line${LOGS.held === 1 ? '' : 's'}` : '',
+    `<label class=chk><input type=checkbox id=logauto ${LOGTIMER ? 'checked' : ''}>
+       <span>Follow</span></label>
+     <button class=sm id=logcopy>Copy</button>
+     <button class=sm id=logrefresh>Refresh</button>`);
+  if(!LOGS.loaded) return head + '<div class=empty>Loading\u2026</div>';
+  if(LOGS.err) return head + `<div class="box"><div class="ln"><span class="k err">
+    could not read</span><span class=faint>${esc(LOGS.err)}</span></div></div>`;
+  const since = LOGS.since ? new Date(LOGS.since * 1000).toLocaleString() : '';
+  const note = `<p class=note>What this service has done since it started${
+    since ? ' at ' + esc(since) : ''}. Held in memory, so a restart empties it \u2014
+    an empty log here is not the same as a quiet service.${LOGS.full
+      ? ` The oldest of ${LOGS.capacity} lines are being dropped as new ones arrive.`
+      : ''}</p>`;
+  if(!LOGS.held){
+    return head + `<div class=empty>Nothing logged yet. Apply a state, or prepare a
+      host, and what Baseline asks the Controller appears here.</div>` + note;
+  }
+  return head + `<pre class=logpane id=logpane>${esc(LOGS.log)}</pre>` + note;
 }
 
 // ---- overview ----------------------------------------------------------------
@@ -1141,10 +1225,34 @@ function viewOverview(){
 }
 
 // ---- hosts -------------------------------------------------------------------
+// Hosts known to have no Salt on them. Baseline cannot evaluate a single state
+// without it, so this is the one prerequisite that makes an otherwise healthy
+// fleet fail every apply at once.
+function needPrep(){
+  return (STATE.hosts || []).filter(noSalt);
+}
+
 function viewHosts(){
   const hosts = STATE.hosts || [];
+  // THE ENROLLMENT BUTTON. Asked for as "There should be an Enrollment button in
+  // baseline to get the hosts prepared", after a state read "9 could not run" on
+  // nine hosts for one reason: Salt was on none of them. The only cure in the
+  // product was a per-host button that appeared AFTER a run had already failed
+  // on that host — nine failures and nine clicks to fix one decision.
+  //
+  // Always offered, not only once something has failed: "prepare these hosts"
+  // is a thing an operator wants to do on day one, and a control that only
+  // appears after the damage is a control that teaches the damage.
+  const prep = needPrep();
+  const prepBtn = (hosts.length && CAN_WRITE)
+    ? `<button class="sm${prep.length ? ' primary' : ''}" id=prepfleet
+         title="Install Salt on the hosts that need it. Baseline evaluates every
+                state with salt-call --local ON the host.">${prep.length
+         ? `Prepare ${prep.length} host${prep.length === 1 ? '' : 's'}`
+         : 'Prepare hosts'}</button>`
+    : '';
   const head = vh('Hosts', `${hosts.length} host${hosts.length === 1 ? '' : 's'}`,
-                  srch('hosts', 'Filter hosts\u2026'));
+                  prepBtn + srch('hosts', 'Filter hosts\u2026'));
   if(!hosts.length){
     // THE LEFTOVERS BELONG HERE TOO. This returned before orphanPanel() was
     // reached, so a fleet with no hosts left -- every one decommissioned, which
@@ -1158,7 +1266,17 @@ function viewHosts(){
   const byEnv = {};
   for(const h of hosts){ (byEnv[h.environment || ''] = byEnv[h.environment || ''] || []).push(h); }
   const COLS = 'grid-template-columns:minmax(0,13em) minmax(0,10em) minmax(0,1fr) minmax(0,9em) auto';
-  let out = head + '<div class=grid>'
+  // Said ONCE, above the table, rather than as the same sentence on every row.
+  const banner = prep.length
+    ? `<div class="box prepbanner"><div class=ln>
+         <span class="k err">not prepared</span>
+         <span class=faint>${prep.length} host${prep.length === 1 ? ' has' : 's have'}
+         no Salt on ${prep.length === 1 ? 'it' : 'them'}, so Baseline cannot evaluate
+         a single state there \u2014 every apply will read "could not run".
+         ${CAN_WRITE ? 'Prepare them above.' : 'Ask an operator to prepare them.'}</span>
+       </div></div>`
+    : '';
+  let out = head + banner + '<div class=grid>'
     + `<div class=hd style="${COLS}"><span>Host</span><span>Address</span>
        <span>Must satisfy</span><span>Last run</span><span>Verdict</span></div>`;
   let any = false;
@@ -1468,10 +1586,26 @@ function stateDetail(name, host){
   const counts = Object.keys(STATE_RANK).filter((l) => tally[l])
     .map((l) => `<span class="${CLS_OF[l] || ''}">${tally[l]} ${esc(l)}</span>`)
     .join('<span class=faint>·</span>');
+  // WHY, not just how many. "7 could not run" is a count of a problem and not a
+  // description of one, and the seven can be seven DIFFERENT problems — Salt
+  // missing here, a dispatch refused there — which is the difference between one
+  // fix and seven. The distinct reasons are rolled up with their counts, worst
+  // first, so the headline carries a diagnosis rather than a tally.
+  const whyTally = {};
+  on.forEach((h) => {
+    const hs = hostStateStatus(h, name);
+    if((hs.cls === 'err' || hs.cls === 'amber') && hs.note)
+      whyTally[hs.note] = (whyTally[hs.note] || 0) + 1;
+  });
+  const reasons = Object.keys(whyTally)
+    .sort((a, b) => whyTally[b] - whyTally[a])
+    .map((why) => `<div class=whyline><span class=n>${whyTally[why]}</span>
+                   <span class=faint>${esc(why)}</span></div>`).join('');
   let out = `<h2>${esc(name)}</h2>
     <div class=sub>v${esc(s.version)} · on ${on.length} host${on.length === 1 ? '' : 's'}
       · <span class="${st.cls}">${esc(st.label)}</span></div>
     ${counts ? `<div class=tally>${counts}</div>` : ''}
+    ${reasons ? `<div class=whys>${reasons}</div>` : ''}
     <div class=bar>
       ${on.length && CAN_WRITE ? `<button class=primary data-applyall="${esc(name)}"
         >Apply to all ${on.length} host${on.length === 1 ? '' : 's'}</button>` : ''}
@@ -1529,10 +1663,18 @@ function stateDetail(name, host){
             // it; the comment on stateStatus() warns about exactly this and
             // this list was still doing it.
             const hs = hostStateStatus(h, name);
-            return `<div class="ln pick" data-pickhost="${esc(h.id)}">
+            // THE REASON, ON THE ROW. This list showed nine hosts and nine
+            // verdicts and not one word of why: "7 could not run" with the
+            // cause one click away, per host, is a list that cannot be read.
+            // The reason is what tells "Salt is not installed here" apart from
+            // "the controller never dispatched it" — opposite problems with
+            // opposite fixes, and they looked identical on this screen.
+            const why = (hs.cls === 'err' || hs.cls === 'amber') && hs.note ? hs.note : '';
+            return `<div class="ln pick lnwhy" data-pickhost="${esc(h.id)}">
               <span class=k>${esc(h.label || h.id)}</span>
               ${hs.when ? `<span class="faint when">${esc(ago(hs.when))}</span>` : ''}
-              <span class="t ${hs.cls}">${esc(hs.label)}</span></div>`;
+              <span class="t ${hs.cls}">${esc(hs.label)}</span>
+              ${why ? `<div class="whyline faint">${esc(why)}</div>` : ''}</div>`;
           }).join('') || '<div class=empty>No other host.</div>'
         : `<div class=empty>Not assigned to anything. Declaring a state does not
            apply it.</div>`)
@@ -2199,6 +2341,40 @@ async function installSalt(hostId){
   }
 }
 
+// Prepare the fleet: install Salt on every host that needs it, in one request.
+//
+// PER-HOST RESULTS, ALWAYS. "Prepared 7 of 9" cannot say which two still have no
+// Salt, and that is the only thing worth knowing afterwards — which is exactly
+// the complaint that produced this button in the first place.
+async function prepareFleet(){
+  const btn = document.getElementById('prepfleet');
+  const want = needPrep().map((h) => h.id);
+  const n = want.length || (STATE.hosts || []).length;
+  if(btn){ btn.disabled = true; btn.textContent = 'Preparing\u2026'; }
+  say(`Installing Salt on ${n} host${n === 1 ? '' : 's'} \u2014 this can take a few `
+      + 'minutes on a cold package cache.', 'ok');
+  try{
+    const r = await api('prepare', {method: 'POST', body: JSON.stringify({hosts: want})});
+    const rows = r.results || [];
+    const bad = rows.filter((x) => !x.ok);
+    if(!bad.length){
+      say(`Prepared ${r.prepared} host${r.prepared === 1 ? '' : 's'}. `
+          + 'Apply a state and it will run.', 'ok');
+    }else{
+      // Named, with their reasons. A count would send an operator back round
+      // the loop this button exists to end.
+      say(`Prepared ${r.prepared} of ${r.total}. Still not ready: `
+          + bad.map((x) => `${x.host} (${(x.detail || '').split('\n')[0].slice(0, 120)})`)
+               .join('; '), 'err');
+    }
+    load();
+  }catch(e){
+    say(e.message, 'err');
+  }finally{
+    if(btn){ btn.disabled = false; btn.textContent = 'Prepare hosts'; }
+  }
+}
+
 // ---- wiring ----------------------------------------------------------------
 
 document.addEventListener('click', async (ev) => {
@@ -2229,6 +2405,15 @@ document.addEventListener('click', async (ev) => {
     if(t.dataset.applyall)   return applyEverywhere(t.dataset.applyall, false);
     if(t.dataset.preview)   return applyTo(t.dataset.preview, true);
     if(t.dataset.apply)     return applyTo(t.dataset.apply, false);
+    if(t.id === 'prepfleet') return prepareFleet();
+    if(t.id === 'logrefresh') return loadLogs();
+    if(t.id === 'logauto'){ toggleLogFollow(t.checked); return; }
+    if(t.id === 'logcopy'){
+      const text = LOGS.log || '';
+      try{ await navigator.clipboard.writeText(text); say('Log copied.', 'ok'); }
+      catch(e){ say('Could not copy: ' + e.message, 'err'); }
+      return;
+    }
     if(t.dataset.installsalt) return installSalt(t.dataset.installsalt);
     if(t.dataset.delrule){
       if(!confirm(`Delete the rule "${t.dataset.delrule}"? Anything it was doing after a state is applied stops happening.`)) return;
@@ -2366,6 +2551,10 @@ document.addEventListener('click', (ev) => {
     if(to === 'hosts') SEL.host = null;
     if(to === 'states') SEL.state = null;
     if(to === 'runs') SEL.run = null;
+    // Logs are fetched on arrival, not polled with everything else: the ring is
+    // a separate read and most of a session never opens it.
+    if(to === 'logs') loadLogs();
+    else stopLogFollow();
     return go(to);
   }
   const chip = ev.target.closest('[data-verdict]');

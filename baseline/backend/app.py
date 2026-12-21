@@ -23,10 +23,18 @@ they describe and record a fleet's configuration, which is not public.
 from __future__ import annotations
 
 
+import logging
+
 from fastapi import Body, FastAPI, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
 
-from . import build, controller, eda, env, identity, salt, store, ui
+from . import applog, build, controller, eda, env, identity, salt, store, ui
+
+# THE RING GOES UP AT IMPORT, not at startup: uvicorn logs its own startup, and
+# a ring attached afterwards would miss the one stretch of log an operator most
+# wants after a service refuses to come up.
+applog.install("sysible.baseline")
+_log = logging.getLogger("sysible.baseline")
 
 app = FastAPI(title="Sysible Baseline", docs_url=None, redoc_url=None, openapi_url=None)
 
@@ -50,7 +58,13 @@ async def _cap_body(request: Request, call_next):
 @app.on_event("startup")
 def _startup() -> None:
     store.init_db()
-    print(identity.startup_notice(), flush=True)
+    notice = identity.startup_notice()
+    print(notice, flush=True)
+    # ...and into the ring, so the Logs view opens on how this service started
+    # rather than on whatever happened to be logged first.
+    _log.info("Baseline started \u2014 %s", " ".join(str(notice).split()))
+    reason = controller.unavailable_reason()
+    _log.info("Controller link: %s", reason or "configured")
 
 
 # --------------------------------------------------------------------------- #
@@ -380,6 +394,47 @@ def api_install_salt(host_id: str, request: Request) -> dict:
     if not ok:
         raise HTTPException(status_code=502, detail=message)
     return {"host_id": host_id, "detail": message}
+
+
+@app.post("/api/prepare")
+def api_prepare(request: Request, body: dict = Body(default={})) -> dict:
+    """Prepare hosts for Baseline — put Salt on each one.
+
+    Asked for as "There should be an Enrollment button in baseline to get the
+    hosts prepared", after a state read "9 could not run" on nine hosts for one
+    reason: Salt was on none of them. Baseline evaluates every declared state
+    with `salt-call --local` ON the host, so Salt is a hard prerequisite of
+    every host it manages — and the only cure in the product was a per-host
+    button that appeared only AFTER a run had already failed there.
+
+    An empty `hosts` means the whole fleet. Operator+, re-checked by the
+    Controller against the same human.
+    """
+    who = _require(request, "operator")
+    hosts = body.get("hosts") if isinstance(body, dict) else None
+    ok, payload = controller.request_prepare(who, hosts or [])
+    if not ok:
+        raise HTTPException(status_code=502, detail=str(payload))
+    return payload
+
+
+@app.get("/api/logs")
+def api_logs(request: Request, lines: int = Query(400, ge=1, le=5000)) -> dict:
+    """What this service has been doing.
+
+    Asked for as "There are no live logs that I have in the other apps". The
+    Controller has an activity feed and its own service log; Baseline had
+    neither, so when it said "could not run" on nine hosts there was nowhere to
+    see what it had asked the Controller or what came back.
+
+    READ role, the same as every other read here: an operator who can see the
+    fleet's declared state can see what this service did about it. The ring
+    redacts the gateway secret and the agent token before anything is kept, so
+    what is served holds no credential.
+    """
+    _require_read(request)
+    st = applog.stats()
+    return {"log": applog.tail(lines), **st}
 
 
 @app.get("/api/rules")

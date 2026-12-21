@@ -30,7 +30,7 @@ HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, HERE)
 
 SECRET = "s" * 32
-PORT = 8886
+PORT = 8890
 OP = {"x-sysible-user": "alice", "x-sysible-role": "operator", "x-sysible-auth": SECRET}
 
 # The reported fleet: enrolled, and entirely unmanaged.

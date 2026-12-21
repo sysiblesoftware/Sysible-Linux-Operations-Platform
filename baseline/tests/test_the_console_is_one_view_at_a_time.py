@@ -38,7 +38,7 @@ HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, HERE)
 
 SECRET = "s" * 32
-PORT = 8893
+PORT = 8892
 OP = {"x-sysible-user": "alice", "x-sysible-role": "operator", "x-sysible-auth": SECRET}
 
 FLEET = [{"id": f"web-{i:02d}", "label": f"web-{i:02d}", "environment": "production",
@@ -47,7 +47,11 @@ FLEET = [{"id": f"web-{i:02d}", "label": f"web-{i:02d}", "environment": "product
 FLEET.append({"id": "db-01", "label": "db-01", "environment": "staging",
               "kind": "ssh", "address": "10.0.5.1", "online": True})
 
-SECTIONS = ("overview", "hosts", "states", "runs", "rules")
+# Six now. "logs" is the sixth question an operator arrives with — what has this
+# service actually been doing — and it was added because when Baseline said
+# "could not run" on nine hosts there was nowhere to see what it had asked the
+# Controller or what came back.
+SECTIONS = ("overview", "hosts", "states", "runs", "rules", "logs")
 
 
 def _playwright():

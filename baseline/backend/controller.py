@@ -15,6 +15,7 @@ Never raises. A Controller that is down costs the button, not the page.
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 from urllib.parse import quote
@@ -26,6 +27,8 @@ try:
     import httpx
 except ImportError:                                  # pragma: no cover
     httpx = None
+
+_log = logging.getLogger("sysible.baseline")
 
 _CONTROLLER = os.getenv("SLOP_CONTROLLER_UPSTREAM", "host.docker.internal:8800")
 _SSO_SECRET = os.getenv("SYSIBLE_SSO_SHARED_SECRET", "")
@@ -46,6 +49,10 @@ _APPLY_TIMEOUT = float(os.getenv("SYSIBLE_BASELINE_APPLY_TIMEOUT_S", "180"))
 # apply takes. Sharing the apply timeout meant the console gave up while the
 # install was still going and told the operator it had failed.
 _INSTALL_TIMEOUT = float(os.getenv("SYSIBLE_BASELINE_INSTALL_TIMEOUT_S", "900"))
+# Preparing the FLEET: the Controller installs in parallel, so this is not
+# nine times the single-host budget — but it is more than one of them, because
+# the slowest host decides when the batch is done.
+_PREPARE_TIMEOUT = float(os.getenv("SYSIBLE_BASELINE_PREPARE_TIMEOUT_S", "1200"))
 
 # What the Controller accepts as a host id, plus our env: form. Anything else is
 # refused HERE rather than interpolated into a URL.
@@ -207,6 +214,73 @@ def request_install_salt(identity, host_id: str) -> tuple[bool, str]:
     return bool(body.get("ok")), (body.get("detail") or "Salt installed.")
 
 
+def request_prepare(identity, host_ids) -> tuple[bool, dict | str]:
+    """(ok, payload). Ask the Controller to prepare hosts for Baseline.
+
+    HOST NAMES, AND NOTHING ELSE — the same contract as request_install_salt:
+    the Controller owns the only authenticated root channel to the fleet and
+    builds every command it runs. Posting shell to it from here would make this
+    service a second root on every managed host.
+
+    Empty `host_ids` means every host the Controller knows, which is what the
+    enrollment button sends: "prepare the fleet" is the question being asked,
+    and making the console enumerate the fleet first would just be a second,
+    staler copy of the Controller's own inventory.
+
+    Generous timeout: this is a package install across a fleet with possibly
+    cold metadata caches, in parallel at the far end.
+    """
+    ids = [str(h) for h in (host_ids or []) if str(h).strip()]
+    for h in ids:
+        if not _TARGET_RE.match(h):
+            return False, f"{h!r} is not a host name this controller would accept."
+    if httpx is None:
+        return False, ("Baseline cannot reach the Controller from this build "
+                       "(httpx is missing).")
+    if not _SSO_SECRET:
+        return False, ("Baseline has no SLOP shared secret, so it cannot prove "
+                       "to the Controller who is asking. Re-run install.sh.")
+    try:
+        with httpx.Client(timeout=_PREPARE_TIMEOUT, verify=False) as c:
+            r = c.post(f"{_url()}/api/baseline/prepare",
+                       json={"hosts": ids},
+                       headers={"X-Sysible-User": identity.user,
+                                "X-Sysible-Role": identity.role,
+                                "X-Sysible-Auth": _SSO_SECRET})
+    except Exception as e:
+        _log.warning("prepare failed: %s: %s", type(e).__name__, e)
+        if "Timeout" in type(e).__name__:
+            return False, (f"Preparing the hosts did not finish within "
+                           f"{int(_PREPARE_TIMEOUT)}s. The installs are still "
+                           "running \u2014 wait and apply again rather than "
+                           "starting a second round.")
+        return False, f"The Controller is unreachable ({type(e).__name__})."
+    if r.status_code in (401, 403):
+        _log.warning("prepare -> HTTP %s (refused for this account)", r.status_code)
+        return False, "The Controller refused this request for your account."
+    if r.status_code >= 400:
+        try:
+            detail = (r.json() or {}).get("detail") or f"HTTP {r.status_code}."
+        except Exception:
+            detail = f"The Controller returned HTTP {r.status_code}."
+        _log.warning("prepare -> HTTP %s: %s", r.status_code,
+                     " ".join(str(detail).split())[:300])
+        return False, detail
+    try:
+        payload = r.json() or {}
+    except Exception:
+        _log.warning("prepare -> HTTP %s with a malformed body", r.status_code)
+        return False, "The Controller returned a malformed reply."
+    # Per-host, and only the ones that did not work: a log that repeats every
+    # success is a log nobody scrolls to the end of.
+    _log.info("prepare -> prepared %s of %s%s", payload.get("prepared"),
+              payload.get("total"),
+              "".join(f"; {x.get('host')}: "
+                      f"{' '.join(str(x.get('detail') or '').split())[:160]}"
+                      for x in (payload.get("results") or []) if not x.get("ok")))
+    return True, payload
+
+
 def request_apply(identity, target: str, preview: bool = False) -> tuple[bool, str]:
     """(ok, message). Asks the Controller to run this target's desired state."""
     if not _TARGET_RE.match(target or ""):
@@ -232,6 +306,7 @@ def request_apply(identity, target: str, preview: bool = False) -> tuple[bool, s
         # this happens — the Controller does not stop because we stopped
         # waiting — so the message has to say that too, or the next thing they
         # do is run it again.
+        _log.warning("apply %s failed: %s: %s", target, type(e).__name__, e)
         if "Timeout" in type(e).__name__:
             return False, (f"{target} did not finish within "
                            f"{int(_APPLY_TIMEOUT)}s. The Controller is still "
@@ -252,5 +327,7 @@ def request_apply(identity, target: str, preview: bool = False) -> tuple[bool, s
         body = r.json() or {}
     except Exception:
         body = {}
+    _log.info("apply %s -> HTTP %s: %s", target, r.status_code,
+              " ".join(str(body.get("detail") or "").split())[:300])
     return True, body.get("detail") or ("Preview requested." if preview
                                         else "Apply requested.")

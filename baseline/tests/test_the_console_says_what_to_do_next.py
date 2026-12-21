@@ -44,7 +44,7 @@ HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, HERE)
 
 SECRET = "s" * 32
-PORT = 8893
+PORT = 8895
 OP = {"x-sysible-user": "alice", "x-sysible-role": "operator", "x-sysible-auth": SECRET}
 
 FLEET = [{"id": f"web-{i:02d}", "label": f"web-{i:02d}", "environment": "Prod",
