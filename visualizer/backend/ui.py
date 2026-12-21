@@ -139,6 +139,10 @@ user-select:none;-webkit-user-select:none;cursor:default;background:var(--bg)}
    over it -- a canvas showing four dots on every box at all times is noise. */
 .diag-card .dport{opacity:0;cursor:crosshair;transition:opacity .08s}
 .diag-card .dshape:hover .dport{opacity:1}
+/* The download group says what it is. Two bare file extensions with tooltips
+   told a touchscreen operator nothing at all. */
+.bar .seg-label{align-self:center;color:var(--muted);font-size:12.5px;
+padding:0 .35em 0 .15em;white-space:nowrap}
 /* The note editor is a real textarea laid OVER the canvas, not inside it:
    dRender() replaces #diag-canvas.innerHTML on every repaint, so a child of
    the card would be destroyed mid-sentence by any drag elsewhere. */
@@ -2021,6 +2025,108 @@ function dExportSvg() {
   dDownload(new Blob([dSvgMarkup(true)], { type: 'image/svg+xml' }), dSafeName('svg'));
 }
 
+/* ---- PDF -----------------------------------------------------------------
+ *
+ * Reported as "I should be able to export to PDF. I don't know what the svg
+ * and png buttons do" -- both halves of which are this code's fault: the
+ * buttons were two bare words with tooltips, and a tooltip does not exist on
+ * a touchscreen.
+ *
+ * Written out by hand, because a PDF with one image in it is about sixty
+ * lines and the alternative is a library in a console that ships on an ISO.
+ * The page is the drawing's own size in points, so nothing is cropped and
+ * nothing is scaled to a paper size somebody did not ask for.
+ *
+ * It is a RASTER pdf, at the same 2x the PNG uses. Turning this SVG into
+ * vector PDF means re-implementing paths, text and fonts, and a wrong one
+ * looks exactly like a right one until somebody zooms in. SVG is already the
+ * vector export, and the button now says so.
+ */
+async function dDeflate(bytes) {
+  /* CompressionStream('deflate') emits zlib-wrapped deflate, which is exactly
+   * what PDF's /FlateDecode reads. Saves vendoring a compressor. */
+  const cs = new CompressionStream('deflate');
+  const stream = new Blob([bytes]).stream().pipeThrough(cs);
+  return new Uint8Array(await new Response(stream).arrayBuffer());
+}
+
+function dPdfBytes(zdata, pxW, pxH, ptW, ptH) {
+  const enc = new TextEncoder();
+  const parts = [];
+  const offsets = [];
+  let len = 0;
+  const push = (u8) => { parts.push(u8); len += u8.length; };
+  const text = (s) => push(enc.encode(s));
+  const obj = (n, s) => { offsets[n] = len; text(s); };
+
+  text('%PDF-1.4\n');
+  obj(1, '1 0 obj\n<</Type/Catalog/Pages 2 0 R>>\nendobj\n');
+  obj(2, '2 0 obj\n<</Type/Pages/Kids[3 0 R]/Count 1>>\nendobj\n');
+  obj(3, '3 0 obj\n<</Type/Page/Parent 2 0 R/MediaBox[0 0 ' + ptW + ' ' + ptH
+         + ']/Resources<</XObject<</Im0 4 0 R>>>>/Contents 5 0 R>>\nendobj\n');
+  /* The image stream is BINARY, so it is pushed as bytes rather than built
+   * into the string around it -- encoding it as text would corrupt it. */
+  offsets[4] = len;
+  text('4 0 obj\n<</Type/XObject/Subtype/Image/Width ' + pxW + '/Height ' + pxH
+       + '/ColorSpace/DeviceRGB/BitsPerComponent 8/Filter/FlateDecode/Length '
+       + zdata.length + '>>\nstream\n');
+  push(zdata);
+  text('\nendstream\nendobj\n');
+  /* Scale the unit image up to the page: PDF draws an XObject into the unit
+   * square, so without the cm it would be one point across. */
+  const content = ptW + ' 0 0 ' + ptH + ' 0 0 cm\n/Im0 Do\n';
+  obj(5, '5 0 obj\n<</Length ' + content.length + '>>\nstream\n' + content
+         + 'endstream\nendobj\n');
+
+  const startxref = len;
+  let x = 'xref\n0 6\n0000000000 65535 f \n';
+  for (let i = 1; i <= 5; i++) {
+    x += String(offsets[i]).padStart(10, '0') + ' 00000 n \n';
+  }
+  x += 'trailer\n<</Size 6/Root 1 0 R>>\nstartxref\n' + startxref + '\n%%EOF\n';
+  text(x);
+
+  const out = new Uint8Array(len);
+  let at = 0;
+  for (const u of parts) { out.set(u, at); at += u.length; }
+  return out;
+}
+
+function dExportPdf() {
+  const markup = dSvgMarkup(true);
+  const box = dBounds(28);
+  const scale = 2;
+  const img = new Image();
+  img.onerror = () => dNote('That diagram could not be rendered to PDF. '
+                            + 'The SVG download still works.', 'err');
+  img.onload = async () => {
+    try {
+      const c = document.createElement('canvas');
+      c.width = Math.round(box.w * scale);
+      c.height = Math.round(box.h * scale);
+      const g = c.getContext('2d');
+      g.fillStyle = dPal().paper;
+      g.fillRect(0, 0, c.width, c.height);
+      g.drawImage(img, 0, 0, c.width, c.height);
+      const px = g.getImageData(0, 0, c.width, c.height).data;
+      /* RGBA -> RGB. A plain DeviceRGB image has no alpha channel, and the
+       * canvas was already painted onto the diagram's paper colour, so every
+       * alpha byte is 255 and dropping them loses nothing. */
+      const rgb = new Uint8Array(c.width * c.height * 3);
+      for (let i = 0, j = 0; i < px.length; i += 4) {
+        rgb[j++] = px[i]; rgb[j++] = px[i + 1]; rgb[j++] = px[i + 2];
+      }
+      const z = await dDeflate(rgb);
+      const bytes = dPdfBytes(z, c.width, c.height,
+                              Math.round(box.w), Math.round(box.h));
+      dDownload(new Blob([bytes], { type: 'application/pdf' }), dSafeName('pdf'));
+    } catch (e) {
+      dNote('PDF export failed: ' + ((e && e.message) || e), 'err');
+    }
+  };
+  img.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(markup);
+}
+
 function dExportPng() {
   /* SVG -> <img> -> canvas -> PNG. The image is loaded from a data: URL rather
    * than a blob: URL because a blob taints the canvas in Safari, and a tainted
@@ -2494,6 +2600,7 @@ function dWire() {
   $('#diag-out').onclick = () => dZoomBy(1 / 1.25);
   $('#diag-seed').onclick = dSeedFromFleet;
   $('#diag-svg-btn').onclick = dExportSvg;
+  $('#diag-pdf-btn').onclick = dExportPdf;
   $('#diag-png-btn').onclick = dExportPng;
   $('#diag-connect').onclick = () => {
     if (!dCanWrite) return;
@@ -2764,10 +2871,17 @@ def page(user: str, role: str) -> str:
         "connection \u2014 click a line first'>Note</button>"
         "<button id=diag-save disabled>Saved</button>"
         "<button id=diag-delete class=danger>Delete</button>"
+        # A VISIBLE WORD, not two bare file extensions with tooltips.
+        # Reported as "I don't know what the svg and png buttons do", and a
+        # title attribute does not exist on a touchscreen at all.
         "<span class=seg>"
-        "<button id=diag-svg-btn title='Download as SVG \u2014 vector, opens in "
-        "Inkscape, Illustrator or a browser'>SVG</button>"
-        "<button id=diag-png-btn title='Download as PNG at 2x, for a slide or a document'>PNG</button>"
+        "<span class=seg-label>Download</span>"
+        "<button id=diag-svg-btn title='Vector \u2014 stays sharp at any size, "
+        "and opens in Inkscape, Illustrator or a browser'>SVG</button>"
+        "<button id=diag-png-btn title='Image at 2x \u2014 drop it into a slide "
+        "or a chat'>PNG</button>"
+        "<button id=diag-pdf-btn title='One page, the size of the drawing \u2014 "
+        "to send, attach or print'>PDF</button>"
         "</span>"
         "</div>"
         "<div id=msgs></div>"

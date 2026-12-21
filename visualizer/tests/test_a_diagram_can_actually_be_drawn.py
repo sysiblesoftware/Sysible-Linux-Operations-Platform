@@ -430,6 +430,116 @@ def test_the_canvas_follows_the_console_theme(page):
     assert not errors, errors
 
 
+# ---- the download buttons --------------------------------------------------
+#
+# REPORTED: "i should be able to export the architectural diagrams to pdf. I
+# don't know what the svg and png buttons do". Both halves were this code's
+# fault -- there was no PDF at all, and the other two were bare file
+# extensions whose only explanation was a title attribute, which does not
+# exist on the touchscreen the report came from.
+
+def test_the_download_group_says_what_it_is_without_hovering(page):
+    """A tooltip is not an explanation on a phone. The word has to be on the
+    screen."""
+    pg, errors, _ = page
+    _open_diagrams(pg)
+    assert pg.inner_text(".bar .seg-label").strip().lower() == "download", \
+        "the download buttons are still three bare file extensions"
+    for b in ("#diag-svg-btn", "#diag-png-btn", "#diag-pdf-btn"):
+        assert pg.is_visible(b), f"{b} is not on the bar"
+    assert not errors, errors
+
+
+def test_a_diagram_downloads_as_a_pdf_poppler_can_open(page, tmp_path):
+    """Verified by an INDEPENDENT reader. This PDF is written out by hand --
+    sixty lines rather than a library in a console that ships on an ISO -- and
+    a hand-written one with a wrong xref offset opens in some readers and not
+    others. Asserting on my own bytes would only prove I wrote what I meant to
+    write, so poppler is asked to open it instead."""
+    import shutil
+    import subprocess
+    if not shutil.which("pdfinfo"):
+        pytest.skip("poppler's pdfinfo is not installed to verify with")
+    pg, errors, _ = page
+    _open_diagrams(pg)
+    _make(pg, "Exportable")
+    pg.evaluate("""() => {
+      dDoc.shapes = [{id: 'a', kind: 'server', label: 'one', x: 80, y: 80,
+                      w: 170, h: 74},
+                     {id: 'b', kind: 'router', label: 'two', x: 420, y: 220,
+                      w: 150, h: 70}];
+      dDoc.edges = [{id: 'e', from: 'a', to: 'b', label: 'uplink'}];
+      dSel = null; dRender(); dFit();
+    }""")
+    with pg.expect_download() as got:
+        pg.click("#diag-pdf-btn")
+    out = tmp_path / "diagram.pdf"
+    got.value.save_as(str(out))
+
+    raw = out.read_bytes()
+    assert raw.startswith(b"%PDF-"), f"not a PDF at all: {raw[:40]!r}"
+    r = subprocess.run(["pdfinfo", str(out)], capture_output=True, text=True,
+                       timeout=30)
+    assert r.returncode == 0, f"poppler could not read it:\n{r.stderr}"
+    pages = re.search(r"^Pages:\s+(\d+)", r.stdout, re.M)
+    assert pages and pages.group(1) == "1", f"expected one page:\n{r.stdout}"
+    # The page is the DRAWING's size, so nothing is cropped and nothing is
+    # scaled to a paper size nobody asked for.
+    size = [l for l in r.stdout.splitlines() if l.startswith("Page size:")]
+    assert size, f"poppler reported no page size:\n{r.stdout}"
+    w, h = pg.evaluate("() => { const b = dBounds(28); "
+                       "return [Math.round(b.w), Math.round(b.h)]; }")
+    assert f"{w} x {h}" in size[0], \
+        f"the page is {size[0]!r}, not the drawing's {w} x {h}"
+    assert not errors, errors
+
+
+def test_the_pdf_actually_carries_the_drawing(page, tmp_path):
+    """A valid empty PDF is still a valid PDF. The image stream has to be in
+    there, and it has to be big enough to be the picture rather than a
+    placeholder."""
+    pg, errors, _ = page
+    _open_diagrams(pg)
+    with pg.expect_download() as got:
+        pg.click("#diag-pdf-btn")
+    out = tmp_path / "carries.pdf"
+    got.value.save_as(str(out))
+    raw = out.read_bytes()
+    assert b"/Subtype/Image" in raw, "there is no image in the PDF"
+    assert b"/FlateDecode" in raw, "the image stream is not compressed"
+    assert b"%%EOF" in raw[-32:], "the file does not end properly"
+    assert len(raw) > 2000, f"the PDF is only {len(raw)} bytes — too small to be a drawing"
+    assert not errors, errors
+
+
+def test_every_xref_offset_points_at_the_object_it_claims(page, tmp_path):
+    """Poppler FORGIVES a wrong xref -- it rebuilds the table and opens the
+    file anyway, which is why the reader test above still passed when every
+    offset was deliberately put 7 bytes out. Stricter readers do not, so the
+    one thing a hand-written PDF is most likely to get wrong needs a check
+    that does not forgive it either."""
+    pg, errors, _ = page
+    _open_diagrams(pg)
+    with pg.expect_download() as got:
+        pg.click("#diag-pdf-btn")
+    out = tmp_path / "xref.pdf"
+    got.value.save_as(str(out))
+    raw = out.read_bytes()
+
+    tail = raw[raw.rindex(b"startxref"):]
+    start = int(tail.split(b"\n")[1].strip())
+    assert raw[start:start + 4] == b"xref", \
+        f"startxref points at {raw[start:start + 12]!r}, not the table"
+    rows = raw[start:].split(b"\n")
+    count = int(rows[1].split()[1])
+    for n in range(1, count):
+        off = int(rows[2 + n].split()[0])
+        want = b"%d 0 obj" % n
+        assert raw[off:off + len(want)] == want, (
+            f"xref entry {n} points at {raw[off:off + 20]!r}, not {want!r}")
+    assert not errors, errors
+
+
 def test_the_export_uses_the_theme_the_author_drew_in(page, tmp_path):
     """A light-theme export must not be a dark rectangle in somebody's slide."""
     pg, errors, _ = page
