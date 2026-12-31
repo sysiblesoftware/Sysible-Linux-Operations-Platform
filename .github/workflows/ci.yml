@@ -74,6 +74,56 @@ jobs:
             fi
           done
 
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Tooling the suite needs in order to run at all
+        working-directory: ${{ matrix.dir }}
+        # This job ran with neither node nor a browser, so 210 of the
+        # controller's tests skipped on every push and the run went green
+        # anyway. Nothing was broken by it -- all 210 pass once the tooling is
+        # there -- and that is exactly why it lasted: a silent skip is the same
+        # colour as a pass, so the gap had no symptom. The only way it surfaced
+        # was counting the skips by hand.
+        #
+        # SYSIBLE_REQUIRE_FULL_SUITE on the run step below turns a
+        # missing-tooling skip into a failure, so this step quietly not working
+        # can no longer go unnoticed either.
+        run: |
+          set -eu
+          # esbuild, for the tests that compile every front-end source. It
+          # arrives as a dependency of vite; no separate install.
+          for pj in $(find . -maxdepth 5 -name package.json -not -path '*/node_modules/*'); do
+            echo "::group::npm install in $(dirname "$pj")"
+            # install, then BUILD: six tests serve the real webgui/frontend/dist
+            # and skip without it, and the whole point of this step is that a
+            # skip stops being invisible.
+            (cd "$(dirname "$pj")" \
+               && npm install --no-audit --no-fund \
+               && if node -e "process.exit(require('./package.json').scripts?.build?0:1)"; then
+                    npm run build
+                  fi)
+            echo "::endgroup::"
+          done
+          # A browser, for the tests that drive the console. They look for
+          # /opt/pw-browsers/chromium among a fixed list of paths, so point that
+          # name at whatever playwright just downloaded rather than hoping the
+          # runner image happens to ship a chrome at one of the others.
+          if grep -rqls playwright tests 2>/dev/null; then
+            echo "::group::browser"
+            pip install playwright
+            python -m playwright install --with-deps chromium
+            python - <<'PY' > /tmp/sysible-chromium-path
+          from playwright.sync_api import sync_playwright
+          with sync_playwright() as p:
+              print(p.chromium.executable_path)
+          PY
+            sudo mkdir -p /opt/pw-browsers
+            sudo ln -sf "$(cat /tmp/sysible-chromium-path)" /opt/pw-browsers/chromium
+            echo "::endgroup::"
+          fi
+
       - name: Allow unprivileged binds below 1024
         # tests/support/fakedns.py binds 127.0.0.2:53, and the note above it
         # explains why it must be 53: resolv.conf has no syntax for a port --
@@ -94,6 +144,12 @@ jobs:
           # checkout makes `backend` resolve to the wrong app's package and the
           # whole suite dies at collection.
           PYTHONPATH: ''
+          # A test that could not run must not report the same colour as one
+          # that passed. With this set, a skip whose reason is missing TOOLING
+          # (no esbuild, no browser, no built frontend) fails the run. Skips
+          # that are honestly about the machine -- no firewall installed, no
+          # SLEP tree beside this one -- are untouched.
+          SYSIBLE_REQUIRE_FULL_SUITE: '1'
         # UNPRIVILEGED, deliberately -- see the sysctl step above for how the
         # one suite that needs a low port gets it. Running the whole suite under
         # sudo was tried and is WRONG in both directions:
