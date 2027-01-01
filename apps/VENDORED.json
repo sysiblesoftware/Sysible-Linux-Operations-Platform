@@ -34,7 +34,7 @@
       "label": "Sysible Connect",
       "repo": "https://github.com/sysiblesoftware/sysible-connect",
       "branch": "main",
-      "commit": "ca4456368f71",
+      "commit": "6539b7859681",
       "compose_service": "connect",
       "path_prefix": "/connect/"
     }
