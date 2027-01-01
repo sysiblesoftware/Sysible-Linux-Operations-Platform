@@ -77,6 +77,39 @@ class TestTheEnvironmentIsAnAllowlist:
         assert "/opt/container-only/bin" in terminals.shell_env(False)["PATH"]
 
 
+def _real_environ_of(pid, timeout=10.0):
+    """(environ bytes, seconds waited) -- polled, not read once.
+
+    subprocess.Popen returns as soon as the exec has been reported, but the
+    shell is a separate process on a loaded box: under this suite's own load
+    this read came back EMPTY about one run in three, which turned CI red on
+    main at the same rate. An empty read is also what a process that has
+    already exited gives, so the two cases are told apart by the caller.
+    """
+    deadline = time.monotonic() + timeout
+    started = time.monotonic()
+    path = pathlib.Path("/proc/%d/environ" % pid)
+    while True:
+        try:
+            raw = path.read_bytes()
+        except OSError:
+            raw = b""
+        if raw or time.monotonic() >= deadline:
+            return raw, time.monotonic() - started
+        time.sleep(0.05)
+
+
+def _whatever_it_printed(master_fd, limit=2000):
+    """Anything the shell wrote before dying -- the actual reason, usually."""
+    import fcntl
+    try:
+        flags = fcntl.fcntl(master_fd, fcntl.F_GETFL)
+        fcntl.fcntl(master_fd, fcntl.F_SETFL, flags | os.O_NONBLOCK)
+        return os.read(master_fd, limit)
+    except OSError:
+        return b""
+
+
 class TestTheRunningShellReally(object):
     """Not just the helper -- what the spawned process actually holds."""
 
@@ -85,10 +118,25 @@ class TestTheRunningShellReally(object):
         monkeypatch.setenv("SYSIBLE_SSO_SHARED_SECRET", "s3cret-gateway-key")
         sess = terminals.LocalSession(cols=80, rows=24)
         try:
-            # /proc/<pid>/environ is the environment the kernel gave it at exec.
-            raw = pathlib.Path("/proc/%d/environ" % sess.proc.pid).read_bytes()
+            raw, waited = _real_environ_of(sess.proc.pid)
+            status = sess.proc.poll()
+            spoke = _whatever_it_printed(sess.master)
         finally:
             sess.close()
+
+        # BEFORE the security assertions, not after: an empty environ makes
+        # every "the secret is not in here" check true for the wrong reason.
+        # Read too early, or after the shell has died, /proc/<pid>/environ is
+        # empty, and `secret not in b""` passes while proving nothing. This
+        # test used to fail on `TERM` instead -- its tripwire caught the
+        # vacuum, but reported it as "but it is still a usable terminal",
+        # which describes neither the cause nor the thing at risk.
+        assert raw, (
+            "the shell's environment could not be read after %.1fs, so this "
+            "test proves NOTHING about whether the secret leaked. "
+            "exit status=%r (None means it was still running), and it printed "
+            "%r" % (waited, status, spoke))
+
         names = {kv.split(b"=", 1)[0] for kv in raw.split(b"\0") if b"=" in kv}
         for secret in SECRETS:
             assert secret.encode() not in names, "%s is in the shell's environ" % secret

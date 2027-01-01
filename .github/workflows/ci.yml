@@ -74,6 +74,74 @@ jobs:
             fi
           done
 
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Tooling the suite needs in order to run at all
+        working-directory: ${{ matrix.dir }}
+        # This job ran with neither node nor a browser, so 210 of the
+        # controller's tests skipped on every push and the run went green
+        # anyway. Nothing was broken by it -- all 210 pass once the tooling is
+        # there -- and that is exactly why it lasted: a silent skip is the same
+        # colour as a pass, so the gap had no symptom. The only way it surfaced
+        # was counting the skips by hand.
+        #
+        # SYSIBLE_REQUIRE_FULL_SUITE on the run step below turns a
+        # missing-tooling skip into a failure, so this step quietly not working
+        # can no longer go unnoticed either.
+        run: |
+          set -eu
+          # esbuild, for the tests that compile every front-end source. It
+          # arrives as a dependency of vite; no separate install.
+          for pj in $(find . -maxdepth 5 -name package.json -not -path '*/node_modules/*'); do
+            echo "::group::npm install in $(dirname "$pj")"
+            # install, then BUILD: six tests serve the real webgui/frontend/dist
+            # and skip without it, and the whole point of this step is that a
+            # skip stops being invisible.
+            (cd "$(dirname "$pj")" \
+               && npm install --no-audit --no-fund \
+               && if node -e "process.exit(require('./package.json').scripts?.build?0:1)"; then
+                    npm run build
+                  fi)
+            echo "::endgroup::"
+          done
+          # A browser, for the tests that drive the console. There are TWO
+          # distinct needs here and installing only the first is what made the
+          # slep job fail the first time this workflow ran:
+          #
+          #   * PYTHON-driven suites (the Controller's 22 files, and the rest)
+          #     import playwright.sync_api and pass executable_path, looking for
+          #     /opt/pw-browsers/chromium among a fixed list of paths. So point
+          #     that name at whatever pip's playwright downloaded, rather than
+          #     hoping the runner image ships a chrome at one of the others.
+          #   * SLEP's five files write a drive.js that does
+          #     require('playwright') and calls chromium.launch() with NO path.
+          #     That needs the NODE package and its own browser -- pip's
+          #     playwright does nothing for it. The script is written to a
+          #     pytest tmp dir, which cannot resolve a project-local install, so
+          #     the package goes in globally and NODE_PATH points at it.
+          if grep -rqls playwright tests 2>/dev/null; then
+            echo "::group::browser (python)"
+            pip install playwright
+            python -m playwright install --with-deps chromium
+            python - <<'PY' > /tmp/sysible-chromium-path
+          from playwright.sync_api import sync_playwright
+          with sync_playwright() as p:
+              print(p.chromium.executable_path)
+          PY
+            sudo mkdir -p /opt/pw-browsers
+            sudo ln -sf "$(cat /tmp/sysible-chromium-path)" /opt/pw-browsers/chromium
+            echo "::endgroup::"
+          fi
+          if grep -rqls "require('playwright')" tests 2>/dev/null; then
+            echo "::group::browser (node)"
+            npm install -g playwright
+            playwright install chromium
+            echo "NODE_PATH=$(npm root -g)" >> "$GITHUB_ENV"
+            echo "::endgroup::"
+          fi
+
       - name: Allow unprivileged binds below 1024
         # tests/support/fakedns.py binds 127.0.0.2:53, and the note above it
         # explains why it must be 53: resolv.conf has no syntax for a port --
@@ -94,6 +162,12 @@ jobs:
           # checkout makes `backend` resolve to the wrong app's package and the
           # whole suite dies at collection.
           PYTHONPATH: ''
+          # A test that could not run must not report the same colour as one
+          # that passed. With this set, a skip whose reason is missing TOOLING
+          # (no esbuild, no browser, no built frontend) fails the run. Skips
+          # that are honestly about the machine -- no firewall installed, no
+          # SLEP tree beside this one -- are untouched.
+          SYSIBLE_REQUIRE_FULL_SUITE: '1'
         # UNPRIVILEGED, deliberately -- see the sysctl step above for how the
         # one suite that needs a low port gets it. Running the whole suite under
         # sudo was tried and is WRONG in both directions:
@@ -108,7 +182,15 @@ jobs:
         # Those tests are about what an unprivileged caller can do, so the
         # runner must stay unprivileged. Privilege is granted to the PORT, not
         # to the process.
-        run: python -m pytest -q -p no:cacheprovider tests
+        # NO -q here, deliberately. apps/controller/pytest.ini already sets
+        # `addopts = -q`, and a second -q is -qq, which DROPS the final
+        # "N passed, N skipped" line entirely. So the one job whose test count
+        # this change is about -- the Controller's -- was the one job whose
+        # count CI could not show, while slep and updater printed theirs. A run
+        # that cannot say how many tests it ran cannot be checked for having
+        # skipped them, which is the whole point of SYSIBLE_REQUIRE_FULL_SUITE
+        # below. Let each app's own pytest.ini decide its verbosity.
+        run: python -m pytest -p no:cacheprovider tests
 
   # The standalone Sysible-Controller repo is a PUBLISHED COPY of apps/controller,
   # not a second place to work. Decided: "only work in slop publish outward".
