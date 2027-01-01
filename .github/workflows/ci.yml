@@ -182,7 +182,15 @@ jobs:
         # Those tests are about what an unprivileged caller can do, so the
         # runner must stay unprivileged. Privilege is granted to the PORT, not
         # to the process.
-        run: python -m pytest -q -p no:cacheprovider tests
+        # NO -q here, deliberately. apps/controller/pytest.ini already sets
+        # `addopts = -q`, and a second -q is -qq, which DROPS the final
+        # "N passed, N skipped" line entirely. So the one job whose test count
+        # this change is about -- the Controller's -- was the one job whose
+        # count CI could not show, while slep and updater printed theirs. A run
+        # that cannot say how many tests it ran cannot be checked for having
+        # skipped them, which is the whole point of SYSIBLE_REQUIRE_FULL_SUITE
+        # below. Let each app's own pytest.ini decide its verbosity.
+        run: python -m pytest -p no:cacheprovider tests
 
   # The standalone Sysible-Controller repo is a PUBLISHED COPY of apps/controller,
   # not a second place to work. Decided: "only work in slop publish outward".
