@@ -241,6 +241,28 @@ def test_couldnt_check_never_looks_like_up_to_date(env, client, tmp_path):
     assert "could not check" in row["reason"], row["reason"]
 
 
+def _join_update_workers(timeout=10.0):
+    """Wait for jobs.py's worker threads, and say so if one will not end."""
+    import threading
+    import time
+    deadline = time.monotonic() + timeout
+    for t in threading.enumerate():
+        if t is threading.current_thread():
+            continue
+        if not (t.name.startswith("update-") or t.name.startswith("update-all")):
+            continue
+        t.join(max(0.0, deadline - time.monotonic()))
+        assert not t.is_alive(), (
+            "worker thread %r outlived its test. It holds jobs._lock and will "
+            "overwrite the next test's job record." % t.name)
+
+
+def _live_update_workers():
+    import threading
+    return [t.name for t in threading.enumerate()
+            if t.name.startswith("update-") and t.is_alive()]
+
+
 # ---- running one at a time -------------------------------------------------
 def test_only_one_update_runs_at_a_time(env, client, monkeypatch):
     """Two concurrent `compose up --build` runs fight over the daemon, the build
@@ -259,6 +281,12 @@ def test_only_one_update_runs_at_a_time(env, client, monkeypatch):
     r = client.post("/api/update/controller", headers=_hdrs())
     assert r.status_code == 409 and "already running" in r.json()["detail"]
     release.set()
+    # Do not leave the worker running. jobs.py holds ONE job record and one
+    # module-level _lock for the whole process, so a thread that outlives this
+    # test writes its own outcome over whichever job is current by then -- and
+    # releases a lock the next worker is holding. The thread is named by
+    # start_update() as update-<key>, which is the only handle a test gets.
+    _join_update_workers()
 
 
 def test_the_job_log_is_tailed_and_bounded(env, client, monkeypatch):
@@ -278,7 +306,14 @@ def test_the_job_log_is_tailed_and_bounded(env, client, monkeypatch):
         if j and j["state"] != "running":
             break
         time.sleep(0.05)
-    assert j["state"] == "succeeded"
+    assert j["state"] == "succeeded", (
+        "the job came back %r, not 'succeeded'. This has failed intermittently "
+        "on CI (about two runs in three) and has never reproduced locally -- 11 "
+        "clean runs of this suite on a 4-core container. jobs.py keeps one "
+        "global job record, so the likeliest cause is another test's worker "
+        "finishing late and stamping its outcome onto this one. What this run "
+        "saw: job=%r, workers still alive=%r, log=%r"
+        % (j["state"], j, _live_update_workers(), j.get("log")))
     assert len(j["log"]) <= 10, "the log must stay bounded — it lives in memory"
 
 
