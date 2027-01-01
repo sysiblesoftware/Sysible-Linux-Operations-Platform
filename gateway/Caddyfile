@@ -24,7 +24,7 @@
 # How SSO works (full contract in ../docs/SSO.md):
 #   1. The IdP (this repo's idp/ service) owns the user store and issues a
 #      host-only session cookie on this one origin, so a single login is visible
-#      to every /controller /slep /connect path.
+#      to every /controller /slep /connect /flashback /baseline /visualizer path.
 #   2. On each proxied request the gateway asks the IdP "is this signed in?"
 #      (forward_auth -> /auth/verify). On success it injects the caller's
 #      identity to the upstream app as X-Sysible-User / X-Sysible-Role, plus a

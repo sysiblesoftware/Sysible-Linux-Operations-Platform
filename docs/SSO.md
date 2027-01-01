@@ -1,9 +1,9 @@
 # Single sign-on — SLOP is the identity provider (CE)
 
-Goal: sign in **once** and reach all three apps, with one set of accounts and one
+Goal: sign in **once** and reach all six apps, with one set of accounts and one
 place to manage passwords. In CE, **SLOP itself owns identity** — it ships a small
 identity provider (IdP) with its own user store, the login page, and the account /
-password-reset UI for every app. The gateway is the enforcement point; the three
+password-reset UI for every app. The gateway is the enforcement point; the six
 apps trust the identity SLOP asserts and no longer show their own login.
 
 This is implemented and shipped in CE. (EE swaps the IdP for enterprise SSO — see
@@ -22,9 +22,10 @@ the EE note at the end.)
   self-service `/account` (change your password), and superuser `/admin` (create /
   delete users, reset anyone's password, set roles). It issues a **host-only**
   session cookie `sysible_sso` (no `Domain=`). Because SLOP is ONE origin — the
-  portal and all three apps share it, addressed by path — that single cookie rides
-  every `/controller /slep /connect` request, which is what makes it single sign-on
-  rather than three logins. Host-only is also the only valid cookie on a raw IP.
+  portal and all six apps share it, addressed by path — that single cookie rides
+  every `/controller /slep /connect /flashback /baseline /visualizer` request,
+  which is what makes it single sign-on rather than six logins. Host-only is also
+  the only valid cookie on a raw IP.
 - **Gateway** (`gateway/Caddyfile`): on every proxied request it asks the IdP
   "is this browser signed in?" (`forward_auth` → `GET /auth/verify`). A 2xx lets
   it through; a 401/403 redirects the browser to `/login?next=…`.

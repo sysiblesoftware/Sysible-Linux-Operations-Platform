@@ -1,18 +1,23 @@
 # Sysible Linux Operations Platform (SLOP)
 
-**One front door for the Sysible suite.** SLOP unifies the three Sysible apps —
+**One front door for the Sysible suite.** SLOP unifies the six Sysible apps —
 **Controller** (fleet management), the **Engineering Platform / SLEP** (infra
-automation), and **Connect** (browser terminals) — behind a single origin, a
-single TLS story, and a branded portal, without changing the apps themselves.
+automation), **Connect** (browser terminals), **Flashback** (backup and
+restore), **Baseline** (configuration enforcement) and the **Visualizer**
+(architecture diagrams, activity and logs) — behind a single origin, a single
+TLS story, and a branded portal, without changing the apps themselves.
 
 > **Something not working?** [Troubleshooting](docs/TROUBLESHOOTING.md) — keyed on the message you actually saw, per product.
-Everything is addressed by **path** (`/controller` `/slep` `/connect`), so SLOP
+Everything is addressed by **path** (`/controller` `/slep` `/connect`
+`/flashback` `/baseline` `/visualizer`), so SLOP
 is reachable by the server's **raw IP** — no subdomains, no DNS, no `/etc/hosts`.
 
-It's the **CE SLOP** download: instead of standing up and bookmarking three
-separate consoles on three ports, you run the apps and put SLOP in front.
+It's the **CE SLOP** download: instead of standing up and bookmarking six
+separate consoles on six ports, you run the apps and put SLOP in front.
 
-> **The apps are in this repository.** Their source lives under `apps/`, and one
+> **The apps are in this repository.** Controller, SLEP and Connect live under
+> `apps/`; Flashback, Baseline, the Visualizer, the IdP and the updater are
+> top-level directories of this repo. One
 > checkout builds the whole platform at one commit — see
 > [`apps/README.md`](apps/README.md) and [`docs/INTEGRATED.md`](docs/INTEGRATED.md).
 > It is behind a compose profile, so a plain `docker compose up -d` is still
@@ -25,10 +30,17 @@ separate consoles on three ports, you run the apps and put SLOP in front.
    https://<host>/  → │   SLOP gateway (Caddy) +     │
                       │   portal landing / nav       │
                       └──────────────┬──────────────┘
-            /controller/        /slep/         /connect/
-                 │                │                │
-          Controller :8800   SLEP :8810     Connect :8700   (unchanged)
+     /controller/  /slep/  /connect/   /flashback/  /baseline/  /visualizer/
+           │         │         │             │           │           │
+     Controller   SLEP     Connect       flashback    baseline   visualizer
+       :8800      :8810     :8700          :8080        :8080       :8080
+     └────── on the host, unchanged ──────┘└───── containers in this repo ────┘
 ```
+
+Controller, SLEP and Connect sit behind compose's `integrated` profile, so a
+plain `docker compose up -d` brings up the gateway, the IdP, the updater and the
+three newer apps, and leaves a host that already runs the original three the old
+way exactly as it was.
 
 ## What it gives you
 
@@ -43,8 +55,8 @@ separate consoles on three ports, you run the apps and put SLOP in front.
 - **One TLS front door** — Caddy terminates HTTPS for the single origin (internal
   CA by default, with the server's IP in the cert, or bring real certs).
 - **Real unified single sign-on** — SLOP ships its own identity provider: you sign
-  in **once** at the portal and reach all three apps with no second login. SLOP
-  owns the accounts, roles, and **password resets for all three** (self-service at
+  in **once** at the portal and reach all six apps with no second login. SLOP
+  owns the accounts, roles, and **password resets for all of them** (self-service at
   `/account`, superuser management at `/admin`). The gateway proves your identity
   to each app with a shared secret, so a client can't forge it (see
   [docs/SSO.md](docs/SSO.md)).
@@ -58,8 +70,9 @@ SLOP runs everything in containers, so the host needs very little — and
 `install.sh` bootstraps the two tools it depends on if they're missing:
 
 **Host (to run SLOP):**
-- **Docker Engine** + the **Compose v2** plugin — runs the gateway, the IdP, and
-  (via the installer) the three apps. **`install.sh` installs Docker for you** if
+- **Docker Engine** + the **Compose v2** plugin — runs the gateway, the IdP, the
+  updater, Flashback, Baseline and the Visualizer, and (via the installer)
+  Controller, SLEP and Connect. **`install.sh` installs Docker for you** if
   it's absent (Docker's official convenience script, with a distro-package
   fallback), then enables and starts the daemon.
 - **git** — `install.sh` clones each app from its own official repo, and installs
@@ -77,13 +90,17 @@ That's it — no Python, Node, or database on the host. Each piece pins its own 
 - **IdP** (`idp/`) — Python, in `idp/requirements.txt` (FastAPI + uvicorn +
   python-multipart; everything else is stdlib). Installed **inside** its container.
 - **Gateway** — the stock `caddy:2-alpine` image; config is `gateway/Caddyfile`.
-- **The three apps** — each brings its own dependencies in its own repo; the SLOP
-  installer just clones and builds them.
+- **Flashback, Baseline, the Visualizer and the updater** — each has its own
+  `requirements.txt` in this repo, installed inside its own container.
+- **Controller, SLEP and Connect** — each brings its own dependencies; the SLOP
+  installer builds them from `apps/`, or clones them on a host that runs them
+  the old way.
 
 ## Quick start
 
-One command from this repo stands up the **whole stack** — Controller, SLEP and
-Connect as containers, with the SLOP gateway in front of them:
+One command from this repo stands up the **whole stack** — Controller, SLEP,
+Connect, Flashback, Baseline and the Visualizer as containers, with the SLOP
+gateway and its IdP in front of them:
 
 ```sh
 # 1. Optional: only the SSO secret + app upstreams live here — there is NO domain.
@@ -137,7 +154,7 @@ the by-hand route are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 | Path | What |
 |---|---|
-| `install.sh` | The installer `sysiblectl first-run` drives: the three apps + this gateway + IdP. Generates the SSO shared secret into `.env`. |
+| `install.sh` | The installer `sysiblectl first-run` drives: the six apps + this gateway + IdP. Generates the SSO shared secret into `.env`. |
 | `docker-compose.yml` | The front door: the gateway (Caddy) + the IdP service. |
 | `idp/` | The identity provider — the user store, login, `/account`, and `/admin` (accounts + password resets). Python deps in `idp/requirements.txt`; tests in `idp/tests/`. |
 | `gateway/Caddyfile` | Reverse-proxy on ONE origin: portal at `/`, the apps under `/controller` `/slep` `/connect` (prefix-stripped), TLS, health proxying, and the SSO `forward_auth` + shared-secret enforcement. |
@@ -149,9 +166,12 @@ the by-hand route are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 ## Editions
 
 - **CE SLOP** (this repo) fronts the CE apps.
-- **EE SLOP** will front the Enterprise builds (PostgreSQL Controller, SSO/MFA,
-  HA) with the same gateway/portal and real single sign-on. The gateway config is
+- **EE SLOP** will front the Enterprise builds (PostgreSQL Controller, HA) with
+  the same gateway/portal and real single sign-on. The gateway config is
   edition-agnostic — only the upstreams and the auth backend differ.
+  TOTP multi-factor sign-in and hashed recovery codes are **not** among the
+  differences any more: they ship in this CE IdP (`idp/totp.py`,
+  `idp/security.py`).
 
 ## License
 
