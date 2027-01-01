@@ -106,12 +106,23 @@ jobs:
                   fi)
             echo "::endgroup::"
           done
-          # A browser, for the tests that drive the console. They look for
-          # /opt/pw-browsers/chromium among a fixed list of paths, so point that
-          # name at whatever playwright just downloaded rather than hoping the
-          # runner image happens to ship a chrome at one of the others.
+          # A browser, for the tests that drive the console. There are TWO
+          # distinct needs here and installing only the first is what made the
+          # slep job fail the first time this workflow ran:
+          #
+          #   * PYTHON-driven suites (the Controller's 22 files, and the rest)
+          #     import playwright.sync_api and pass executable_path, looking for
+          #     /opt/pw-browsers/chromium among a fixed list of paths. So point
+          #     that name at whatever pip's playwright downloaded, rather than
+          #     hoping the runner image ships a chrome at one of the others.
+          #   * SLEP's five files write a drive.js that does
+          #     require('playwright') and calls chromium.launch() with NO path.
+          #     That needs the NODE package and its own browser -- pip's
+          #     playwright does nothing for it. The script is written to a
+          #     pytest tmp dir, which cannot resolve a project-local install, so
+          #     the package goes in globally and NODE_PATH points at it.
           if grep -rqls playwright tests 2>/dev/null; then
-            echo "::group::browser"
+            echo "::group::browser (python)"
             pip install playwright
             python -m playwright install --with-deps chromium
             python - <<'PY' > /tmp/sysible-chromium-path
@@ -121,6 +132,13 @@ jobs:
           PY
             sudo mkdir -p /opt/pw-browsers
             sudo ln -sf "$(cat /tmp/sysible-chromium-path)" /opt/pw-browsers/chromium
+            echo "::endgroup::"
+          fi
+          if grep -rqls "require('playwright')" tests 2>/dev/null; then
+            echo "::group::browser (node)"
+            npm install -g playwright
+            playwright install chromium
+            echo "NODE_PATH=$(npm root -g)" >> "$GITHUB_ENV"
             echo "::endgroup::"
           fi
 
